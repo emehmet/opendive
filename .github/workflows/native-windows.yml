@@ -1,0 +1,46 @@
+name: Native Windows tests
+on:
+  push:
+    paths: ["native/clients/**", "native/src/**", ".github/workflows/native-windows.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  desktop:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: native
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Test shared runtime and UI Automation against the local fixture
+        env:
+          OPENDIVE_NATIVE_WINDOWS_E2E: "1"
+        run: |
+          set -euo pipefail
+          python -m pip install -e . 2>&1 | tee python.log || {
+            echo "::error::$(tail -5 python.log | head -c 850 | tr '\n' ' ')"
+            exit 1
+          }
+          export OPENDIVE_NATIVE_PYTHON="$(python -c 'import sys;print(sys.executable)')"
+          run_tests() {
+            cargo test --locked --manifest-path clients/Cargo.toml "$@" 2>&1 | tee test.log || {
+              echo "::error::$(grep -A 4 -E '^error|panicked at|FAILED' test.log |head -c 2400 |tr '\n' ' ')"
+              exit 1
+            }
+          }
+          OPENDIVE_NATIVE_WINDOWS_E2E=0 run_tests --workspace
+          run_tests -p opendive-windows --test e2e_windows -- --list --format terse
+          sed -n 's/: test$//p' test.log > cases
+          test -s cases
+          while read -r name; do
+            run_tests -p opendive-windows --test e2e_windows -- --exact "$name" --test-threads=1 --nocapture
+            echo "::notice::Passed $name"
+          done < cases

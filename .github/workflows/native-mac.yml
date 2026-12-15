@@ -1,9 +1,9 @@
 name: Native macOS tests
 on:
   push:
-    paths: ["native/macos/**", ".github/workflows/native-mac.yml"]
+    paths: ["native/**", ".github/workflows/native-mac.yml"]
   pull_request:
-    paths: ["native/macos/**", ".github/workflows/native-mac.yml"]
+    paths: ["native/**", ".github/workflows/native-mac.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -13,7 +13,7 @@ jobs:
     timeout-minutes: 25
     defaults:
       run:
-        working-directory: native/macos
+        working-directory: native
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
