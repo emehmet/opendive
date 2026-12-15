@@ -63,7 +63,7 @@ function buildWaveRingPath(
   bands: [number, number, number, number],
   audioLevel: number,
   phase: number,
-  amplitudeScale: number
+  amplitudeScale: number,
 ): string {
   const n = 24;
   const pts: [number, number][] = [];
@@ -121,7 +121,7 @@ export function CommandBar() {
   const lastEscRef = useRef<number>(0);
   const shrinkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dragRef = useRef<{ x: number; y: number; dragged: boolean } | null>(
-    null
+    null,
   );
 
   const t = getCopy(settings.language);
@@ -154,7 +154,7 @@ export function CommandBar() {
         setPhaseDetail(
           settingsRef.current.language === "en"
             ? "Steering..."
-            : "Yönlendiriliyor..."
+            : "Yönlendiriliyor...",
         );
         await invokeCmd("steer_agent", { prompt, source }).catch((err) => {
           setErrorText(err instanceof Error ? err.message : String(err));
@@ -175,11 +175,12 @@ export function CommandBar() {
         });
       }
     },
-    [t.statusLabels.capturing]
+    [t.statusLabels.capturing],
   );
 
   const hasCloudVoiceKey = Boolean(
-    settings.configured_providers.gemini || settings.configured_providers.openai
+    settings.configured_providers.gemini ||
+      settings.configured_providers.openai,
   );
 
   const {
@@ -228,7 +229,7 @@ export function CommandBar() {
       listening ||
       transcribing ||
       active ||
-      replyText
+      replyText,
   );
 
   const isLongReply = Boolean(replyText && replyText.length > 90 && !active);
@@ -308,10 +309,13 @@ export function CommandBar() {
       setPhaseDetail("");
     }
     if (isTauriRuntime()) {
-      await invokeCmd("resolve_confirmation", {
-        id: req.id,
-        approved,
-      }).catch(() => {});
+      await invokeCmd(
+        req.run_id === 0 ? "resolve_mcp" : "resolve_confirmation",
+        {
+          id: req.id,
+          approved,
+        },
+      ).catch(() => {});
     }
   }, []);
 
@@ -348,7 +352,7 @@ export function CommandBar() {
         }
       }
     },
-    [speak]
+    [speak],
   );
 
   const onConfirmationRequired = useCallback((ev: ConfirmationRequestEvent) => {
@@ -379,9 +383,17 @@ export function CommandBar() {
   useTauriEvent<AgentReplyEvent>("agent:reply", onAgentReply);
   useTauriEvent<ConfirmationRequestEvent>(
     "agent:confirmation-required",
-    onConfirmationRequired
+    onConfirmationRequired,
   );
   useTauriEvent<void>("agent:confirmation-cleared", onConfirmationCleared);
+  useTauriEvent<number>(
+    "mcp:closed",
+    useCallback((id: number) => {
+      setConfirmation((prev) =>
+        prev?.run_id === 0 && prev.id === id ? null : prev,
+      );
+    }, []),
+  );
   useTauriEvent<unknown>("agent:stopped", onStopped);
   useTauriEvent<AgentErrorEvent>("agent:error", onAgentError);
 
@@ -609,7 +621,7 @@ export function CommandBar() {
             <div className="pointer-events-none flex items-center gap-[5px]">
               {bands.map((band, idx) => {
                 const offsetY = Math.round(
-                  -(band * 8 + (idx % 2 === 0 ? 1 : -1) * audioLevel * 2)
+                  -(band * 8 + (idx % 2 === 0 ? 1 : -1) * audioLevel * 2),
                 );
                 const dotScale = (0.95 + band * 0.52).toFixed(2);
                 return (
@@ -707,7 +719,9 @@ export function CommandBar() {
               {confirmation.reasons.join(" • ") || confirmSummary}
             </p>
             <pre className="text-[10px] whitespace-pre-wrap break-all select-text">
-              {confirmation.actions.map((a) => JSON.stringify(a)).join("\n")}
+              {confirmation.run_id === 0
+                ? confirmation.overlay_text
+                : confirmation.actions.map((a) => JSON.stringify(a)).join("\n")}
             </pre>
             {confirmation.window_title && (
               <p className="text-[10px] text-white/70">

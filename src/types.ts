@@ -1,4 +1,9 @@
-export type ProviderKind = "gemini" | "openai" | "anthropic" | "ollama";
+export type ProviderKind =
+  | "gemini"
+  | "openai"
+  | "anthropic"
+  | "ollama"
+  | "chatgpt";
 export type AgentMode = "guide" | "autonomous";
 export type MouseSpeed = "slow" | "normal" | "fast" | "ultra";
 export type ModelSpeed = "fastest" | "balanced";

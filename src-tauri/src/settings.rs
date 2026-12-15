@@ -18,6 +18,7 @@ pub enum ProviderKind {
     OpenAi,
     Anthropic,
     Ollama,
+    ChatGpt,
 }
 
 impl ProviderKind {
@@ -27,10 +28,11 @@ impl ProviderKind {
             ProviderKind::OpenAi => "openai",
             ProviderKind::Anthropic => "anthropic",
             ProviderKind::Ollama => "ollama",
+            ProviderKind::ChatGpt => "chatgpt",
         }
     }
 
-    pub fn all() -> [ProviderKind; 4] {
+    pub fn keyed() -> [ProviderKind; 4] {
         [
             ProviderKind::Gemini,
             ProviderKind::OpenAi,
@@ -241,13 +243,14 @@ impl AppSettings {
                 ProviderKind::OpenAi => "gpt-4.1-mini".to_string(),
                 ProviderKind::Anthropic => "claude-sonnet-4-5".to_string(),
                 ProviderKind::Ollama => "qwen2.5vl:7b".to_string(),
+                ProviderKind::ChatGpt => "auto".into(),
             })
     }
 
     pub fn to_public(&self, secrets: &dyn SecretStore) -> PublicSettings {
         let mut configured_providers = HashMap::new();
         let mut masked_keys = HashMap::new();
-        for prov in ProviderKind::all() {
+        for prov in ProviderKind::keyed() {
             match secrets.get_key(prov) {
                 Ok(Some(secret)) if !secret.is_empty() => {
                     configured_providers.insert(prov.key().to_string(), true);
@@ -411,7 +414,7 @@ pub fn load_settings(path: &Path, secrets: &dyn SecretStore) -> AppSettings {
             if value.trim().is_empty() {
                 continue;
             }
-            let migrated = ProviderKind::all()
+            let migrated = ProviderKind::keyed()
                 .into_iter()
                 .find(|p| p.key() == name)
                 .is_some_and(|p| match secrets.get_key(p) {

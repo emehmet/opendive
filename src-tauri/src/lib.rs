@@ -1,12 +1,15 @@
 pub mod agent;
 pub mod capture;
 mod clock;
+mod codex;
 pub mod coords;
+mod decide;
 #[cfg(all(test, target_os = "windows"))]
 mod desktop_timing;
 pub mod input;
 pub mod keys;
 mod launch;
+mod mcp;
 pub mod platform_win;
 pub mod providers;
 pub mod safety;
@@ -50,6 +53,7 @@ pub struct TrayControls {
 }
 
 pub struct AppState {
+    mcp: mcp::Hub,
     pub settings: Arc<RwLock<AppSettings>>,
     pub settings_path: std::path::PathBuf,
     pub secrets: Arc<dyn SecretStore>,
@@ -174,6 +178,34 @@ async fn save_settings_cmd(
 }
 
 #[tauri::command]
+async fn mcp_session(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    enabled: Option<bool>,
+) -> Result<Option<mcp::Connection>, String> {
+    require_window(&window, &["settings"])?;
+    state.mcp.configure(app, enabled).await
+}
+
+#[tauri::command]
+async fn resolve_mcp(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    id: u64,
+    approved: bool,
+) -> Result<bool, String> {
+    require_window(&window, &["command-bar"])?;
+    Ok(state.mcp.resolve(id, approved).await)
+}
+
+#[tauri::command]
+async fn codex_status(window: WebviewWindow) -> Result<(), String> {
+    require_window(&window, &["settings"])?;
+    codex::status().await.map_err(|e| e.user_safe_message())
+}
+
+#[tauri::command]
 async fn set_api_key(
     app: AppHandle,
     window: WebviewWindow,
@@ -182,6 +214,9 @@ async fn set_api_key(
     api_key: String,
 ) -> Result<PublicSettings, String> {
     require_window(&window, &["settings"])?;
+    if provider == ProviderKind::ChatGpt {
+        return Err("Use codex login".into());
+    }
     state.secrets.set_key(provider, &api_key)?;
     let pub_dto = state
         .settings
@@ -201,6 +236,9 @@ async fn delete_api_key(
     provider: ProviderKind,
 ) -> Result<PublicSettings, String> {
     require_window(&window, &["settings"])?;
+    if provider == ProviderKind::ChatGpt {
+        return Err("Use codex logout".into());
+    }
     state.secrets.delete_key(provider)?;
     let pub_dto = state
         .settings
@@ -912,6 +950,7 @@ pub fn run() {
             let _tray = tray_builder.build(app)?;
 
             app.manage(AppState {
+                mcp: mcp::Hub::default(),
                 settings: settings_arc,
                 settings_path,
                 secrets,
@@ -985,6 +1024,9 @@ pub fn run() {
             get_settings,
             get_overlay_settings,
             save_settings_cmd,
+            mcp_session,
+            resolve_mcp,
+            codex_status,
             set_api_key,
             delete_api_key,
             submit_prompt,

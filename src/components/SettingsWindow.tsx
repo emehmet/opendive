@@ -71,6 +71,11 @@ const PROVIDER_META: Record<
     presets: ["gemini-2.5-flash", "gemini-3.8-flash", "gemini-2.5-pro"],
     needsKey: true,
   },
+  chatgpt: {
+    label: "ChatGPT",
+    presets: ["auto"],
+    needsKey: false,
+  },
   openai: {
     label: "OpenAI",
     presets: ["gpt-4.1-mini", "gpt-4o", "gpt-4.1"],
@@ -92,6 +97,13 @@ export function SettingsWindow() {
   const [settings, setSettings] = useState<PublicSettings>(DEFAULT_SETTINGS);
   const [draft, setDraft] = useState<PublicSettings>(DEFAULT_SETTINGS);
   const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus | null>(null);
+  const [connection, setConnection] = useState<{
+    url: string;
+    token: string;
+  } | null>(null);
+  const [mcpMessage, setMcpMessage] = useState("");
+  const [checking, setChecking] = useState(false);
+  const [codexMessage, setCodexMessage] = useState("");
   const [keyInput, setKeyInput] = useState("");
   const [keyBusy, setKeyBusy] = useState(false);
   const [keyError, setKeyError] = useState<string | null>(null);
@@ -120,6 +132,11 @@ export function SettingsWindow() {
     };
     refresh();
     window.addEventListener("focus", refresh);
+    invokeCmd<{ url: string; token: string } | null>("mcp_session", {
+      enabled: null,
+    })
+      .then(setConnection)
+      .catch(() => {});
     invokeCmd<BridgeStatus>("get_bridge_status")
       .then(setBridgeStatus)
       .catch(() => {});
@@ -160,7 +177,7 @@ export function SettingsWindow() {
         masked_keys: updated.masked_keys,
       }));
     },
-    [settings]
+    [settings],
   );
 
   useTauriEvent<PublicSettings>("settings:updated", onSettingsUpdated);
@@ -168,6 +185,44 @@ export function SettingsWindow() {
   const t = getCopy(draft.language);
   const activeProv = draft.active_provider;
   const meta = PROVIDER_META[activeProv];
+  const tr = draft.language === "tr";
+  const quickKey = activeProv + ".fast";
+  const checkLogin = async () => {
+    setChecking(true);
+    try {
+      await invokeCmd("codex_status");
+      setCodexMessage(tr ? "ChatGPT oturumu açık." : "Signed in with ChatGPT.");
+    } catch (error) {
+      setCodexMessage(
+        tr
+          ? "Güncel Codex CLI kurulumunu kontrol edin ve terminalde codex login ile ChatGPT oturumu açın."
+          : String(error),
+      );
+    } finally {
+      setChecking(false);
+    }
+  };
+  const changeMcp = async () => {
+    setMcpMessage("");
+    try {
+      setConnection(
+        await invokeCmd<{ url: string; token: string } | null>("mcp_session", {
+          enabled: !connection,
+        }),
+      );
+    } catch (error) {
+      setMcpMessage(String(error));
+    }
+  };
+  const copyMcp = async (value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setMcpMessage(tr ? "Kopyalandı" : "Copied");
+      setTimeout(() => setMcpMessage(""), 1800);
+    } catch {
+      setMcpMessage(tr ? "Panoya erişilemedi." : "Clipboard unavailable.");
+    }
+  };
   const currentModel = draft.models[activeProv] ?? meta.presets[0];
   const isConfigured = settings.configured_providers[activeProv] ?? false;
   const maskedKey = settings.masked_keys[activeProv];
@@ -415,7 +470,7 @@ export function SettingsWindow() {
           <label className="text-[11px] font-medium text-white/60">
             {t.provider}
           </label>
-          <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-white/[0.04] border border-white/[0.08]">
+          <div className="grid grid-cols-5 gap-1 p-1 rounded-xl bg-white/[0.04] border border-white/[0.08]">
             {(Object.keys(PROVIDER_META) as ProviderKind[]).map((prov) => (
               <button
                 key={prov}
@@ -423,7 +478,14 @@ export function SettingsWindow() {
                 onClick={() => {
                   setKeyInput("");
                   setKeyError(null);
-                  setDraft((prev) => ({ ...prev, active_provider: prov }));
+                  setCodexMessage("");
+                  setDraft((prev) => ({
+                    ...prev,
+                    active_provider: prov,
+                    ...(prov === "chatgpt"
+                      ? { voice_engine: "text" as const }
+                      : {}),
+                  }));
                 }}
                 className={`px-2 py-1.5 rounded-lg text-xs font-medium transition ${
                   activeProv === prov
@@ -466,66 +528,107 @@ export function SettingsWindow() {
             </div>
           </div>
 
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <label className="text-[11px] font-medium text-white/60">
-                {t.apiKey}
-              </label>
-              <span
-                className={`flex items-center gap-1 text-[10px] ${
-                  isConfigured ? "text-emerald-400" : "text-white/40"
-                }`}
-              >
-                <ShieldCheck className="w-3 h-3 shrink-0" />
-                {isConfigured
-                  ? `${t.keychainStored}${maskedKey ? ` (${maskedKey})` : ""}`
-                  : t.keychainEmpty}
-              </span>
-            </div>
-
-            <div className="flex items-center gap-1.5">
-              <input
-                type="password"
-                value={keyInput}
-                onChange={(e) => setKeyInput(e.target.value)}
-                placeholder={
-                  isConfigured
-                    ? "•••••• (replace)"
-                    : meta.needsKey
-                      ? "sk-... / AIza..."
-                      : "Optional"
-                }
-                className="flex-1 min-w-0 rounded-xl border border-white/[0.1] bg-black/35 px-2.5 py-1.5 text-xs text-white placeholder:text-white/30 focus:outline-none focus:border-white/30"
-              />
+          {activeProv === "chatgpt" ? (
+            <div className="space-y-2 text-[11px] text-white/70">
+              <p>
+                {tr
+                  ? "Codex CLI üzerinden ChatGPT planını kullanın. Terminalde codex login ile giriş yapın. Ekran görüntüsü ve görev Codex’e gönderilir. Ses için ayrı bir hizmet seçebilirsiniz."
+                  : "Use your ChatGPT plan through Codex CLI. Run codex login in a terminal. Codex receives your screen and task. Voice requires a separate service."}
+              </p>
               <button
                 type="button"
-                disabled={!keyInput.trim() || keyBusy}
-                onClick={() => void handleSaveKey()}
-                className="flex items-center gap-1 shrink-0 px-2.5 py-1.5 rounded-xl bg-white text-[#111113] text-[11px] font-semibold disabled:opacity-35 hover:bg-white/90 transition"
+                disabled={checking}
+                onClick={() => void checkLogin()}
+                className="rounded-lg bg-white/10 px-3 py-2 text-white disabled:opacity-50"
               >
-                <KeyRound className="w-3 h-3" />
-                {t.saveKey}
+                {checking ? "…" : tr ? "Oturumu kontrol et" : "Check sign-in"}
               </button>
-              {isConfigured && (
+              <p role="status">{codexMessage}</p>
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-[11px] font-medium text-white/60">
+                  {t.apiKey}
+                </label>
+                <span
+                  className={`flex items-center gap-1 text-[10px] ${
+                    isConfigured ? "text-emerald-400" : "text-white/40"
+                  }`}
+                >
+                  <ShieldCheck className="w-3 h-3 shrink-0" />
+                  {isConfigured
+                    ? `${t.keychainStored}${maskedKey ? ` (${maskedKey})` : ""}`
+                    : t.keychainEmpty}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="password"
+                  value={keyInput}
+                  onChange={(e) => setKeyInput(e.target.value)}
+                  placeholder={
+                    isConfigured
+                      ? "•••••• (replace)"
+                      : meta.needsKey
+                        ? "sk-... / AIza..."
+                        : "Optional"
+                  }
+                  className="flex-1 min-w-0 rounded-xl border border-white/[0.1] bg-black/35 px-2.5 py-1.5 text-xs text-white placeholder:text-white/30 focus:outline-none focus:border-white/30"
+                />
                 <button
                   type="button"
-                  disabled={keyBusy}
-                  onClick={() => void handleRemoveKey()}
-                  title={t.removeKey}
-                  className="p-1.5 rounded-xl border border-white/[0.1] bg-white/[0.04] text-white/60 hover:text-rose-400 transition shrink-0"
+                  disabled={!keyInput.trim() || keyBusy}
+                  onClick={() => void handleSaveKey()}
+                  className="flex items-center gap-1 shrink-0 px-2.5 py-1.5 rounded-xl bg-white text-[#111113] text-[11px] font-semibold disabled:opacity-35 hover:bg-white/90 transition"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
+                  <KeyRound className="w-3 h-3" />
+                  {t.saveKey}
                 </button>
+                {isConfigured && (
+                  <button
+                    type="button"
+                    disabled={keyBusy}
+                    onClick={() => void handleRemoveKey()}
+                    title={t.removeKey}
+                    className="p-1.5 rounded-xl border border-white/[0.1] bg-white/[0.04] text-white/60 hover:text-rose-400 transition shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+              <p className="text-[10px] text-white/40 leading-relaxed">
+                {t.byokNotice}
+              </p>
+              {keyError && (
+                <p className="text-[10px] text-rose-400">{keyError}</p>
               )}
             </div>
-            <p className="text-[10px] text-white/40 leading-relaxed">
-              {t.byokNotice}
-            </p>
-            {keyError && (
-              <p className="text-[10px] text-rose-400">{keyError}</p>
-            )}
-          </div>
+          )}
         </div>
+        {draft.model_speed === "fastest" && (
+          <label className="block text-[11px] text-white/65">
+            {tr
+              ? "Hızlı karar modeli · isteğe bağlı"
+              : "Quick decision model · optional"}
+            <input
+              className="block w-full mt-1 mb-1 rounded-xl border border-white/10 bg-black/35 px-3 py-1.5 text-xs text-white"
+              value={draft.models[quickKey] ?? ""}
+              maxLength={90}
+              placeholder={tr ? "Yalnızca yerel kurallar" : "Local rules only"}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  models: { ...draft.models, [quickKey]: e.target.value },
+                })
+              }
+            />
+            {tr
+              ? "Basit komutlar önce cihazda çözülür. Belirsiz düğmeler için aynı sağlayıcıdan ikinci bir model seçebilirsiniz. Ek kullanım oluşabilir."
+              : "Simple commands run locally first. An optional second model from the same provider can identify ambiguous controls. Extra usage may apply."}
+          </label>
+        )}
 
         {/* HTTPS / Localhost URLs */}
         {(activeProv === "ollama" || activeProv === "openai") && (
@@ -544,7 +647,7 @@ export function SettingsWindow() {
                 setDraft((prev) =>
                   activeProv === "ollama"
                     ? { ...prev, ollama_base_url: val }
-                    : { ...prev, openai_base_url: val }
+                    : { ...prev, openai_base_url: val },
                 );
               }}
               className="w-full rounded-xl border border-white/[0.1] bg-black/35 px-3 py-1.5 text-xs text-white focus:outline-none focus:border-white/30"
@@ -816,6 +919,58 @@ export function SettingsWindow() {
               ? "Ekran seçili modele iletilir. Otomatik ses, kayıtlı Gemini veya OpenAI anahtarlarını kullanabilir."
               : "Screen sent to the selected model. Auto voice may use saved Gemini or OpenAI keys."}
           </p>
+        </section>
+        <section className="space-y-2 rounded-xl border border-white/10 p-3 text-[11px] text-white/65">
+          <div className="flex items-center justify-between">
+            <strong className="text-white">
+              MCP · {connection ? (tr ? "Açık" : "On") : tr ? "Kapalı" : "Off"}
+            </strong>
+            <button
+              type="button"
+              className="rounded-lg bg-white/10 px-3 py-1.5 text-white"
+              onClick={() => void changeMcp()}
+            >
+              {connection
+                ? tr
+                  ? "Bağlantıyı kapat"
+                  : "Disconnect"
+                : tr
+                  ? "Bu oturumda aç"
+                  : "Enable for session"}
+            </button>
+          </div>
+          <p>
+            {tr
+              ? "Yerel istemci durumu görebilir ve görevi durdurabilir. Her yeni görev ve her ekran paylaşımı için ayrı onay gerekir."
+              : "A local client can check status and stop a task. Each task and screenshot requires your approval."}
+          </p>
+          {connection && (
+            <>
+              <code className="block select-text">{connection.url}</code>
+              <div className="flex gap-2 text-white">
+                <button
+                  type="button"
+                  className="rounded-lg bg-white/10 px-3 py-1.5"
+                  onClick={() => void copyMcp(connection.url)}
+                >
+                  {tr ? "Adresi kopyala" : "Copy URL"}
+                </button>
+                <button
+                  type="button"
+                  className="rounded-lg bg-white/10 px-3 py-1.5"
+                  onClick={() => void copyMcp(connection.token)}
+                >
+                  {tr ? "Anahtarı kopyala" : "Copy token"}
+                </button>
+              </div>
+              <p>
+                {tr
+                  ? "Bearer anahtarını gizli tutun ve kullandıktan sonra panoyu temizleyin."
+                  : "Keep the bearer token private. Clear the clipboard after use."}
+              </p>
+            </>
+          )}
+          <p role="status">{mcpMessage}</p>
         </section>
         {/* Phase 2 WebSocket Bridge */}
         {bridgeStatus && (

@@ -19,6 +19,8 @@ pub struct ConversationTurn {
 
 #[derive(Debug, Error)]
 pub enum ProviderError {
+    #[error("{0}")]
+    Codex(&'static str),
     #[error("API key is missing for provider {0}. Please add your local key in Settings.")]
     MissingApiKey(String),
     #[error("Invalid or insecure provider URL: {0}")]
@@ -34,6 +36,7 @@ pub enum ProviderError {
 impl ProviderError {
     pub fn user_safe_message(&self) -> String {
         match self {
+            ProviderError::Codex(msg) => msg.to_string(),
             ProviderError::MissingApiKey(p) => {
                 format!("{p} API anahtarı eksik — Sistem Tepsisi > Ayarlar'dan ekleyin.")
             }
@@ -329,6 +332,17 @@ impl LlmClient {
         };
 
         match settings.active_provider {
+            ProviderKind::ChatGpt => {
+                crate::codex::plan(
+                    &settings.active_model(),
+                    system_prompt,
+                    history,
+                    screenshot_b64,
+                    mime_type,
+                    user_observation,
+                )
+                .await
+            }
             ProviderKind::Gemini => {
                 let api_key = get_key(ProviderKind::Gemini);
                 self.call_gemini(
@@ -1104,7 +1118,10 @@ pub fn resolve_tts_backend(settings: &AppSettings, secrets: &dyn SecretStore) ->
                 TtsBackend::TextOnly
             }
         }
-        ProviderKind::Gemini | ProviderKind::Anthropic | ProviderKind::Ollama => {
+        ProviderKind::ChatGpt
+        | ProviderKind::Gemini
+        | ProviderKind::Anthropic
+        | ProviderKind::Ollama => {
             if let Some(k) = gemini_key {
                 gemini_choice(k)
             } else if let Some(k) = openai_key {

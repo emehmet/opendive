@@ -715,6 +715,26 @@ impl AgentRuntime {
         prompt: String,
         _source: String,
     ) -> Result<bool, String> {
+        if let Some(state) = app.try_state::<crate::AppState>() {
+            state.mcp.dismiss().await;
+        }
+        self.submit_checked(app, prompt, None).await
+    }
+    pub(crate) async fn submit_external(
+        self: &Arc<Self>,
+        app: AppHandle,
+        prompt: String,
+        mode: AgentMode,
+        cancel: &CancellationToken,
+    ) -> Result<bool, String> {
+        self.submit_checked(app, prompt, Some((mode, cancel))).await
+    }
+    async fn submit_checked(
+        self: &Arc<Self>,
+        app: AppHandle,
+        prompt: String,
+        external: Option<(AgentMode, &CancellationToken)>,
+    ) -> Result<bool, String> {
         let _submit = self.submissions.lock().await;
         let trimmed = prompt.trim().to_string();
         if trimmed.is_empty() {
@@ -722,6 +742,9 @@ impl AgentRuntime {
         }
 
         if self.coordinator.is_active() {
+            if external.is_some() {
+                return Err("Desktop busy".into());
+            }
             let _ = app.emit_to(
                 "command-bar",
                 "agent:steered",
@@ -736,6 +759,9 @@ impl AgentRuntime {
             let s = self.settings.read().await;
             (s.mode, s.language.clone())
         };
+        if external.is_some_and(|(approved, token)| approved != mode || token.is_cancelled()) {
+            return Err("Expired".into());
+        }
         self.coordinator
             .is_autonomous
             .store(mode == AgentMode::Autonomous, Ordering::SeqCst);
@@ -791,6 +817,9 @@ impl AgentRuntime {
 
     pub async fn emergency_stop(&self, app: &AppHandle, reason: &str) {
         let _guard = self.submissions.lock().await;
+        if let Some(state) = app.try_state::<crate::AppState>() {
+            state.mcp.dismiss().await;
+        }
         self.coordinator.emergency_stop().await;
         if let Some(pill) = app.get_webview_window("command-bar") {
             platform_win::set_window_no_activate(&pill, false);
@@ -1163,16 +1192,32 @@ impl AgentRuntime {
             );
 
             let llm_start = Instant::now();
-            let llm_future = self.llm.call_vision_model(
-                &current_settings,
-                self.secrets.as_ref(),
-                &system_prompt,
-                &history_snapshot,
-                &frame.base64_data,
-                &frame.mime_type,
-                &observation,
-                thinking_budget,
-            );
+            let quick = if step == 1 && !has_tool_output && !declines_launch(&active_goal) {
+                tokio::select! {
+                    _=step_token.cancelled()=>continue,
+                    result=crate::decide::decide(&current_settings,&active_goal,&ui_tree,&frame,&self.llm,self.secrets.as_ref())=>result
+                }
+            } else {
+                None
+            };
+            let route = quick.as_ref().map_or("planner", |(route, _)| *route);
+            let llm_future = async {
+                if let Some((_, plan)) = quick {
+                    return Ok(plan);
+                }
+                self.llm
+                    .call_vision_model(
+                        &current_settings,
+                        self.secrets.as_ref(),
+                        &system_prompt,
+                        &history_snapshot,
+                        &frame.base64_data,
+                        &frame.mime_type,
+                        &observation,
+                        thinking_budget,
+                    )
+                    .await
+            };
 
             let raw_result = tokio::select! {
                 _ = step_token.cancelled() => {
@@ -1418,6 +1463,21 @@ impl AgentRuntime {
                 }
             }
 
+            // Input must still refer to the exact same control after any wait for approval.
+            if route != "planner" {
+                if let [AgentAction::ClickElement { id, .. }] = parsed.actions.as_slice() {
+                    let bounds = frame.monitor;
+                    let latest =
+                        tokio::task::spawn_blocking(move || read_active_ui_tree(&bounds)).await;
+                    if step_token.is_cancelled() {
+                        continue;
+                    }
+                    if !latest.is_ok_and(|live| crate::decide::unchanged(&ui_tree, &live, *id)) {
+                        self.emit_error(&app, step, "Control changed · Hedef değişti");
+                        break;
+                    }
+                }
+            }
             // 4. Execute ordered OS actions (chunking GUI segments & inline Computer-Use tools)
             let os_actions: Vec<AgentAction> = parsed
                 .actions
@@ -1941,7 +2001,7 @@ impl AgentRuntime {
                 .collect::<Vec<_>>()
                 .join(", ");
             self.record(format!(
-                "#{run_id}.{step} {kinds} · {} / {} / {llm_ms} / {exec_ms} ms",
+                "#{run_id}.{step} {route} · {kinds} · {} / {} / {llm_ms} / {exec_ms} ms",
                 frame.capture_ms, ui_tree.capture_ms
             ));
             let _ = app.emit_to(
@@ -1964,6 +2024,10 @@ impl AgentRuntime {
             }
             produced_tool_output |= !pending_tool_outputs.is_empty();
             let latest_mode = self.settings.read().await.mode;
+            if route != "planner" && step_had_gui && !self.coordinator.has_pending_steering() {
+                complete = true;
+                break;
+            }
             let is_final_turn = !step_had_gui
                 && !produced_tool_output
                 && (parsed.done
