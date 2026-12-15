@@ -1,0 +1,45 @@
+name: Native macOS tests
+on:
+  push:
+    paths: ["native/macos/**", ".github/workflows/native-mac.yml"]
+  pull_request:
+    paths: ["native/macos/**", ".github/workflows/native-mac.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  swift:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: native/macos
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Runtime and unit tests
+        run: |
+          set -o pipefail
+          python3 -m venv .venv
+          .venv/bin/python -m pip install -e '.[dev]' 2>&1 | tee "$RUNNER_TEMP/pip.log" || {
+            echo "::error::$(tail -6 "$RUNNER_TEMP/pip.log" | head -c 1500 | tr '\n' ' ')"
+            exit 1
+          }
+          .venv/bin/python -m pytest -o addopts= -q tests 2>&1 | tee "$RUNNER_TEMP/pytest.log" || {
+            echo "::error::$(tail -12 "$RUNNER_TEMP/pytest.log" | head -c 1500 | tr '\n' ' ')"
+            exit 1
+          }
+      - name: Swift tests
+        if: success() || failure()
+        run: |
+          set -o pipefail
+          app/scripts/test.sh 2>&1 | tee "$RUNNER_TEMP/swift.log" || {
+            echo "::error::$(grep -E 'error:|failed|recorded an issue' "$RUNNER_TEMP/swift.log" | head -c 2400 | tr '\n' ' ')"
+            exit 1
+          }
+          echo "::notice::$(tail -2 "$RUNNER_TEMP/swift.log" | tr '\n' ' ')"
+      - name: Build native app and verify signature
+        run: |
+          OPENDIVE_NATIVE_CONFIG=debug app/scripts/bundle.sh
+          codesign --verify --strict app/build/OpenDiveNative.app
