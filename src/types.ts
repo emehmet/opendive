@@ -58,6 +58,7 @@ export interface PublicSettings {
   max_steps: number;
   confirm_sensitive_actions: boolean;
   voice_reply_enabled: boolean;
+  hands_free_steering: boolean;
 }
 
 export interface OverlayPublicSettings {
@@ -97,12 +98,22 @@ export type AgentAction =
       to_y: number;
       label?: string;
     }
+  | { type: "drag_path"; points: AnnotationPoint[]; label?: string }
+  | { type: "click_element"; id: number; button?: string; double?: boolean }
   | { type: "type_text"; text: string; submit?: boolean }
   | { type: "hotkey"; keys: string[] }
   | { type: "scroll"; x?: number; y?: number; dx?: number; dy?: number }
   | { type: "wait"; ms: number }
   | { type: "open_url"; url: string }
   | { type: "launch_app"; app: string }
+  | { type: "switch_monitor"; monitor: number }
+  | { type: "focus_window"; title: string }
+  | { type: "manage_window"; title?: string; op: string; monitor?: number }
+  | { type: "run_shell"; command: string; timeout_ms?: number }
+  | { type: "system_query"; kind: string; arg?: string }
+  | { type: "system_control"; command: string; value?: number }
+  | { type: "clipboard_read" }
+  | { type: "clipboard_write"; text: string }
   | { type: "set_overlay_style"; style: OverlayStyle }
   | { type: "ask_confirm"; message: string; reason?: string };
 

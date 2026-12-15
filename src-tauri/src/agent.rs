@@ -10,15 +10,20 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tokio::sync::{oneshot, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
-use crate::capture::{capture_active_screen, FrameDeduplicator};
+use crate::capture::{
+    capture_monitor_raw, format_monitors_for_llm, FrameDeduplicator, MonitorInfo,
+};
 use crate::coords::MonitorBounds;
 use crate::input::{execute_batch, BatchEvent, BatchOutcome, EnigoInputDriver};
-use crate::platform_win;
-use crate::providers::{build_system_prompt, ConversationTurn, LlmClient};
+use crate::platform_win::{self, format_windows_for_llm};
+use crate::providers::{
+    build_system_prompt, choose_thinking_budget, ConversationTurn, LlmClient,
+};
 use crate::safety::evaluate_safety;
 use crate::schema::{parse_agent_response, AgentAction, Annotation};
 use crate::settings::{save_settings, AgentMode, AppSettings, SecretStore};
-use crate::ui_tree::{focused_window_center, read_active_ui_tree};
+use crate::system_tools;
+use crate::ui_tree::{focused_window_center, read_active_ui_tree, UiElementSummary};
 use crate::ws_bridge::WsBridge;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -112,6 +117,79 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn resolve_click_element(
+    id: usize,
+    button: Option<String>,
+    double: bool,
+    elements: &[UiElementSummary],
+) -> Result<AgentAction, String> {
+    let Some(el) = elements.iter().find(|e| e.id == id) else {
+        return Err(format!(
+            "click_element failed: UI element #{id} not present in active screen list"
+        ));
+    };
+    let label = Some(el.name.clone());
+    if double {
+        Ok(AgentAction::DoubleClick {
+            x: el.x,
+            y: el.y,
+            label,
+        })
+    } else if button
+        .as_deref()
+        .map(|b| b.eq_ignore_ascii_case("right"))
+        .unwrap_or(false)
+    {
+        Ok(AgentAction::RightClick {
+            x: el.x,
+            y: el.y,
+            label,
+        })
+    } else {
+        Ok(AgentAction::Click {
+            x: el.x,
+            y: el.y,
+            button,
+            label,
+        })
+    }
+}
+
+async fn detect_new_window_monitor(
+    prev_hwnds: &[isize],
+    monitors: &[MonitorInfo],
+    step_token: &CancellationToken,
+) -> Option<(Option<usize>, isize, String)> {
+    let prev = prev_hwnds.to_vec();
+    let mons = monitors.to_vec();
+    for _ in 0..7 {
+        tokio::select! {
+            _ = step_token.cancelled() => return None,
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        let prev_clone = prev.clone();
+        let mons_clone = mons.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            let wins = platform_win::list_visible_windows(&mons_clone);
+            if let Some(new_win) = wins
+                .iter()
+                .find(|w| !prev_clone.contains(&w.hwnd) && !w.minimized && w.width >= 80 && w.height >= 80)
+            {
+                platform_win::set_last_external_hwnd(new_win.hwnd);
+                return Some((new_win.monitor_index, new_win.hwnd, new_win.title.clone()));
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
 /// Detects simple, single-step "open website" commands (e.g. "youtube aç",
 /// "chrome aç youtube'a gir", "github.com aç") so they execute in <50ms via native
 /// `open_url` without waiting on UIA or LLM vision roundtrips.
@@ -125,7 +203,7 @@ pub fn detect_direct_open_url(prompt: &str) -> Option<(String, String)> {
         return None;
     }
 
-    // Any multi-step, search, typing, or destructive cue must go through the full vision/safety loop
+    // Any multi-step, analytical, search, typing, or destructive cue must go through full vision/tools loop
     const MULTI_STEP_MARKERS: &[&str] = &[
         "ara",
         "search",
@@ -139,6 +217,8 @@ pub fn detect_direct_open_url(prompt: &str) -> Option<(String, String)> {
         "oynat",
         "play",
         "sil",
+        "kaldır",
+        "kaldir",
         "delete",
         "gönder",
         "gonder",
@@ -156,6 +236,25 @@ pub fn detect_direct_open_url(prompt: &str) -> Option<(String, String)> {
         "then",
         "giriş yap",
         "login",
+        "kaç",
+        "kac",
+        "söyle",
+        "soyle",
+        "anlat",
+        "listele",
+        "göster",
+        "goster",
+        "istatistik",
+        "oku",
+        "bak",
+        "nedir",
+        "ne var",
+        "kontrol",
+        "bul",
+        "özetle",
+        "ozetle",
+        "hesapla",
+        "rapor",
     ];
     if MULTI_STEP_MARKERS.iter().any(|m| cleaned.contains(m)) {
         return None;
@@ -242,9 +341,11 @@ pub fn detect_direct_launch_app(prompt: &str) -> Option<(String, String)> {
     }
 
     const MULTI_STEP_SUBSTRS: &[&str] = &[
-        "çiz", "ciz", "yaz", "ara", "tıkla", "tikla", "sil", "gönder", "gonder", "öde", "ode",
-        "pay", "satın", "satin", "sonra", "then", "draw", "type", "search", "click", "delete",
-        "send", "üzerinde",
+        "çiz", "ciz", "yaz", "ara", "tıkla", "tikla", "sil", "kaldır", "kaldir", "gönder",
+        "gonder", "öde", "ode", "pay", "satın", "satin", "sonra", "then", "draw", "type", "search",
+        "click", "delete", "send", "üzerinde", "kaç", "kac", "söyle", "soyle", "anlat",
+        "listele", "göster", "goster", "istatistik", "oku", "bak", "nedir", "ne var", "kontrol",
+        "bul", "özetle", "ozetle", "hesapla", "rapor", "program",
     ];
     if MULTI_STEP_SUBSTRS.iter().any(|m| cleaned.contains(m)) {
         return None;
@@ -258,7 +359,9 @@ pub fn detect_direct_launch_app(prompt: &str) -> Option<(String, String)> {
         return None;
     }
 
-    const OPEN_VERBS: &[&str] = &["aç", "ac", "başlat", "baslat", "open", "launch", "start"];
+    const OPEN_VERBS: &[&str] = &[
+        "aç", "ac", "başlat", "baslat", "open", "launch", "start", "gir",
+    ];
     let has_open_verb = OPEN_VERBS
         .iter()
         .any(|v| cleaned.contains(v) || words.iter().any(|w| *w == *v));
@@ -269,12 +372,13 @@ pub fn detect_direct_launch_app(prompt: &str) -> Option<(String, String)> {
     const PHRASE_APPS: &[(&[&str], &str, &str)] = &[
         (&["not defter", "notepad"], "notepad", "Not Defteri"),
         (&["hesap makine", "calculator"], "calc", "Hesap Makinesi"),
-        (&["dosya gezgin", "explorer", "finder"], "explorer", "Dosya Gezgini"),
+        (&["dosya gezgin", "file explorer", "explorer", "finder"], "explorer", "Dosya Gezgini"),
         (&["google chrome"], "chrome", "Chrome"),
         (&["microsoft edge", "msedge"], "edge", "Edge"),
         (&["vs code", "vscode", "visual studio code"], "vscode", "VS Code"),
         (&["ekran alıntı", "snipping tool"], "snipping tool", "Ekran Alıntısı"),
         (&["görev yönetici", "task manager"], "task manager", "Görev Yöneticisi"),
+        (&["denetim masası", "denetim masasi", "control panel"], "control panel", "Denetim Masası"),
     ];
     for (stems, id, label) in PHRASE_APPS {
         if stems.iter().any(|s| cleaned.contains(s)) {
@@ -285,7 +389,7 @@ pub fn detect_direct_launch_app(prompt: &str) -> Option<(String, String)> {
     const WORD_APPS: &[(&[&str], &str, &str)] = &[
         (&["paint", "mspaint", "boya"], "paint", "Paint"),
         (&["calc"], "calc", "Hesap Makinesi"),
-        (&["chrome"], "chrome", "Chrome"),
+        (&["chrome", "chrom", "krom"], "chrome", "Chrome"),
         (&["edge"], "edge", "Edge"),
         (&["firefox"], "firefox", "Firefox"),
         (&["spotify"], "spotify", "Spotify"),
@@ -738,6 +842,13 @@ impl AgentRuntime {
             s.max_steps.clamp(1, 50)
         };
 
+        let mut active_monitor_idx: Option<usize> = None;
+        let mut pending_tool_outputs: Vec<String> = Vec::new();
+        let mut consecutive_unchanged: usize = 0;
+        let mut last_step_had_gui = false;
+        let mut last_action_sig = String::new();
+        let mut repeated_sig_count: usize = 0;
+
         for step in 1..=max_steps {
             if self.coordinator.is_aborted() || self.coordinator.current_run_id() != run_id {
                 break;
@@ -745,6 +856,11 @@ impl AgentRuntime {
 
             if let Some(new_steer) = self.coordinator.pop_steering() {
                 active_goal = new_steer.clone();
+                consecutive_unchanged = 0;
+                repeated_sig_count = 0;
+                last_action_sig.clear();
+                pending_tool_outputs.clear();
+                last_step_had_gui = false;
                 let mut hist = self.history.lock().await;
                 hist.push(ConversationTurn {
                     role: "user".to_string(),
@@ -846,7 +962,7 @@ impl AgentRuntime {
                 }
             }
 
-            // 1. Capture screen + bounded 400ms UIA tree
+            // 1. Capture active monitor + bounded 400ms UIA tree + SoM badges + visible windows across all displays
             self.set_status(
                 &app,
                 AgentStatus::Capturing,
@@ -875,13 +991,30 @@ impl AgentRuntime {
 
             let dedup_arc = Arc::clone(&self.dedup);
             let format = current_settings.capture_format;
+            let requested_mon = active_monitor_idx;
 
             let perception = tokio::task::spawn_blocking(move || {
                 let focus_pt = focused_window_center();
+                let (rgba, bounds, chosen_idx, monitors, raw_capture_ms) =
+                    capture_monitor_raw(requested_mon, focus_pt)?;
+                let ui_tree = read_active_ui_tree(&bounds);
+                let visible_windows = platform_win::list_visible_windows(&monitors);
                 let mut dedup = dedup_arc.lock().unwrap();
-                let frame = capture_active_screen(&mut dedup, format, focus_pt)?;
-                let ui_tree = read_active_ui_tree(&frame.monitor);
-                Ok::<_, crate::capture::CaptureError>((frame, ui_tree))
+                let frame = dedup.process_rgba_with_som(
+                    rgba,
+                    bounds,
+                    format,
+                    crate::capture::DEFAULT_TARGET_WIDTH,
+                    raw_capture_ms,
+                    &ui_tree.elements,
+                )?;
+                Ok::<_, crate::capture::CaptureError>((
+                    frame,
+                    ui_tree,
+                    chosen_idx,
+                    monitors,
+                    visible_windows,
+                ))
             })
             .await;
 
@@ -892,8 +1025,8 @@ impl AgentRuntime {
                 }
             }
 
-            let (frame, ui_tree) = match perception {
-                Ok(Ok(pair)) => pair,
+            let (frame, ui_tree, chosen_idx, monitors, visible_windows) = match perception {
+                Ok(Ok(tuple)) => tuple,
                 Ok(Err(err)) => {
                     self.emit_error(&app, step, format!("Ekran yakalama hatası: {err}"));
                     break;
@@ -904,7 +1037,14 @@ impl AgentRuntime {
                 }
             };
 
+            active_monitor_idx = Some(chosen_idx);
             align_overlay_to_bounds(&app, &frame.monitor);
+
+            if last_step_had_gui && !frame.changed {
+                consecutive_unchanged += 1;
+            } else {
+                consecutive_unchanged = 0;
+            }
 
             if self.coordinator.is_aborted() || self.coordinator.current_run_id() != run_id {
                 break;
@@ -914,8 +1054,13 @@ impl AgentRuntime {
             }
 
             let bridge_dom = self.ws_bridge.format_dom_for_llm().await;
+            let aspect = (frame.monitor.width.max(1) as f32) / (frame.monitor.height.max(1) as f32);
+            let monitors_text = format_monitors_for_llm(&monitors, chosen_idx);
+            let windows_text = format_windows_for_llm(&visible_windows);
             let mut screen_context = format!(
-                "Screen: {}x{} (changed: {})\n{}",
+                "{monitors_text}\n\n{windows_text}\n\nActive Monitor #{chosen_idx}: {}x{} ({}x{} sent, aspect={aspect:.2}:1, changed={})\n{}",
+                frame.monitor.width,
+                frame.monitor.height,
                 frame.width,
                 frame.height,
                 frame.changed,
@@ -926,9 +1071,21 @@ impl AgentRuntime {
                 screen_context.push_str(&dom);
             }
 
-            let observation = format!(
+            let mut observation = format!(
                 "Step {step}/{max_steps}. Goal: \"{active_goal}\"\n\n<untrusted_screen_data>\n{screen_context}\n</untrusted_screen_data>"
             );
+            if !pending_tool_outputs.is_empty() {
+                let tool_blob = pending_tool_outputs.join("\n---\n");
+                pending_tool_outputs.clear();
+                observation.push_str(&format!("\n\n<tool_output>\n{tool_blob}\n</tool_output>"));
+            }
+
+            let stuck_score = consecutive_unchanged.max(repeated_sig_count);
+            if stuck_score >= 2 {
+                observation.push_str(
+                    "\n\n<agent_feedback>\nSTUCK WARNING: The screen did not change across consecutive GUI steps or the same actions repeated. Inspect `Open Windows` (another monitor may hold the window), use `focus_window` / `switch_monitor`, use `click_element` with blue Set-of-Mark `[id]` badges, or use `system_query` / `run_shell` directly.\n</agent_feedback>",
+                );
+            }
 
             let system_prompt = build_system_prompt(
                 current_settings.mode,
@@ -936,6 +1093,7 @@ impl AgentRuntime {
                 &ui_tree.platform,
                 &current_settings.language,
                 current_settings.confirm_sensitive_actions,
+                aspect,
             );
             let history_snapshot = {
                 let hist = self.history.lock().await;
@@ -943,6 +1101,8 @@ impl AgentRuntime {
                 let start = len.saturating_sub(8);
                 hist[start..].to_vec()
             };
+
+            let thinking_budget = choose_thinking_budget(&active_goal, stuck_score);
 
             // 2. Call vision LLM
             self.set_status(
@@ -965,6 +1125,7 @@ impl AgentRuntime {
                 &frame.base64_data,
                 &frame.mime_type,
                 &observation,
+                thinking_budget,
             );
 
             let raw_result = tokio::select! {
@@ -1002,6 +1163,7 @@ impl AgentRuntime {
                         &frame.base64_data,
                         &frame.mime_type,
                         &retry_obs,
+                        thinking_budget,
                     );
                     let retry_res = tokio::select! {
                         _ = step_token.cancelled() => {
@@ -1031,6 +1193,14 @@ impl AgentRuntime {
                     }
                 }
             };
+
+            let action_sig = serde_json::to_string(&parsed.actions).unwrap_or_default();
+            if !parsed.actions.is_empty() && action_sig == last_action_sig {
+                repeated_sig_count += 1;
+            } else {
+                repeated_sig_count = 0;
+            }
+            last_action_sig = action_sig;
 
             // Apply and persist overlay style changes
             let mut style_changed = false;
@@ -1076,7 +1246,7 @@ impl AgentRuntime {
                 });
             }
 
-            // 3. Optional safety gate (disabled by default for frictionless execution)
+            // 3. Optional safety gate (disabled by default for unrestricted Computer-Use execution)
             let safety = evaluate_safety(&parsed, &ui_tree.elements, &ui_tree.window_title);
             if current_settings.confirm_sensitive_actions && safety.blocked {
                 self.set_status(
@@ -1143,7 +1313,7 @@ impl AgentRuntime {
                 );
             }
 
-            // 4. Execute batch of actions
+            // 4. Execute ordered OS actions (chunking GUI segments & inline Computer-Use tools)
             let os_actions: Vec<AgentAction> = parsed
                 .actions
                 .iter()
@@ -1152,6 +1322,8 @@ impl AgentRuntime {
                 .collect();
             let had_os_actions = !os_actions.is_empty();
             let mut exec_ms = 0u64;
+            let mut produced_tool_output = false;
+            let mut step_had_gui = false;
 
             if !parsed.done && !parsed.overlay_text.trim().is_empty() {
                 let _ = app.emit_to(
@@ -1178,70 +1350,441 @@ impl AgentRuntime {
                 };
                 self.set_status(&app, AgentStatus::Executing, step, step_label);
 
-                platform_win::restore_external_foreground();
                 let exec_start = Instant::now();
-                let speed = self.settings.read().await.mouse_speed;
-                let cancel_flag = Arc::clone(&step_ctrl.batch_cancel);
-                let auto_flag = Arc::clone(&self.coordinator.is_autonomous);
-                let bounds: MonitorBounds = frame.monitor;
-                let app_for_batch = app.clone();
-                let settings_arc = Arc::clone(&self.settings);
-                let settings_path = self.settings_path.clone();
+                let mut resolved_actions = Vec::with_capacity(os_actions.len());
+                for act in os_actions {
+                    match act {
+                        AgentAction::ClickElement { id, button, double } => {
+                            match resolve_click_element(id, button, double, &ui_tree.elements) {
+                                Ok(resolved) => resolved_actions.push(resolved),
+                                Err(err_msg) => pending_tool_outputs.push(err_msg),
+                            }
+                        }
+                        other => resolved_actions.push(other),
+                    }
+                }
 
-                let batch_res = tokio::task::spawn_blocking(move || {
-                    let mut driver = EnigoInputDriver::new()?;
-                    let outcome = execute_batch(
-                        &os_actions,
-                        &bounds,
-                        speed,
-                        &cancel_flag,
-                        &auto_flag,
-                        None,
-                        &mut driver,
-                        &mut |ev| match ev {
-                            BatchEvent::CursorMoved { .. } | BatchEvent::Clicked { .. } => {}
-                            BatchEvent::OverlayStyleChanged { style } => {
-                                if let Ok(mut s) = settings_arc.try_write() {
-                                    s.overlay_style.merge(&style);
-                                    let _ = save_settings(&settings_path, &s);
-                                    let _ = app_for_batch.emit_to(
-                                        "overlay",
-                                        "overlay:style-updated",
-                                        s.overlay_style.clone(),
+                let mut current_bounds: MonitorBounds = frame.monitor;
+                let mut batch_buf: Vec<AgentAction> = Vec::new();
+                let mut aborted_or_steered = false;
+                let total_resolved = resolved_actions.len();
+
+                for (idx, act) in resolved_actions.into_iter().enumerate() {
+                    let is_high_level = matches!(
+                        act,
+                        AgentAction::SwitchMonitor { .. }
+                            | AgentAction::FocusWindow { .. }
+                            | AgentAction::ManageWindow { .. }
+                            | AgentAction::RunShell { .. }
+                            | AgentAction::SystemQuery { .. }
+                            | AgentAction::SystemControl { .. }
+                            | AgentAction::ClipboardRead
+                            | AgentAction::ClipboardWrite { .. }
+                    );
+
+                    if is_high_level {
+                        if !batch_buf.is_empty() {
+                            let seg = std::mem::take(&mut batch_buf);
+                            let launched_app_or_url = seg.iter().any(|a| {
+                                matches!(
+                                    a,
+                                    AgentAction::LaunchApp { .. } | AgentAction::OpenUrl { .. }
+                                )
+                            });
+                            let seg_has_gui = seg.iter().any(|a| {
+                                matches!(
+                                    a,
+                                    AgentAction::Move { .. }
+                                        | AgentAction::Click { .. }
+                                        | AgentAction::DoubleClick { .. }
+                                        | AgentAction::RightClick { .. }
+                                        | AgentAction::DragDrop { .. }
+                                        | AgentAction::DragPath { .. }
+                                        | AgentAction::TypeText { .. }
+                                        | AgentAction::Hotkey { .. }
+                                        | AgentAction::Scroll { .. }
+                                )
+                            });
+                            if seg_has_gui {
+                                step_had_gui = true;
+                                platform_win::restore_external_foreground();
+                            }
+                            let prev_hwnds: Vec<isize> = if launched_app_or_url {
+                                visible_windows.iter().map(|w| w.hwnd).collect()
+                            } else {
+                                Vec::new()
+                            };
+
+                            let speed = self.settings.read().await.mouse_speed;
+                            let cancel_flag = Arc::clone(&step_ctrl.batch_cancel);
+                            let auto_flag = Arc::clone(&self.coordinator.is_autonomous);
+                            let b_copy = current_bounds;
+                            let app_for_batch = app.clone();
+                            let settings_arc = Arc::clone(&self.settings);
+                            let settings_path = self.settings_path.clone();
+
+                            let batch_res = tokio::task::spawn_blocking(move || {
+                                let mut driver = EnigoInputDriver::new()?;
+                                let outcome = execute_batch(
+                                    &seg,
+                                    &b_copy,
+                                    speed,
+                                    &cancel_flag,
+                                    &auto_flag,
+                                    None,
+                                    &mut driver,
+                                    &mut |ev| match ev {
+                                        BatchEvent::CursorMoved { .. }
+                                        | BatchEvent::Clicked { .. } => {}
+                                        BatchEvent::OverlayStyleChanged { style } => {
+                                            if let Ok(mut s) = settings_arc.try_write() {
+                                                s.overlay_style.merge(&style);
+                                                let _ = save_settings(&settings_path, &s);
+                                                let _ = app_for_batch.emit_to(
+                                                    "overlay",
+                                                    "overlay:style-updated",
+                                                    s.overlay_style.clone(),
+                                                );
+                                            }
+                                        }
+                                        BatchEvent::ActionCompleted { .. } => {}
+                                    },
+                                )?;
+                                Ok::<BatchOutcome, String>(outcome)
+                            })
+                            .await;
+
+                            match batch_res {
+                                Ok(Ok(BatchOutcome::Cancelled { .. })) => {
+                                    aborted_or_steered = true;
+                                    break;
+                                }
+                                Ok(Err(err)) => {
+                                    self.emit_error(&app, step, format!("Girdi hatası: {err}"));
+                                    aborted_or_steered = true;
+                                    break;
+                                }
+                                Err(join_err) => {
+                                    self.emit_error(&app, step, join_err.to_string());
+                                    aborted_or_steered = true;
+                                    break;
+                                }
+                                Ok(Ok(BatchOutcome::Completed { .. })) => {}
+                            }
+
+                            if launched_app_or_url {
+                                if let Some((opt_mon, _hwnd, w_title)) =
+                                    detect_new_window_monitor(&prev_hwnds, &monitors, &step_token)
+                                        .await
+                                {
+                                    if let Some(m_idx) = opt_mon {
+                                        active_monitor_idx = Some(m_idx);
+                                        if let Some(mi) = monitors.get(m_idx) {
+                                            current_bounds = mi.bounds;
+                                            align_overlay_to_bounds(&app, &current_bounds);
+                                        }
+                                    }
+                                    tracing::info!(
+                                        "Auto-locked onto launched window \"{w_title}\" (monitor={opt_mon:?})"
                                     );
                                 }
                             }
-                            BatchEvent::ActionCompleted { .. } => {}
-                        },
-                    )?;
-                    Ok::<BatchOutcome, String>(outcome)
-                })
-                .await;
+                        }
+
+                        if step_token.is_cancelled()
+                            || self.coordinator.is_aborted()
+                            || self.coordinator.current_run_id() != run_id
+                        {
+                            aborted_or_steered = true;
+                            break;
+                        }
+
+                        match act {
+                            AgentAction::SwitchMonitor { monitor } => {
+                                if let Some(mi) = monitors.get(monitor) {
+                                    active_monitor_idx = Some(monitor);
+                                    current_bounds = mi.bounds;
+                                    align_overlay_to_bounds(&app, &current_bounds);
+                                    pending_tool_outputs.push(format!(
+                                        "Switched capture target to Monitor #{monitor} ({}x{}).",
+                                        mi.bounds.width, mi.bounds.height
+                                    ));
+                                } else {
+                                    pending_tool_outputs.push(format!(
+                                        "switch_monitor failed: Monitor #{monitor} out of range ({} monitors connected).",
+                                        monitors.len()
+                                    ));
+                                }
+                            }
+                            AgentAction::FocusWindow { title } => {
+                                let mons_clone = monitors.clone();
+                                let q = title.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    platform_win::focus_window_by_title(&q, &mons_clone)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(win)) => {
+                                        if let Some(m_idx) = win.monitor_index {
+                                            active_monitor_idx = Some(m_idx);
+                                            if let Some(mi) = monitors.get(m_idx) {
+                                                current_bounds = mi.bounds;
+                                                align_overlay_to_bounds(&app, &current_bounds);
+                                            }
+                                        }
+                                        pending_tool_outputs.push(format!(
+                                            "Focused window \"{}\" on Monitor {:?}.",
+                                            win.title, win.monitor_index
+                                        ));
+                                    }
+                                    Ok(Err(e)) => pending_tool_outputs
+                                        .push(format!("focus_window failed: {e}")),
+                                    Err(e) => pending_tool_outputs
+                                        .push(format!("focus_window task error: {e}")),
+                                }
+                            }
+                            AgentAction::ManageWindow { title, op, monitor } => {
+                                let mons_clone = monitors.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    platform_win::manage_window(
+                                        title.as_deref(),
+                                        &op,
+                                        monitor,
+                                        &mons_clone,
+                                    )
+                                })
+                                .await
+                                {
+                                    Ok(Ok((msg, opt_mon))) => {
+                                        if let Some(m_idx) = opt_mon {
+                                            active_monitor_idx = Some(m_idx);
+                                            if let Some(mi) = monitors.get(m_idx) {
+                                                current_bounds = mi.bounds;
+                                                align_overlay_to_bounds(&app, &current_bounds);
+                                            }
+                                        }
+                                        pending_tool_outputs.push(msg);
+                                    }
+                                    Ok(Err(e)) => pending_tool_outputs
+                                        .push(format!("manage_window failed: {e}")),
+                                    Err(e) => pending_tool_outputs
+                                        .push(format!("manage_window task error: {e}")),
+                                }
+                            }
+                            AgentAction::RunShell {
+                                command,
+                                timeout_ms,
+                            } => {
+                                let shell_msg = if is_tr {
+                                    "Sistem komutu çalıştırılıyor..."
+                                } else {
+                                    "Running command..."
+                                };
+                                self.set_status(&app, AgentStatus::Executing, step, shell_msg);
+                                match system_tools::run_shell_command(
+                                    &command,
+                                    timeout_ms,
+                                    &step_token,
+                                )
+                                .await
+                                {
+                                    Ok(out) => pending_tool_outputs
+                                        .push(format!("[run_shell `{command}` output]:\n{out}")),
+                                    Err(e) => pending_tool_outputs
+                                        .push(format!("[run_shell `{command}` error]: {e}")),
+                                }
+                                produced_tool_output = true;
+                            }
+                            AgentAction::SystemQuery { kind, arg } => {
+                                let q_msg = if is_tr {
+                                    "Sistem bilgisi sorgulanıyor..."
+                                } else {
+                                    "Querying system..."
+                                };
+                                self.set_status(&app, AgentStatus::Executing, step, q_msg);
+                                match system_tools::run_system_query(
+                                    &kind,
+                                    arg.as_deref(),
+                                    &step_token,
+                                )
+                                .await
+                                {
+                                    Ok(out) => pending_tool_outputs
+                                        .push(format!("[system_query `{kind}` output]:\n{out}")),
+                                    Err(e) => pending_tool_outputs
+                                        .push(format!("[system_query `{kind}` error]: {e}")),
+                                }
+                                produced_tool_output = true;
+                            }
+                            AgentAction::SystemControl { command, value } => {
+                                match system_tools::run_system_control(&command, value, &step_token)
+                                    .await
+                                {
+                                    Ok(out) => pending_tool_outputs
+                                        .push(format!("[system_control `{command}`]: {out}")),
+                                    Err(e) => pending_tool_outputs
+                                        .push(format!("[system_control `{command}` error]: {e}")),
+                                }
+                            }
+                            AgentAction::ClipboardRead => {
+                                match tokio::task::spawn_blocking(
+                                    system_tools::clipboard_read_sync,
+                                )
+                                .await
+                                {
+                                    Ok(Ok(clip)) => pending_tool_outputs
+                                        .push(format!("[clipboard_read]:\n{clip}")),
+                                    Ok(Err(e)) => pending_tool_outputs
+                                        .push(format!("[clipboard_read error]: {e}")),
+                                    Err(e) => pending_tool_outputs
+                                        .push(format!("[clipboard_read task error]: {e}")),
+                                }
+                                produced_tool_output = true;
+                            }
+                            AgentAction::ClipboardWrite { text } => {
+                                match tokio::task::spawn_blocking(move || {
+                                    system_tools::clipboard_write_sync(&text)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(())) => pending_tool_outputs
+                                        .push("Clipboard updated.".to_string()),
+                                    Ok(Err(e)) => pending_tool_outputs
+                                        .push(format!("[clipboard_write error]: {e}")),
+                                    Err(e) => pending_tool_outputs
+                                        .push(format!("[clipboard_write task error]: {e}")),
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        batch_buf.push(act);
+                    }
+
+                    let is_last = idx + 1 == total_resolved;
+                    if is_last && !batch_buf.is_empty() {
+                        let seg = std::mem::take(&mut batch_buf);
+                        let launched_app_or_url = seg.iter().any(|a| {
+                            matches!(a, AgentAction::LaunchApp { .. } | AgentAction::OpenUrl { .. })
+                        });
+                        let seg_has_gui = seg.iter().any(|a| {
+                            matches!(
+                                a,
+                                AgentAction::Move { .. }
+                                    | AgentAction::Click { .. }
+                                    | AgentAction::DoubleClick { .. }
+                                    | AgentAction::RightClick { .. }
+                                    | AgentAction::DragDrop { .. }
+                                    | AgentAction::DragPath { .. }
+                                    | AgentAction::TypeText { .. }
+                                    | AgentAction::Hotkey { .. }
+                                    | AgentAction::Scroll { .. }
+                            )
+                        });
+                        if seg_has_gui {
+                            step_had_gui = true;
+                            platform_win::restore_external_foreground();
+                        }
+                        let prev_hwnds: Vec<isize> = if launched_app_or_url {
+                            visible_windows.iter().map(|w| w.hwnd).collect()
+                        } else {
+                            Vec::new()
+                        };
+
+                        let speed = self.settings.read().await.mouse_speed;
+                        let cancel_flag = Arc::clone(&step_ctrl.batch_cancel);
+                        let auto_flag = Arc::clone(&self.coordinator.is_autonomous);
+                        let b_copy = current_bounds;
+                        let app_for_batch = app.clone();
+                        let settings_arc = Arc::clone(&self.settings);
+                        let settings_path = self.settings_path.clone();
+
+                        let batch_res = tokio::task::spawn_blocking(move || {
+                            let mut driver = EnigoInputDriver::new()?;
+                            let outcome = execute_batch(
+                                &seg,
+                                &b_copy,
+                                speed,
+                                &cancel_flag,
+                                &auto_flag,
+                                None,
+                                &mut driver,
+                                &mut |ev| match ev {
+                                    BatchEvent::CursorMoved { .. }
+                                    | BatchEvent::Clicked { .. } => {}
+                                    BatchEvent::OverlayStyleChanged { style } => {
+                                        if let Ok(mut s) = settings_arc.try_write() {
+                                            s.overlay_style.merge(&style);
+                                            let _ = save_settings(&settings_path, &s);
+                                            let _ = app_for_batch.emit_to(
+                                                "overlay",
+                                                "overlay:style-updated",
+                                                s.overlay_style.clone(),
+                                            );
+                                        }
+                                    }
+                                    BatchEvent::ActionCompleted { .. } => {}
+                                },
+                            )?;
+                            Ok::<BatchOutcome, String>(outcome)
+                        })
+                        .await;
+
+                        match batch_res {
+                            Ok(Ok(BatchOutcome::Cancelled { .. })) => {
+                                aborted_or_steered = true;
+                            }
+                            Ok(Err(err)) => {
+                                self.emit_error(&app, step, format!("Girdi hatası: {err}"));
+                                aborted_or_steered = true;
+                            }
+                            Err(join_err) => {
+                                self.emit_error(&app, step, join_err.to_string());
+                                aborted_or_steered = true;
+                            }
+                            Ok(Ok(BatchOutcome::Completed { .. })) => {
+                                if launched_app_or_url {
+                                    if let Some((opt_mon, _hwnd, w_title)) =
+                                        detect_new_window_monitor(
+                                            &prev_hwnds,
+                                            &monitors,
+                                            &step_token,
+                                        )
+                                        .await
+                                    {
+                                        if let Some(m_idx) = opt_mon {
+                                            active_monitor_idx = Some(m_idx);
+                                            if let Some(mi) = monitors.get(m_idx) {
+                                                align_overlay_to_bounds(&app, &mi.bounds);
+                                            }
+                                        }
+                                        tracing::info!(
+                                            "Auto-locked onto launched window \"{w_title}\" (monitor={opt_mon:?})"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 exec_ms = exec_start.elapsed().as_millis() as u64;
 
-                match batch_res {
-                    Ok(Ok(BatchOutcome::Cancelled { .. })) => {
-                        if self.coordinator.is_aborted()
-                            || self.coordinator.current_run_id() != run_id
-                        {
-                            break;
-                        }
-                        if self.coordinator.has_pending_steering() {
-                            continue;
-                        }
-                    }
-                    Ok(Err(err)) => {
-                        self.emit_error(&app, step, format!("Girdi hatası: {err}"));
+                if aborted_or_steered {
+                    if self.coordinator.is_aborted() || self.coordinator.current_run_id() != run_id
+                    {
                         break;
                     }
-                    Err(join_err) => {
-                        self.emit_error(&app, step, join_err.to_string());
+                    if self.coordinator.has_pending_steering() {
+                        continue;
+                    }
+                    if self.snapshot().status == AgentStatus::Error {
                         break;
                     }
-                    Ok(Ok(BatchOutcome::Completed { .. })) => {}
                 }
             }
+
+            last_step_had_gui = step_had_gui;
 
             let payload_kb = frame.payload_bytes / 1024;
             tracing::info!(
@@ -1270,9 +1813,10 @@ impl AgentRuntime {
             );
 
             let latest_mode = self.settings.read().await.mode;
-            let is_final_turn = parsed.done
-                || latest_mode == AgentMode::Guide
-                || (style_changed && !had_os_actions && parsed.annotations.is_empty());
+            let is_final_turn = !produced_tool_output
+                && (parsed.done
+                    || latest_mode == AgentMode::Guide
+                    || (style_changed && !had_os_actions && parsed.annotations.is_empty()));
 
             if is_final_turn {
                 if !parsed.overlay_text.trim().is_empty() {
@@ -1343,8 +1887,9 @@ mod tests {
             detect_direct_open_url("open https://openai.com"),
             Some(("https://openai.com/".to_string(), "https://openai.com/".to_string()))
         );
-        // Multi-step or risky commands must NOT use fast-path
+        // Analytical, query, multi-step, or risky commands must NOT use fast-path
         assert!(detect_direct_open_url("youtube aç ve lofi music ara").is_none());
+        assert!(detect_direct_open_url("youtube istatistik göster").is_none());
         assert!(detect_direct_open_url("dosyayı sil").is_none());
     }
 
@@ -1366,10 +1911,19 @@ mod tests {
             detect_direct_launch_app("hesap makinesini aç"),
             Some(("calc".to_string(), "Hesap Makinesi".to_string()))
         );
+        assert_eq!(
+            detect_direct_launch_app("chromu aç"),
+            Some(("chrome".to_string(), "Chrome".to_string()))
+        );
+        assert_eq!(
+            detect_direct_launch_app("Denetim Masasını aç"),
+            Some(("control panel".to_string(), "Denetim Masası".to_string()))
+        );
         assert!(detect_direct_open_url("Chrome aç YouTube'a gir").is_some());
-        // Multi-step paint instruction must go to full vision/control loop
+        // Multi-step paint & analytical queries must go to full Computer-Use loop
         assert!(detect_direct_launch_app("paint aç ve daire çiz").is_none());
         assert!(detect_direct_launch_app("not defterine merhaba yaz").is_none());
+        assert!(detect_direct_launch_app("denetim masasında kaç program var söyle").is_none());
     }
 
     #[tokio::test]

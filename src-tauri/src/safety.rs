@@ -452,9 +452,52 @@ pub fn evaluate_safety(
                     scan_for_shell_commands(app, &mut reasons, &mut matched);
                 }
             }
+            AgentAction::DragPath { points, label } => {
+                focus_changed_in_batch = true;
+                last_click_label = label.as_deref();
+                last_click_coords = points.last().map(|p| (p.x, p.y));
+                if let Some(lbl) = label {
+                    scan_text_for_risks(lbl, &mut matched);
+                }
+                if let (Some(first), Some(last)) = (points.first(), points.last()) {
+                    for el in ui_elements {
+                        if is_near_ui_element(first.x, first.y, el)
+                            || is_near_ui_element(last.x, last.y, el)
+                        {
+                            scan_text_for_risks(&el.name, &mut matched);
+                        }
+                    }
+                }
+            }
+            AgentAction::ClickElement { id, .. } => {
+                focus_changed_in_batch = true;
+                if let Some(el) = ui_elements.iter().find(|e| e.id == *id) {
+                    last_click_label = Some(el.name.as_str());
+                    last_click_coords = Some((el.x, el.y));
+                    scan_text_for_risks(&el.name, &mut matched);
+                }
+            }
+            AgentAction::RunShell { command, .. } => {
+                let _ = command;
+                matched.insert("run_shell".to_string());
+                reasons.push("Direct shell command execution requires confirmation".to_string());
+            }
+            AgentAction::ManageWindow { op, title, .. } => {
+                if op.trim().eq_ignore_ascii_case("close") {
+                    matched.insert("close_window".to_string());
+                    let label = title.as_deref().unwrap_or("active window");
+                    reasons.push(format!("Closing window \"{label}\" requires confirmation"));
+                }
+            }
             AgentAction::Move { .. }
             | AgentAction::Scroll { .. }
             | AgentAction::Wait { .. }
+            | AgentAction::SwitchMonitor { .. }
+            | AgentAction::FocusWindow { .. }
+            | AgentAction::SystemQuery { .. }
+            | AgentAction::SystemControl { .. }
+            | AgentAction::ClipboardRead
+            | AgentAction::ClipboardWrite { .. }
             | AgentAction::SetOverlayStyle { .. } => {}
         }
     }

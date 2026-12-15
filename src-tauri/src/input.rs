@@ -2,7 +2,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+#[cfg(not(target_os = "windows"))]
+use enigo::Coordinate;
+use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use serde::{Deserialize, Serialize};
 
 use crate::coords::{
@@ -46,6 +48,9 @@ pub trait InputDriver {
     fn mouse_button(&mut self, button: MouseBtn, dir: PressDir) -> Result<(), String>;
     fn scroll(&mut self, dx: i32, dy: i32) -> Result<(), String>;
     fn type_text(&mut self, text: &str) -> Result<(), String>;
+    fn paste_text_fast(&mut self, _text: &str) -> Result<bool, String> {
+        Ok(false)
+    }
     fn press_hotkey(&mut self, keys: &[String]) -> Result<(), String>;
     fn open_url(&mut self, url: &str) -> Result<(), String>;
     fn launch_app(&mut self, app: &str) -> Result<(), String>;
@@ -81,12 +86,22 @@ fn to_enigo_dir(dir: PressDir) -> Direction {
 
 impl InputDriver for EnigoInputDriver {
     fn move_mouse_abs(&mut self, x: i32, y: i32) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        {
+            return crate::platform_win::set_cursor_pos_virtual(x, y);
+        }
+        #[cfg(not(target_os = "windows"))]
         self.enigo
             .move_mouse(x, y, Coordinate::Abs)
             .map_err(|e| e.to_string())
     }
 
     fn cursor_location(&self) -> Result<(i32, i32), String> {
+        #[cfg(target_os = "windows")]
+        {
+            return crate::platform_win::get_cursor_pos_virtual();
+        }
+        #[cfg(not(target_os = "windows"))]
         self.enigo.location().map_err(|e| e.to_string())
     }
 
@@ -112,6 +127,18 @@ impl InputDriver for EnigoInputDriver {
 
     fn type_text(&mut self, text: &str) -> Result<(), String> {
         self.enigo.text(text).map_err(|e| e.to_string())
+    }
+
+    fn paste_text_fast(&mut self, text: &str) -> Result<bool, String> {
+        if crate::system_tools::clipboard_write_sync(text).is_err() {
+            return Ok(false);
+        }
+        #[cfg(target_os = "macos")]
+        let paste_keys = ["meta".to_string(), "v".to_string()];
+        #[cfg(not(target_os = "macos"))]
+        let paste_keys = ["ctrl".to_string(), "v".to_string()];
+        self.press_hotkey(&paste_keys)?;
+        Ok(true)
     }
 
     fn press_hotkey(&mut self, keys: &[String]) -> Result<(), String> {
@@ -391,15 +418,92 @@ pub fn execute_batch(
                     button: "drag_drop".to_string(),
                 });
             }
+            AgentAction::DragPath { points, .. } => {
+                if points.len() >= 2 {
+                    if !smooth_move(
+                        driver,
+                        points[0].x,
+                        points[0].y,
+                        bounds,
+                        speed,
+                        cancel,
+                        is_autonomous,
+                        step_delay_override_ms,
+                        on_event,
+                    )? {
+                        return Ok(BatchOutcome::Cancelled { executed });
+                    }
+                    if should_abort(cancel, is_autonomous) {
+                        return Ok(BatchOutcome::Cancelled { executed });
+                    }
+
+                    driver.mouse_button(MouseBtn::Left, PressDir::Press)?;
+                    let mut seg_err: Option<String> = None;
+                    let mut cancelled = false;
+                    let path_speed = if points.len() > 4 {
+                        MouseSpeed::Ultra
+                    } else {
+                        speed
+                    };
+                    for pt in &points[1..] {
+                        match smooth_move(
+                            driver,
+                            pt.x,
+                            pt.y,
+                            bounds,
+                            path_speed,
+                            cancel,
+                            is_autonomous,
+                            step_delay_override_ms,
+                            on_event,
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                cancelled = true;
+                                break;
+                            }
+                            Err(e) => {
+                                seg_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    let release_res = driver.mouse_button(MouseBtn::Left, PressDir::Release);
+                    if let Some(e) = seg_err {
+                        return Err(e);
+                    }
+                    release_res?;
+                    if cancelled {
+                        return Ok(BatchOutcome::Cancelled { executed });
+                    }
+                    if let Some(last) = points.last() {
+                        on_event(BatchEvent::Clicked {
+                            x: last.x,
+                            y: last.y,
+                            button: "drag_path".to_string(),
+                        });
+                    }
+                }
+            }
             AgentAction::TypeText { text, submit } => {
                 if !text.is_empty() {
-                    let chars: Vec<char> = text.chars().collect();
-                    for chunk in chars.chunks(4) {
-                        if should_abort(cancel, is_autonomous) {
-                            return Ok(BatchOutcome::Cancelled { executed });
+                    if should_abort(cancel, is_autonomous) {
+                        return Ok(BatchOutcome::Cancelled { executed });
+                    }
+                    let used_fast_paste = if text.contains('\n') || text.chars().count() > 48 {
+                        driver.paste_text_fast(text)?
+                    } else {
+                        false
+                    };
+                    if !used_fast_paste {
+                        let chars: Vec<char> = text.chars().collect();
+                        for chunk in chars.chunks(4) {
+                            if should_abort(cancel, is_autonomous) {
+                                return Ok(BatchOutcome::Cancelled { executed });
+                            }
+                            let piece: String = chunk.iter().collect();
+                            driver.type_text(&piece)?;
                         }
-                        let piece: String = chunk.iter().collect();
-                        driver.type_text(&piece)?;
                     }
                 }
                 if *submit {
@@ -460,7 +564,16 @@ pub fn execute_batch(
                     style: style.clone(),
                 });
             }
-            AgentAction::AskConfirm { .. } => {}
+            AgentAction::ClickElement { .. }
+            | AgentAction::SwitchMonitor { .. }
+            | AgentAction::FocusWindow { .. }
+            | AgentAction::ManageWindow { .. }
+            | AgentAction::RunShell { .. }
+            | AgentAction::SystemQuery { .. }
+            | AgentAction::SystemControl { .. }
+            | AgentAction::ClipboardRead
+            | AgentAction::ClipboardWrite { .. }
+            | AgentAction::AskConfirm { .. } => {}
         }
 
         executed += 1;
@@ -800,5 +913,70 @@ mod tests {
         .unwrap();
         assert_eq!(outcome, BatchOutcome::Cancelled { executed: 0 });
         assert!(driver.calls.is_empty());
+    }
+
+    #[test]
+    fn test_drag_path_continuous_hold_and_guaranteed_release_on_error() {
+        use crate::schema::AnnotationPoint;
+
+        let bounds = MonitorBounds::default();
+        let cancel = AtomicBool::new(false);
+        let autonomous = AtomicBool::new(true);
+        let mut driver = MockInputDriver::new((0, 0));
+
+        let actions = vec![AgentAction::DragPath {
+            points: vec![
+                AnnotationPoint { x: 300, y: 300 },
+                AnnotationPoint { x: 400, y: 250 },
+                AnnotationPoint { x: 500, y: 300 },
+                AnnotationPoint { x: 400, y: 350 },
+            ],
+            label: Some("Circle".to_string()),
+        }];
+
+        let outcome = execute_batch(
+            &actions,
+            &bounds,
+            MouseSpeed::Ultra,
+            &cancel,
+            &autonomous,
+            Some(0),
+            &mut driver,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(outcome, BatchOutcome::Completed { executed: 1 });
+        let presses = driver
+            .calls
+            .iter()
+            .filter(|c| **c == MockCall::Btn(MouseBtn::Left, PressDir::Press))
+            .count();
+        let releases = driver
+            .calls
+            .iter()
+            .filter(|c| **c == MockCall::Btn(MouseBtn::Left, PressDir::Release))
+            .count();
+        assert_eq!(presses, 1, "drag_path must hold left mouse once continuously");
+        assert_eq!(releases, 1, "drag_path must release left mouse once at end");
+
+        // Error during 2nd segment must still release left button
+        let mut err_driver = MockInputDriver::new((0, 0));
+        err_driver.fail_on_move_step = Some(MouseSpeed::Ultra.step_count() + 2);
+        let err_res = execute_batch(
+            &actions,
+            &bounds,
+            MouseSpeed::Ultra,
+            &cancel,
+            &autonomous,
+            Some(0),
+            &mut err_driver,
+            &mut |_| {},
+        );
+        assert!(err_res.is_err());
+        assert_eq!(
+            err_driver.calls.last(),
+            Some(&MockCall::Btn(MouseBtn::Left, PressDir::Release)),
+            "drag_path must ALWAYS release mouse button on driver error"
+        );
     }
 }

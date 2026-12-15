@@ -145,9 +145,15 @@ fn default_true() -> bool {
     true
 }
 
+fn default_zero() -> u32 {
+    0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
+    #[serde(default = "default_zero")]
+    pub schema_version: u32,
     pub active_provider: ProviderKind,
     pub models: HashMap<String, String>,
     pub ollama_base_url: String,
@@ -163,6 +169,8 @@ pub struct AppSettings {
     pub confirm_sensitive_actions: bool,
     #[serde(default = "default_true")]
     pub voice_reply_enabled: bool,
+    #[serde(default = "default_true")]
+    pub hands_free_steering: bool,
     // Legacy plaintext field accepted ONLY for one-time migration into OS keychain, never serialized.
     #[serde(default, skip_serializing, rename = "api_keys")]
     pub legacy_api_keys: HashMap<String, String>,
@@ -177,6 +185,7 @@ impl Default for AppSettings {
         models.insert("ollama".to_string(), "qwen2.5vl:7b".to_string());
 
         Self {
+            schema_version: 2,
             active_provider: ProviderKind::Gemini,
             models,
             ollama_base_url: "http://127.0.0.1:11434/v1".to_string(),
@@ -187,9 +196,10 @@ impl Default for AppSettings {
             capture_format: CaptureFormat::Jpeg,
             language: "tr".to_string(),
             overlay_style: OverlayStyle::default_dark(),
-            max_steps: 20,
+            max_steps: 25,
             confirm_sensitive_actions: false,
             voice_reply_enabled: true,
+            hands_free_steering: true,
             legacy_api_keys: HashMap::new(),
         }
     }
@@ -239,6 +249,7 @@ impl AppSettings {
             max_steps: self.max_steps,
             confirm_sensitive_actions: self.confirm_sensitive_actions,
             voice_reply_enabled: self.voice_reply_enabled,
+            hands_free_steering: self.hands_free_steering,
         }
     }
 
@@ -269,6 +280,7 @@ pub struct PublicSettings {
     pub max_steps: usize,
     pub confirm_sensitive_actions: bool,
     pub voice_reply_enabled: bool,
+    pub hands_free_steering: bool,
 }
 
 /// Minimal settings DTO emitted to `overlay` window.
@@ -296,10 +308,13 @@ pub struct PublicSettingsPatch {
     pub confirm_sensitive_actions: bool,
     #[serde(default = "default_true")]
     pub voice_reply_enabled: bool,
+    #[serde(default = "default_true")]
+    pub hands_free_steering: bool,
 }
 
 impl PublicSettingsPatch {
     pub fn apply_into(self, target: &mut AppSettings) {
+        target.schema_version = 2;
         target.active_provider = self.active_provider;
         target.models = self.models;
         target.ollama_base_url = self.ollama_base_url;
@@ -313,6 +328,7 @@ impl PublicSettingsPatch {
         target.max_steps = self.max_steps.clamp(1, 50);
         target.confirm_sensitive_actions = self.confirm_sensitive_actions;
         target.voice_reply_enabled = self.voice_reply_enabled;
+        target.hands_free_steering = self.hands_free_steering;
     }
 }
 
@@ -329,22 +345,38 @@ pub fn mask_secret(raw: &str) -> String {
 pub fn load_settings(path: &Path, secrets: &dyn SecretStore) -> AppSettings {
     let mut settings = match fs::read_to_string(path) {
         Ok(raw) => serde_json::from_str::<AppSettings>(&raw).unwrap_or_default(),
-        Err(_) => AppSettings::default(),
+        Err(_) => return AppSettings::default(),
     };
 
+    let mut dirty = false;
+
+    if settings.schema_version < 2 {
+        if settings.voice_engine == VoiceEngine::WebSpeech {
+            settings.voice_engine = VoiceEngine::Auto;
+        }
+        if settings.mode == AgentMode::Guide {
+            settings.mode = AgentMode::Autonomous;
+        }
+        if settings.max_steps < 25 {
+            settings.max_steps = 25;
+        }
+        settings.schema_version = 2;
+        dirty = true;
+    }
+
     if !settings.legacy_api_keys.is_empty() {
-        let mut migrated = false;
         for prov in ProviderKind::all() {
             if let Some(val) = settings.legacy_api_keys.get(prov.key()) {
                 if !val.trim().is_empty() && secrets.set_key(prov, val).is_ok() {
-                    migrated = true;
+                    dirty = true;
                 }
             }
         }
         settings.legacy_api_keys.clear();
-        if migrated {
-            let _ = save_settings(path, &settings);
-        }
+    }
+
+    if dirty {
+        let _ = save_settings(path, &settings);
     }
 
     settings
@@ -427,6 +459,31 @@ mod tests {
 
         let on_disk = fs::read_to_string(&file).unwrap();
         assert!(!on_disk.contains("AIzaLegacySecret1234"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_legacy_settings_auto_migrates_webspeech_and_guide() {
+        let dir = std::env::temp_dir().join("opendive_test_settings_v2_mig");
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join("settings.json");
+        fs::write(
+            &file,
+            r#"{"mode":"guide","voice_engine":"webspeech","max_steps":20}"#,
+        )
+        .unwrap();
+
+        let store = MemorySecretStore::default();
+        let loaded = load_settings(&file, &store);
+        assert_eq!(loaded.schema_version, 2);
+        assert_eq!(loaded.mode, AgentMode::Autonomous);
+        assert_eq!(loaded.voice_engine, VoiceEngine::Auto);
+        assert_eq!(loaded.max_steps, 25);
+        assert!(loaded.hands_free_steering);
+
+        let reloaded = load_settings(&file, &store);
+        assert_eq!(reloaded.schema_version, 2);
+        assert_eq!(reloaded.mode, AgentMode::Autonomous);
         let _ = fs::remove_dir_all(&dir);
     }
 }

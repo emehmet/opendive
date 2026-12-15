@@ -8,6 +8,7 @@ pub mod providers;
 pub mod safety;
 pub mod schema;
 pub mod settings;
+pub mod system_tools;
 pub mod ui_tree;
 pub mod ws_bridge;
 
@@ -40,6 +41,7 @@ pub struct TrayControls {
     pub guide_item: CheckMenuItem<tauri::Wry>,
     pub auto_item: CheckMenuItem<tauri::Wry>,
     pub tts_item: CheckMenuItem<tauri::Wry>,
+    pub barge_item: CheckMenuItem<tauri::Wry>,
     pub confirm_item: CheckMenuItem<tauri::Wry>,
 }
 
@@ -67,12 +69,14 @@ fn sync_tray_checks(
     tray: &TrayControls,
     mode: AgentMode,
     voice_reply_enabled: bool,
+    hands_free_steering: bool,
     confirm_sensitive_actions: bool,
 ) {
     let is_guide = mode == AgentMode::Guide;
     let _ = tray.guide_item.set_checked(is_guide);
     let _ = tray.auto_item.set_checked(!is_guide);
     let _ = tray.tts_item.set_checked(voice_reply_enabled);
+    let _ = tray.barge_item.set_checked(hands_free_steering);
     let _ = tray.confirm_item.set_checked(confirm_sensitive_actions);
 }
 
@@ -109,7 +113,7 @@ async fn save_settings_cmd(
     let prev_mode = state.settings.read().await.mode;
     let new_mode = settings.mode;
 
-    let (pub_dto, overlay_pub, style, voice_reply, confirm_actions) = {
+    let (pub_dto, overlay_pub, style, voice_reply, hands_free, confirm_actions) = {
         let mut guard = state.settings.write().await;
         settings.apply_into(&mut guard);
         save_settings(&state.settings_path, &guard)?;
@@ -118,6 +122,7 @@ async fn save_settings_cmd(
             guard.to_overlay_public(),
             guard.overlay_style.clone(),
             guard.voice_reply_enabled,
+            guard.hands_free_steering,
             guard.confirm_sensitive_actions,
         )
     };
@@ -131,7 +136,13 @@ async fn save_settings_cmd(
             .is_autonomous
             .store(new_mode == AgentMode::Autonomous, Ordering::SeqCst);
     }
-    sync_tray_checks(&state.tray, new_mode, voice_reply, confirm_actions);
+    sync_tray_checks(
+        &state.tray,
+        new_mode,
+        voice_reply,
+        hands_free,
+        confirm_actions,
+    );
 
     let _ = app.emit_to("overlay", "overlay:style-updated", style);
     let _ = app.emit_to("overlay", "overlay:settings-updated", overlay_pub);
@@ -254,7 +265,7 @@ async fn apply_mode_change(
     state: &AppState,
     mode: AgentMode,
 ) -> Result<PublicSettings, String> {
-    let (pub_dto, overlay_pub, voice_reply, confirm_actions) = {
+    let (pub_dto, overlay_pub, voice_reply, hands_free, confirm_actions) = {
         let mut guard = state.settings.write().await;
         guard.mode = mode;
         save_settings(&state.settings_path, &guard)?;
@@ -262,6 +273,7 @@ async fn apply_mode_change(
             guard.to_public(state.secrets.as_ref()),
             guard.to_overlay_public(),
             guard.voice_reply_enabled,
+            guard.hands_free_steering,
             guard.confirm_sensitive_actions,
         )
     };
@@ -274,7 +286,13 @@ async fn apply_mode_change(
             .set_mode(AgentMode::Autonomous)
             .await;
     }
-    sync_tray_checks(&state.tray, mode, voice_reply, confirm_actions);
+    sync_tray_checks(
+        &state.tray,
+        mode,
+        voice_reply,
+        hands_free,
+        confirm_actions,
+    );
     let _ = app.emit_to("overlay", "overlay:settings-updated", overlay_pub);
     let _ = app.emit_to("command-bar", "settings:updated", pub_dto.clone());
     let _ = app.emit_to("settings", "settings:updated", pub_dto.clone());
@@ -419,8 +437,8 @@ async fn get_agent_snapshot(
 #[tauri::command]
 fn resize_command_bar(window: WebviewWindow, width: f64, height: f64) -> Result<(), String> {
     require_window(&window, &["command-bar"])?;
-    let clamped_w = width.clamp(100.0, 440.0);
-    let clamped_h = height.clamp(100.0, 260.0);
+    let clamped_w = width.clamp(100.0, 460.0);
+    let clamped_h = height.clamp(100.0, 360.0);
     let scale = window.scale_factor().unwrap_or(1.0).max(1.0);
     let prev_pos = window.outer_position().ok();
     let prev_size = window.outer_size().ok();
@@ -553,6 +571,7 @@ pub fn run() {
             let initial_mode = initial_settings.mode;
             let initial_autonomous = initial_mode == AgentMode::Autonomous;
             let initial_tts = initial_settings.voice_reply_enabled;
+            let initial_barge = initial_settings.hands_free_steering;
             let initial_confirm = initial_settings.confirm_sensitive_actions;
             let settings_arc = Arc::new(RwLock::new(initial_settings));
 
@@ -616,6 +635,14 @@ pub fn run() {
                 initial_tts,
                 None::<&str>,
             )?;
+            let barge_item = CheckMenuItem::with_id(
+                app,
+                "tray_barge",
+                "Sesle Araya Girme (Barge-In)",
+                true,
+                initial_barge,
+                None::<&str>,
+            )?;
             let confirm_item = CheckMenuItem::with_id(
                 app,
                 "tray_confirm",
@@ -637,6 +664,7 @@ pub fn run() {
                     &auto_item,
                     &guide_item,
                     &tts_item,
+                    &barge_item,
                     &confirm_item,
                     &sep2,
                     &quit_item,
@@ -664,24 +692,31 @@ pub fn run() {
                                 let _ = apply_mode_change(&handle, &state, target_mode).await;
                             });
                         }
-                        "tray_tts" | "tray_confirm" => {
-                            let toggle_tts = id == "tray_tts";
+                        "tray_tts" | "tray_barge" | "tray_confirm" => {
+                            let kind = id.to_string();
                             let handle = app_handle.clone();
                             tauri::async_runtime::spawn(async move {
                                 let state = handle.state::<AppState>();
-                                let (pub_dto, mode, voice_reply, confirm_actions) = {
+                                let (pub_dto, mode, voice_reply, hands_free, confirm_actions) = {
                                     let mut guard = state.settings.write().await;
-                                    if toggle_tts {
-                                        guard.voice_reply_enabled = !guard.voice_reply_enabled;
-                                    } else {
-                                        guard.confirm_sensitive_actions =
-                                            !guard.confirm_sensitive_actions;
+                                    match kind.as_str() {
+                                        "tray_tts" => {
+                                            guard.voice_reply_enabled = !guard.voice_reply_enabled;
+                                        }
+                                        "tray_barge" => {
+                                            guard.hands_free_steering = !guard.hands_free_steering;
+                                        }
+                                        _ => {
+                                            guard.confirm_sensitive_actions =
+                                                !guard.confirm_sensitive_actions;
+                                        }
                                     }
                                     let _ = save_settings(&state.settings_path, &guard);
                                     (
                                         guard.to_public(state.secrets.as_ref()),
                                         guard.mode,
                                         guard.voice_reply_enabled,
+                                        guard.hands_free_steering,
                                         guard.confirm_sensitive_actions,
                                     )
                                 };
@@ -689,6 +724,7 @@ pub fn run() {
                                     &state.tray,
                                     mode,
                                     voice_reply,
+                                    hands_free,
                                     confirm_actions,
                                 );
                                 let _ = handle.emit_to("command-bar", "settings:updated", pub_dto.clone());
@@ -732,6 +768,7 @@ pub fn run() {
                     guide_item,
                     auto_item,
                     tts_item,
+                    barge_item,
                     confirm_item,
                 },
             });

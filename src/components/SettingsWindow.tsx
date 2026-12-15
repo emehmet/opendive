@@ -40,9 +40,10 @@ const DEFAULT_SETTINGS: PublicSettings = {
     position: "bottom-center",
     max_width: 580,
   },
-  max_steps: 20,
+  max_steps: 25,
   confirm_sensitive_actions: false,
   voice_reply_enabled: true,
+  hands_free_steering: true,
 };
 
 const PROVIDER_META: Record<
@@ -102,6 +103,7 @@ export function SettingsWindow() {
       mode: updated.mode,
       mouse_speed: updated.mouse_speed,
       voice_reply_enabled: updated.voice_reply_enabled,
+      hands_free_steering: updated.hands_free_steering,
       confirm_sensitive_actions: updated.confirm_sensitive_actions,
       configured_providers: updated.configured_providers,
       masked_keys: updated.masked_keys,
@@ -195,6 +197,7 @@ export function SettingsWindow() {
         max_steps: draft.max_steps,
         confirm_sensitive_actions: draft.confirm_sensitive_actions,
         voice_reply_enabled: draft.voice_reply_enabled,
+        hands_free_steering: draft.hands_free_steering,
       };
       const saved = await invokeCmd<PublicSettings>("save_settings_cmd", {
         settings: patch,
@@ -265,8 +268,8 @@ export function SettingsWindow() {
           </div>
         </div>
 
-        {/* Behavior Switches: TTS Voice Replies + Optional Sensitive Confirmation */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+        {/* Behavior Switches: TTS Voice Replies + Hands-Free Barge-In + Optional Sensitive Confirmation */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
           <label className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2 cursor-pointer">
             <div className="min-w-0">
               <p className="text-xs font-medium text-white/90">
@@ -283,6 +286,28 @@ export function SettingsWindow() {
                 setDraft((prev) => ({
                   ...prev,
                   voice_reply_enabled: e.target.checked,
+                }))
+              }
+              className="w-4 h-4 accent-white shrink-0"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2 cursor-pointer">
+            <div className="min-w-0">
+              <p className="text-xs font-medium text-white/90">
+                {t.handsFreeBargeLabel}
+              </p>
+              <p className="text-[10px] text-white/45 truncate">
+                {t.handsFreeBargeHint}
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={draft.hands_free_steering}
+              onChange={(e) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  hands_free_steering: e.target.checked,
                 }))
               }
               className="w-4 h-4 accent-white shrink-0"

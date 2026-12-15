@@ -178,6 +178,18 @@ pub enum AgentAction {
         #[serde(default)]
         label: Option<String>,
     },
+    DragPath {
+        points: Vec<AnnotationPoint>,
+        #[serde(default)]
+        label: Option<String>,
+    },
+    ClickElement {
+        id: usize,
+        #[serde(default)]
+        button: Option<String>,
+        #[serde(default)]
+        double: bool,
+    },
     TypeText {
         text: String,
         #[serde(default)]
@@ -205,6 +217,38 @@ pub enum AgentAction {
     LaunchApp {
         app: String,
     },
+    SwitchMonitor {
+        monitor: usize,
+    },
+    FocusWindow {
+        title: String,
+    },
+    ManageWindow {
+        #[serde(default)]
+        title: Option<String>,
+        op: String,
+        #[serde(default)]
+        monitor: Option<usize>,
+    },
+    RunShell {
+        command: String,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+    SystemQuery {
+        kind: String,
+        #[serde(default)]
+        arg: Option<String>,
+    },
+    SystemControl {
+        command: String,
+        #[serde(default)]
+        value: Option<i32>,
+    },
+    ClipboardRead,
+    ClipboardWrite {
+        text: String,
+    },
     SetOverlayStyle {
         style: OverlayStyle,
     },
@@ -224,12 +268,22 @@ impl AgentAction {
             AgentAction::DoubleClick { .. } => "double_click",
             AgentAction::RightClick { .. } => "right_click",
             AgentAction::DragDrop { .. } => "drag_drop",
+            AgentAction::DragPath { .. } => "drag_path",
+            AgentAction::ClickElement { .. } => "click_element",
             AgentAction::TypeText { .. } => "type_text",
             AgentAction::Hotkey { .. } => "hotkey",
             AgentAction::Scroll { .. } => "scroll",
             AgentAction::Wait { .. } => "wait",
             AgentAction::OpenUrl { .. } => "open_url",
             AgentAction::LaunchApp { .. } => "launch_app",
+            AgentAction::SwitchMonitor { .. } => "switch_monitor",
+            AgentAction::FocusWindow { .. } => "focus_window",
+            AgentAction::ManageWindow { .. } => "manage_window",
+            AgentAction::RunShell { .. } => "run_shell",
+            AgentAction::SystemQuery { .. } => "system_query",
+            AgentAction::SystemControl { .. } => "system_control",
+            AgentAction::ClipboardRead => "clipboard_read",
+            AgentAction::ClipboardWrite { .. } => "clipboard_write",
             AgentAction::SetOverlayStyle { .. } => "set_overlay_style",
             AgentAction::AskConfirm { .. } => "ask_confirm",
         }
@@ -720,6 +774,135 @@ fn parse_action_value(v: &serde_json::Value, out: &mut Vec<AgentAction>) {
                 }
             }
         }
+        "drag_path" | "draw_path" | "polyline" | "freehand_draw" => {
+            let label = get_any(obj, &["label"])
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string());
+            if let Some(pts_arr) = get_any(obj, &["points", "path"]).and_then(|p| p.as_array()) {
+                let points: Vec<AnnotationPoint> =
+                    pts_arr.iter().filter_map(parse_point_value).collect();
+                if points.len() >= 2 {
+                    out.push(AgentAction::DragPath { points, label });
+                }
+            }
+        }
+        "click_element" | "click_id" | "tap_element" => {
+            if let Some(id) =
+                get_any(obj, &["id", "element_id", "index"]).and_then(as_u64_rounded)
+            {
+                let button = get_any(obj, &["button"])
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.to_string());
+                let double = get_any(obj, &["double", "double_click"])
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
+                out.push(AgentAction::ClickElement {
+                    id: id as usize,
+                    button,
+                    double,
+                });
+            }
+        }
+        "switch_monitor" | "select_monitor" | "use_monitor" => {
+            if let Some(monitor) =
+                get_any(obj, &["monitor", "index", "monitor_index", "id"]).and_then(as_u64_rounded)
+            {
+                out.push(AgentAction::SwitchMonitor {
+                    monitor: monitor as usize,
+                });
+            }
+        }
+        "focus_window" | "switch_window" | "activate_window" => {
+            if let Some(title) = get_any(obj, &["title", "window", "app", "name", "query"])
+                .and_then(|s| s.as_str())
+            {
+                let trimmed = title.trim();
+                if !trimmed.is_empty() {
+                    out.push(AgentAction::FocusWindow {
+                        title: trimmed.to_string(),
+                    });
+                }
+            }
+        }
+        "manage_window" | "window_control" => {
+            if let Some(op) =
+                get_any(obj, &["op", "operation", "command"]).and_then(|s| s.as_str())
+            {
+                let trimmed_op = op.trim();
+                if !trimmed_op.is_empty() {
+                    let title = get_any(obj, &["title", "window", "app"])
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let monitor = get_any(obj, &["monitor", "target_monitor"])
+                        .and_then(as_u64_rounded)
+                        .map(|m| m as usize);
+                    out.push(AgentAction::ManageWindow {
+                        title,
+                        op: trimmed_op.to_string(),
+                        monitor,
+                    });
+                }
+            }
+        }
+        "run_shell" | "shell" | "powershell" | "bash" | "exec" | "run_command" => {
+            if let Some(command) =
+                get_any(obj, &["command", "cmd", "script"]).and_then(|s| s.as_str())
+            {
+                let trimmed = command.trim();
+                if !trimmed.is_empty() {
+                    let timeout_ms =
+                        get_any(obj, &["timeout_ms", "timeout"]).and_then(as_u64_rounded);
+                    out.push(AgentAction::RunShell {
+                        command: trimmed.to_string(),
+                        timeout_ms,
+                    });
+                }
+            }
+        }
+        "system_query" | "query_system" | "os_query" => {
+            if let Some(kind) =
+                get_any(obj, &["kind", "query", "target"]).and_then(|s| s.as_str())
+            {
+                let trimmed = kind.trim();
+                if !trimmed.is_empty() {
+                    let arg = get_any(obj, &["arg", "path", "pattern", "filter"])
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    out.push(AgentAction::SystemQuery {
+                        kind: trimmed.to_string(),
+                        arg,
+                    });
+                }
+            }
+        }
+        "system_control" | "media_control" => {
+            if let Some(command) =
+                get_any(obj, &["command", "op"]).and_then(|s| s.as_str())
+            {
+                let trimmed = command.trim();
+                if !trimmed.is_empty() {
+                    let value = get_any(obj, &["value", "level"]).and_then(as_i32_rounded);
+                    out.push(AgentAction::SystemControl {
+                        command: trimmed.to_string(),
+                        value,
+                    });
+                }
+            }
+        }
+        "clipboard_read" | "get_clipboard" | "read_clipboard" => {
+            out.push(AgentAction::ClipboardRead);
+        }
+        "clipboard_write" | "set_clipboard" | "copy_text" => {
+            if let Some(text) =
+                get_any(obj, &["text", "value", "content"]).and_then(|s| s.as_str())
+            {
+                out.push(AgentAction::ClipboardWrite {
+                    text: text.to_string(),
+                });
+            }
+        }
         "set_overlay_style" => {
             if let Some(style_val) = obj.get("style").filter(|v| !v.is_null()) {
                 if let Ok(style) = serde_json::from_value::<OverlayStyle>(style_val.clone()) {
@@ -1042,6 +1225,67 @@ Let me know if you need anything else."#;
                 to_y: 700,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn test_parse_computer_use_and_window_actions() {
+        let raw = r#"{
+            "thought": "Query installed apps and draw smooth path",
+            "overlay_text": "Kontrol ediliyor...",
+            "actions": [
+                { "type": "click_element", "id": 14, "button": "left", "double": true },
+                { "type": "drag_path", "points": [[300, 300], [400, 250], [500, 300], [400, 350]] },
+                { "type": "switch_monitor", "monitor": 2 },
+                { "type": "focus_window", "title": "Google Chrome" },
+                { "type": "manage_window", "title": "Paint", "op": "maximize", "monitor": 1 },
+                { "type": "run_shell", "command": "Get-Process | Select -First 5", "timeout_ms": 5000 },
+                { "type": "system_query", "kind": "installed_apps" },
+                { "type": "system_control", "command": "volume_set", "value": 45 },
+                { "type": "clipboard_read" },
+                { "type": "clipboard_write", "text": "Merhaba OpenDive" }
+            ],
+            "done": false
+        }"#;
+
+        let res = parse_agent_response(raw).expect("all new v0.2.0 actions must parse");
+        assert_eq!(res.actions.len(), 10);
+        assert!(matches!(
+            res.actions[0],
+            AgentAction::ClickElement { id: 14, double: true, .. }
+        ));
+        assert!(matches!(
+            &res.actions[1],
+            AgentAction::DragPath { points, .. } if points.len() == 4
+        ));
+        assert!(matches!(
+            res.actions[2],
+            AgentAction::SwitchMonitor { monitor: 2 }
+        ));
+        assert!(matches!(
+            &res.actions[3],
+            AgentAction::FocusWindow { title } if title == "Google Chrome"
+        ));
+        assert!(matches!(
+            &res.actions[4],
+            AgentAction::ManageWindow { op, monitor: Some(1), .. } if op == "maximize"
+        ));
+        assert!(matches!(
+            &res.actions[5],
+            AgentAction::RunShell { timeout_ms: Some(5000), .. }
+        ));
+        assert!(matches!(
+            &res.actions[6],
+            AgentAction::SystemQuery { kind, .. } if kind == "installed_apps"
+        ));
+        assert!(matches!(
+            &res.actions[7],
+            AgentAction::SystemControl { command, value: Some(45) } if command == "volume_set"
+        ));
+        assert!(matches!(res.actions[8], AgentAction::ClipboardRead));
+        assert!(matches!(
+            &res.actions[9],
+            AgentAction::ClipboardWrite { text } if text == "Merhaba OpenDive"
         ));
     }
 }

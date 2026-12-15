@@ -1,5 +1,112 @@
+use serde::{Deserialize, Serialize};
 use tauri::WebviewWindow;
 use url::Url;
+
+use crate::capture::MonitorInfo;
+#[cfg(target_os = "windows")]
+use crate::ui_tree::point_in_bounds;
+use crate::ui_tree::redact_sensitive_text;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WindowInfo {
+    pub hwnd: isize,
+    pub title: String,
+    pub process_id: u32,
+    pub monitor_index: Option<usize>,
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+    pub minimized: bool,
+    pub is_foreground: bool,
+}
+
+pub fn format_windows_for_llm(windows: &[WindowInfo]) -> String {
+    if windows.is_empty() {
+        return "Open Windows: (none detected)".to_string();
+    }
+    let mut out = format!("Open Windows ({} visible):", windows.len());
+    for w in windows.iter().take(24) {
+        let mon_tag = match w.monitor_index {
+            Some(idx) => format!("[M{idx}]"),
+            None => "[M?]".to_string(),
+        };
+        let active_tag = if w.is_foreground { "[ACTIVE]" } else { "" };
+        let min_tag = if w.minimized { "[MIN]" } else { "" };
+        out.push_str(&format!(
+            "\n- {}{}{} \"{}\" {}x{}",
+            mon_tag,
+            active_tag,
+            min_tag,
+            redact_sensitive_text(&w.title),
+            w.width,
+            w.height
+        ));
+    }
+    out
+}
+
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos", test)), allow(dead_code))]
+fn normalize_match_text(raw: &str) -> String {
+    raw.replace('İ', "i")
+        .to_lowercase()
+        .replace('\u{307}', "")
+}
+
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos", test)), allow(dead_code))]
+fn find_matching_window_index(windows: &[WindowInfo], query: &str) -> Option<usize> {
+    let norm_q = normalize_match_text(query).trim().to_string();
+    if norm_q.is_empty() {
+        return None;
+    }
+
+    let mut candidates = vec![norm_q.clone()];
+    for (a, b) in [
+        ("denetim masası", "control panel"),
+        ("denetim masasi", "control panel"),
+        ("ayarlar", "settings"),
+        ("not defteri", "notepad"),
+        ("hesap makinesi", "calculator"),
+        ("görev yöneticisi", "task manager"),
+        ("dosya gezgini", "file explorer"),
+        ("google chrome", "chrome"),
+        ("chrom", "chrome"),
+        ("krom", "chrome"),
+    ] {
+        if norm_q.contains(a) {
+            candidates.push(b.to_string());
+        }
+        if norm_q.contains(b) {
+            candidates.push(a.to_string());
+        }
+    }
+
+    for cand in &candidates {
+        if let Some(pos) = windows
+            .iter()
+            .position(|w| normalize_match_text(&w.title).trim() == cand)
+        {
+            return Some(pos);
+        }
+    }
+    for cand in &candidates {
+        if let Some(pos) = windows
+            .iter()
+            .position(|w| normalize_match_text(&w.title).trim().starts_with(cand))
+        {
+            return Some(pos);
+        }
+    }
+    for cand in &candidates {
+        if let Some(pos) = windows
+            .iter()
+            .position(|w| normalize_match_text(&w.title).contains(cand))
+        {
+            return Some(pos);
+        }
+    }
+    None
+}
 
 /// Validates that a URL passed to `open_url` strictly uses `http://` or `https://`
 /// with a valid host and contains no control characters or shell-injection payloads.
@@ -56,13 +163,18 @@ mod imp {
     use std::time::Duration;
 
     use tauri::WebviewWindow;
-    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-        IsWindow, IsWindowVisible, SetForegroundWindow, SetWindowDisplayAffinity,
-        SetWindowLongPtrW, GWL_EXSTYLE, SW_SHOWNORMAL, WDA_EXCLUDEFROMCAPTURE, WS_EX_NOACTIVATE,
+        AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetCursorPos,
+        GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+        MoveWindow, PostMessageW, SetCursorPos, SetForegroundWindow, SetWindowDisplayAffinity,
+        SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+        SW_SHOWNORMAL, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WS_EX_NOACTIVATE,
     };
+
+    use super::{find_matching_window_index, point_in_bounds, MonitorInfo, WindowInfo};
 
     static LAST_EXTERNAL_HWND: AtomicIsize = AtomicIsize::new(0);
 
@@ -95,8 +207,8 @@ mod imp {
             "paint" | "painti" | "mspaint" | "mspaint.exe" | "boya" => "mspaint.exe",
             "notepad" | "not defteri" | "notepad.exe" => "notepad.exe",
             "calc" | "calculator" | "hesap makinesi" | "calc.exe" => "calc.exe",
-            "explorer" | "dosya gezgini" | "explorer.exe" => "explorer.exe",
-            "chrome" | "google chrome" | "chrome.exe" => "chrome",
+            "explorer" | "dosya gezgini" | "file explorer" | "explorer.exe" => "explorer.exe",
+            "chrome" | "chrom" | "krom" | "google chrome" | "chrome.exe" => "chrome",
             "edge" | "microsoft edge" | "msedge" | "msedge.exe" => "msedge",
             "firefox" => "firefox",
             "vscode" | "vs code" | "code" | "visual studio code" => "code",
@@ -105,7 +217,27 @@ mod imp {
             "powerpoint" | "powerpnt" => "powerpnt",
             "spotify" => "spotify",
             "discord" => "discord",
+            "whatsapp" => "whatsapp:",
+            "telegram" => "telegram",
+            "slack" => "slack",
+            "teams" | "microsoft teams" => "ms-teams:",
+            "outlook" => "outlook",
+            "steam" => "steam",
+            "vlc" => "vlc",
+            "obs" | "obs studio" => "obs64",
+            "blender" => "blender",
+            "photoshop" => "photoshop",
             "settings" | "ayarlar" => "ms-settings:",
+            "control" | "control panel" | "denetim masası" | "denetim masasi" | "control.exe" => {
+                "control.exe"
+            }
+            "appwiz" | "programlar" | "programs and features" | "program ekle" => "appwiz.cpl",
+            "device manager" | "aygıt yöneticisi" | "aygit yoneticisi" => "devmgmt.msc",
+            "services" | "hizmetler" => "services.msc",
+            "regedit" => "regedit.exe",
+            "terminal" | "windows terminal" | "wt" | "wt.exe" => "wt.exe",
+            "powershell" | "pwsh" => "powershell.exe",
+            "cmd" | "komut istemi" | "command prompt" => "cmd.exe",
             "snipping tool" | "ekran alıntısı" | "snippingtool.exe" => "snippingtool.exe",
             "task manager" | "görev yöneticisi" | "taskmgr.exe" => "taskmgr.exe",
             other => other,
@@ -141,6 +273,285 @@ mod imp {
             Err(format!(
                 "Uygulama açılamadı ({safe_app} -> code {code})"
             ))
+        }
+    }
+
+    struct EnumWindowsCtx<'a> {
+        own_pid: u32,
+        fg_hwnd: isize,
+        monitors: &'a [MonitorInfo],
+        out: Vec<WindowInfo>,
+    }
+
+    unsafe extern "system" fn enum_window_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut EnumWindowsCtx<'_>);
+        if ctx.out.len() >= 30 {
+            return 0;
+        }
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid == ctx.own_pid {
+            return 1;
+        }
+
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return 1;
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if copied <= 0 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&buf[..copied as usize])
+            .trim()
+            .to_string();
+        if title.is_empty()
+            || matches!(
+                title.as_str(),
+                "Program Manager" | "Windows Input Experience" | "Default IME" | "MSCTFIME UI"
+            )
+        {
+            return 1;
+        }
+
+        let minimized = IsIconic(hwnd) != 0;
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return 1;
+        }
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        if !minimized && (width < 40 || height < 40) {
+            return 1;
+        }
+
+        let monitor_index = if minimized {
+            None
+        } else {
+            let cx = rect.left + width / 2;
+            let cy = rect.top + height / 2;
+            ctx.monitors
+                .iter()
+                .position(|m| point_in_bounds(cx, cy, &m.bounds))
+                .or_else(|| {
+                    ctx.monitors.iter().position(|m| {
+                        let mx2 = m.bounds.origin_x.saturating_add(m.bounds.width as i32);
+                        let my2 = m.bounds.origin_y.saturating_add(m.bounds.height as i32);
+                        rect.left < mx2
+                            && rect.right > m.bounds.origin_x
+                            && rect.top < my2
+                            && rect.bottom > m.bounds.origin_y
+                    })
+                })
+        };
+
+        let raw_hwnd = hwnd as isize;
+        ctx.out.push(WindowInfo {
+            hwnd: raw_hwnd,
+            title,
+            process_id: pid,
+            monitor_index,
+            left: rect.left,
+            top: rect.top,
+            width,
+            height,
+            minimized,
+            is_foreground: raw_hwnd == ctx.fg_hwnd,
+        });
+        1
+    }
+
+    pub fn list_visible_windows(monitors: &[MonitorInfo]) -> Vec<WindowInfo> {
+        let fg_hwnd = unsafe { GetForegroundWindow() as isize };
+        let mut ctx = EnumWindowsCtx {
+            own_pid: std::process::id(),
+            fg_hwnd,
+            monitors,
+            out: Vec::new(),
+        };
+        unsafe {
+            EnumWindows(
+                Some(enum_window_cb),
+                (&mut ctx as *mut EnumWindowsCtx<'_>) as LPARAM,
+            );
+        }
+        ctx.out
+    }
+
+    pub fn focus_window_by_title(
+        query: &str,
+        monitors: &[MonitorInfo],
+    ) -> Result<WindowInfo, String> {
+        let windows = list_visible_windows(monitors);
+        let idx = find_matching_window_index(&windows, query)
+            .ok_or_else(|| format!("Pencere bulunamadı: \"{query}\""))?;
+        let mut win = windows[idx].clone();
+        let hwnd = win.hwnd as HWND;
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+                win.minimized = false;
+            }
+            AllowSetForegroundWindow(win.process_id);
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            LAST_EXTERNAL_HWND.store(win.hwnd, Ordering::SeqCst);
+        }
+        // Recompute monitor if it was previously minimized
+        if win.monitor_index.is_none() {
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if unsafe { GetWindowRect(hwnd, &mut rect) != 0 } {
+                let cx = rect.left + (rect.right - rect.left) / 2;
+                let cy = rect.top + (rect.bottom - rect.top) / 2;
+                win.monitor_index = monitors
+                    .iter()
+                    .position(|m| point_in_bounds(cx, cy, &m.bounds));
+                win.left = rect.left;
+                win.top = rect.top;
+                win.width = rect.right - rect.left;
+                win.height = rect.bottom - rect.top;
+            }
+        }
+        win.is_foreground = true;
+        Ok(win)
+    }
+
+    pub fn manage_window(
+        title_query: Option<&str>,
+        op: &str,
+        target_monitor: Option<usize>,
+        monitors: &[MonitorInfo],
+    ) -> Result<(String, Option<usize>), String> {
+        let windows = list_visible_windows(monitors);
+        let matched = if let Some(q) = title_query.map(str::trim).filter(|s| !s.is_empty()) {
+            let idx = find_matching_window_index(&windows, q)
+                .ok_or_else(|| format!("Pencere bulunamadı: \"{q}\""))?;
+            windows[idx].clone()
+        } else if let Some(fg_hwnd) = last_external_hwnd() {
+            windows
+                .into_iter()
+                .find(|w| w.hwnd == fg_hwnd)
+                .ok_or_else(|| "Aktif pencere bulunamadı".to_string())?
+        } else {
+            windows
+                .into_iter()
+                .find(|w| w.is_foreground)
+                .ok_or_else(|| "Aktif pencere bulunamadı".to_string())?
+        };
+
+        let hwnd = matched.hwnd as HWND;
+        let op_norm = op.trim().to_ascii_lowercase();
+        let mut resulting_mon = matched.monitor_index;
+
+        match op_norm.as_str() {
+            "maximize" => unsafe {
+                ShowWindow(hwnd, SW_MAXIMIZE);
+                AllowSetForegroundWindow(matched.process_id);
+                SetForegroundWindow(hwnd);
+                LAST_EXTERNAL_HWND.store(matched.hwnd, Ordering::SeqCst);
+            },
+            "minimize" => unsafe {
+                ShowWindow(hwnd, SW_MINIMIZE);
+            },
+            "restore" => unsafe {
+                ShowWindow(hwnd, SW_RESTORE);
+                AllowSetForegroundWindow(matched.process_id);
+                SetForegroundWindow(hwnd);
+                LAST_EXTERNAL_HWND.store(matched.hwnd, Ordering::SeqCst);
+            },
+            "close" => unsafe {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            },
+            "snap_left" | "snap_right" | "move_to_monitor" => {
+                if monitors.is_empty() {
+                    return Err("Hiç monitör bulunamadı".to_string());
+                }
+                let mon_idx = if let Some(idx) = target_monitor.filter(|&i| i < monitors.len()) {
+                    idx
+                } else if op_norm == "move_to_monitor" {
+                    matched
+                        .monitor_index
+                        .map(|cur| (cur + 1) % monitors.len())
+                        .unwrap_or(0)
+                } else {
+                    matched
+                        .monitor_index
+                        .or_else(|| monitors.iter().position(|m| m.is_primary))
+                        .unwrap_or(0)
+                };
+                let b = monitors[mon_idx].bounds;
+                let usable_h = (b.height as i32).saturating_sub(40).max(200);
+                let (nx, ny, nw, nh) = match op_norm.as_str() {
+                    "snap_left" => (b.origin_x, b.origin_y, (b.width as i32) / 2, usable_h),
+                    "snap_right" => (
+                        b.origin_x + (b.width as i32) / 2,
+                        b.origin_y,
+                        (b.width as i32) / 2,
+                        usable_h,
+                    ),
+                    _ => {
+                        let w = matched.width.clamp(600, (b.width as i32).saturating_sub(80).max(600));
+                        let h = matched.height.clamp(400, (b.height as i32).saturating_sub(90).max(400));
+                        (b.origin_x + 40, b.origin_y + 40, w, h)
+                    }
+                };
+                unsafe {
+                    ShowWindow(hwnd, SW_RESTORE);
+                    MoveWindow(hwnd, nx, ny, nw, nh, 1);
+                    AllowSetForegroundWindow(matched.process_id);
+                    BringWindowToTop(hwnd);
+                    SetForegroundWindow(hwnd);
+                    LAST_EXTERNAL_HWND.store(matched.hwnd, Ordering::SeqCst);
+                }
+                resulting_mon = Some(mon_idx);
+            }
+            other => {
+                return Err(format!("Desteklenmeyen pencere işlemi: {other}"));
+            }
+        }
+
+        Ok((
+            format!("Window `{}` -> {op_norm}", matched.title),
+            resulting_mon,
+        ))
+    }
+
+    pub fn set_cursor_pos_virtual(x: i32, y: i32) -> Result<(), String> {
+        let ok = unsafe { SetCursorPos(x, y) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err("Windows SetCursorPos failed".to_string())
+        }
+    }
+
+    pub fn get_cursor_pos_virtual() -> Result<(i32, i32), String> {
+        let mut pt = POINT { x: 0, y: 0 };
+        let ok = unsafe { GetCursorPos(&mut pt) };
+        if ok != 0 {
+            Ok((pt.x, pt.y))
+        } else {
+            Err("Windows GetCursorPos failed".to_string())
+        }
+    }
+
+    pub fn set_last_external_hwnd(hwnd: isize) {
+        if hwnd != 0 {
+            LAST_EXTERNAL_HWND.store(hwnd, Ordering::SeqCst);
         }
     }
 
@@ -235,8 +646,11 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use std::process::Command;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
     use tauri::WebviewWindow;
+
+    use super::{find_matching_window_index, MonitorInfo, WindowInfo};
 
     pub fn open_url_native(safe_url: &str) -> Result<(), String> {
         Command::new("open")
@@ -255,18 +669,29 @@ mod imp {
             "paint" | "painti" | "mspaint" | "boya" => "Preview",
             "notepad" | "not defteri" => "TextEdit",
             "calc" | "calculator" | "hesap makinesi" => "Calculator",
-            "chrome" | "google chrome" => "Google Chrome",
+            "chrome" | "chrom" | "krom" | "google chrome" => "Google Chrome",
             "edge" | "microsoft edge" => "Microsoft Edge",
             "firefox" => "Firefox",
             "safari" => "Safari",
-            "explorer" | "dosya gezgini" | "finder" => "Finder",
+            "explorer" | "dosya gezgini" | "file explorer" | "finder" => "Finder",
             "vscode" | "vs code" | "code" | "visual studio code" => "Visual Studio Code",
             "word" | "winword" | "microsoft word" => "Microsoft Word",
             "excel" | "microsoft excel" => "Microsoft Excel",
             "powerpoint" | "powerpnt" => "Microsoft PowerPoint",
             "spotify" => "Spotify",
             "discord" => "Discord",
-            "settings" | "ayarlar" => "System Settings",
+            "whatsapp" => "WhatsApp",
+            "telegram" => "Telegram",
+            "slack" => "Slack",
+            "teams" | "microsoft teams" => "Microsoft Teams",
+            "outlook" => "Microsoft Outlook",
+            "vlc" => "VLC",
+            "obs" | "obs studio" => "OBS",
+            "terminal" | "iterm" => "Terminal",
+            "task manager" | "görev yöneticisi" | "activity monitor" => "Activity Monitor",
+            "settings" | "ayarlar" | "control" | "control panel" | "denetim masası" => {
+                "System Settings"
+            }
             _ => safe_app,
         };
         Command::new("open")
@@ -277,6 +702,141 @@ mod imp {
             .map_err(|e| format!("macOS launch_app failed: {e}"))
     }
 
+    pub fn list_visible_windows(_monitors: &[MonitorInfo]) -> Vec<WindowInfo> {
+        let mut child = match Command::new("osascript")
+            .arg("-e")
+            .arg("tell application \"System Events\" to get name of every application process whose background only is false and visible is true")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return Vec::new(),
+        };
+
+        let deadline = Instant::now() + Duration::from_millis(300);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Vec::new();
+                }
+            }
+        }
+
+        let output = match child.wait_with_output() {
+            Ok(o) if o.status.success() => o,
+            _ => return Vec::new(),
+        };
+        let raw = String::from_utf8_lossy(&output.stdout);
+        raw.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .enumerate()
+            .map(|(i, title)| WindowInfo {
+                hwnd: (i + 1) as isize,
+                title,
+                process_id: 0,
+                monitor_index: Some(0),
+                left: 0,
+                top: 0,
+                width: 1280,
+                height: 720,
+                minimized: false,
+                is_foreground: i == 0,
+            })
+            .collect()
+    }
+
+    pub fn focus_window_by_title(
+        query: &str,
+        monitors: &[MonitorInfo],
+    ) -> Result<WindowInfo, String> {
+        let windows = list_visible_windows(monitors);
+        let matched = find_matching_window_index(&windows, query).map(|i| windows[i].clone());
+        let app_name = matched
+            .as_ref()
+            .map(|w| w.title.clone())
+            .unwrap_or_else(|| query.trim().to_string());
+
+        let status = Command::new("osascript")
+            .arg("-e")
+            .arg("on run argv")
+            .arg("-e")
+            .arg("tell application (item 1 of argv) to activate")
+            .arg("-e")
+            .arg("end run")
+            .arg("--")
+            .arg(&app_name)
+            .status()
+            .map_err(|e| format!("macOS focus failed: {e}"))?;
+
+        if !status.success() {
+            return Err(format!("Uygulama odaklanamadı: \"{app_name}\""));
+        }
+
+        Ok(matched.unwrap_or(WindowInfo {
+            hwnd: 1,
+            title: app_name,
+            process_id: 0,
+            monitor_index: Some(0),
+            left: 0,
+            top: 0,
+            width: 1280,
+            height: 720,
+            minimized: false,
+            is_foreground: true,
+        }))
+    }
+
+    pub fn manage_window(
+        title_query: Option<&str>,
+        op: &str,
+        _target_monitor: Option<usize>,
+        _monitors: &[MonitorInfo],
+    ) -> Result<(String, Option<usize>), String> {
+        let op_norm = op.trim().to_ascii_lowercase();
+        let target = title_query.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(app_name) = target {
+            if op_norm == "close" {
+                let _ = Command::new("osascript")
+                    .arg("-e")
+                    .arg("on run argv")
+                    .arg("-e")
+                    .arg("tell application (item 1 of argv) to quit")
+                    .arg("-e")
+                    .arg("end run")
+                    .arg("--")
+                    .arg(app_name)
+                    .status();
+            } else {
+                let _ = Command::new("osascript")
+                    .arg("-e")
+                    .arg("on run argv")
+                    .arg("-e")
+                    .arg("tell application (item 1 of argv) to activate")
+                    .arg("-e")
+                    .arg("end run")
+                    .arg("--")
+                    .arg(app_name)
+                    .status();
+            }
+        }
+        Ok((format!("macOS manage_window -> {op_norm}"), None))
+    }
+
+    pub fn set_cursor_pos_virtual(_x: i32, _y: i32) -> Result<(), String> {
+        Err("not windows".to_string())
+    }
+    pub fn get_cursor_pos_virtual() -> Result<(i32, i32), String> {
+        Err("not windows".to_string())
+    }
+    pub fn set_last_external_hwnd(_hwnd: isize) {}
     pub fn capture_external_foreground() {}
     pub fn start_foreground_tracker() {}
     pub fn last_external_hwnd() -> Option<isize> {
@@ -299,6 +859,8 @@ mod imp {
     use std::process::Command;
     use tauri::WebviewWindow;
 
+    use super::{MonitorInfo, WindowInfo};
+
     pub fn open_url_native(safe_url: &str) -> Result<(), String> {
         Command::new("xdg-open")
             .arg(safe_url)
@@ -315,10 +877,10 @@ mod imp {
         let target = match norm.trim() {
             "notepad" | "not defteri" => "gedit",
             "calc" | "calculator" | "hesap makinesi" => "gnome-calculator",
-            "chrome" | "google chrome" => "google-chrome",
+            "chrome" | "chrom" | "krom" | "google chrome" => "google-chrome",
             "firefox" => "firefox",
             "vscode" | "vs code" | "code" | "visual studio code" => "code",
-            "explorer" | "dosya gezgini" => "xdg-open",
+            "explorer" | "dosya gezgini" | "file explorer" => "xdg-open",
             "spotify" => "spotify",
             _ => safe_app,
         };
@@ -328,6 +890,30 @@ mod imp {
             .map_err(|e| format!("Linux launch_app failed: {e}"))
     }
 
+    pub fn list_visible_windows(_monitors: &[MonitorInfo]) -> Vec<WindowInfo> {
+        Vec::new()
+    }
+    pub fn focus_window_by_title(
+        query: &str,
+        _monitors: &[MonitorInfo],
+    ) -> Result<WindowInfo, String> {
+        Err(format!("Window focus not supported on this OS: {query}"))
+    }
+    pub fn manage_window(
+        _title_query: Option<&str>,
+        op: &str,
+        _target_monitor: Option<usize>,
+        _monitors: &[MonitorInfo],
+    ) -> Result<(String, Option<usize>), String> {
+        Err(format!("Window management not supported on this OS: {op}"))
+    }
+    pub fn set_cursor_pos_virtual(_x: i32, _y: i32) -> Result<(), String> {
+        Err("not windows".to_string())
+    }
+    pub fn get_cursor_pos_virtual() -> Result<(i32, i32), String> {
+        Err("not windows".to_string())
+    }
+    pub fn set_last_external_hwnd(_hwnd: isize) {}
     pub fn capture_external_foreground() {}
     pub fn start_foreground_tracker() {}
     pub fn last_external_hwnd() -> Option<isize> {
@@ -355,6 +941,35 @@ pub fn launch_app_native(raw_app: &str) -> Result<String, String> {
     let safe_app = validate_safe_app_name(raw_app)?;
     imp::launch_app_native(&safe_app)?;
     Ok(safe_app)
+}
+
+pub fn list_visible_windows(monitors: &[MonitorInfo]) -> Vec<WindowInfo> {
+    imp::list_visible_windows(monitors)
+}
+
+pub fn focus_window_by_title(query: &str, monitors: &[MonitorInfo]) -> Result<WindowInfo, String> {
+    imp::focus_window_by_title(query, monitors)
+}
+
+pub fn manage_window(
+    title_query: Option<&str>,
+    op: &str,
+    target_monitor: Option<usize>,
+    monitors: &[MonitorInfo],
+) -> Result<(String, Option<usize>), String> {
+    imp::manage_window(title_query, op, target_monitor, monitors)
+}
+
+pub fn set_cursor_pos_virtual(x: i32, y: i32) -> Result<(), String> {
+    imp::set_cursor_pos_virtual(x, y)
+}
+
+pub fn get_cursor_pos_virtual() -> Result<(i32, i32), String> {
+    imp::get_cursor_pos_virtual()
+}
+
+pub fn set_last_external_hwnd(hwnd: isize) {
+    imp::set_last_external_hwnd(hwnd);
 }
 
 pub fn capture_external_foreground() {
@@ -438,5 +1053,43 @@ mod tests {
                 "unsafe app name `{bad}` must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn test_window_matching_and_formatting() {
+        let windows = vec![
+            WindowInfo {
+                hwnd: 101,
+                title: "Adsız - Paint".to_string(),
+                process_id: 1000,
+                monitor_index: Some(0),
+                left: 0,
+                top: 0,
+                width: 1280,
+                height: 720,
+                minimized: false,
+                is_foreground: true,
+            },
+            WindowInfo {
+                hwnd: 102,
+                title: "Control Panel\\All Control Panel Items".to_string(),
+                process_id: 2000,
+                monitor_index: Some(2),
+                left: 3840,
+                top: 0,
+                width: 1100,
+                height: 800,
+                minimized: false,
+                is_foreground: false,
+            },
+        ];
+
+        assert_eq!(find_matching_window_index(&windows, "paint"), Some(0));
+        assert_eq!(find_matching_window_index(&windows, "Denetim Masası"), Some(1));
+        assert_eq!(find_matching_window_index(&windows, "nonexistent"), None);
+
+        let text = format_windows_for_llm(&windows);
+        assert!(text.contains("[M0][ACTIVE] \"Adsız - Paint\""));
+        assert!(text.contains("[M2] \"Control Panel"));
     }
 }

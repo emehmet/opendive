@@ -42,9 +42,10 @@ const DEFAULT_SETTINGS: PublicSettings = {
     position: "bottom-center",
     max_width: 580,
   },
-  max_steps: 20,
+  max_steps: 25,
   confirm_sensitive_actions: false,
   voice_reply_enabled: true,
+  hands_free_steering: true,
 };
 
 export function CommandBar() {
@@ -140,6 +141,8 @@ export function CommandBar() {
     voiceEngine: settings.voice_engine,
     language: settings.language,
     hasCloudVoiceKey,
+    bargeInEnabled: active && settings.hands_free_steering && hasCloudVoiceKey,
+    bargeInBlocked: speaking || Boolean(confirmation),
     onTranscriptReady: (transcript) => {
       void submitVoiceCommand(transcript);
     },
@@ -161,13 +164,17 @@ export function CommandBar() {
       replyText
   );
 
+  const isLongReply = Boolean(replyText && replyText.length > 90 && !active);
+
   // Resize transparent host window smoothly while keeping the orb horizontally centered
   useEffect(() => {
     if (!isTauriRuntime()) return;
     if (hasUnderlayCard) {
+      const width = isLongReply ? 430 : 368;
+      const height = confirmation ? 228 : isLongReply ? 320 : 210;
       void invokeCmd("resize_command_bar", {
-        width: 360,
-        height: confirmation ? 216 : 200,
+        width,
+        height,
       }).catch(() => {});
     } else {
       void invokeCmd("resize_command_bar", {
@@ -175,12 +182,12 @@ export function CommandBar() {
         height: 120,
       }).catch(() => {});
     }
-  }, [hasUnderlayCard, confirmation]);
+  }, [hasUnderlayCard, confirmation, isLongReply]);
 
-  // Auto-clear transient errors after 7s
+  // Auto-clear transient errors after 8s
   useEffect(() => {
     if (!errorText) return;
-    const timer = setTimeout(() => setErrorText(null), 7000);
+    const timer = setTimeout(() => setErrorText(null), 8000);
     return () => clearTimeout(timer);
   }, [errorText]);
 
@@ -191,10 +198,11 @@ export function CommandBar() {
     }
   }, [voiceError]);
 
-  // Fade back to pure Dots orb 10s after spoken/written reply finishes
+  // Keep long detailed answers visible 25s (short answers 12s) after speech finishes
   useEffect(() => {
     if (!replyText || active || speaking || listening || transcribing) return;
-    const timer = setTimeout(() => setReplyText(""), 10000);
+    const stayMs = replyText.length > 90 ? 25000 : 12000;
+    const timer = setTimeout(() => setReplyText(""), stayMs);
     return () => clearTimeout(timer);
   }, [replyText, active, speaking, listening, transcribing]);
 
@@ -343,7 +351,7 @@ export function CommandBar() {
 
   const isWorking = active || transcribing;
   const bubbleText = listening
-    ? interimText || t.voiceListening
+    ? interimText || (active ? t.voiceSteering : t.voiceListening)
     : transcribing
       ? t.voiceTranscribing
       : active
@@ -537,7 +545,7 @@ export function CommandBar() {
       {/* Error Strip beneath orb */}
       {!confirmation && errorText && (
         <div className="w-[336px] mt-1 rounded-2xl bg-[#271217]/95 border border-rose-500/35 backdrop-blur-xl px-3 py-1.5 shadow-lg flex items-center justify-between gap-2 opendive-fade-in">
-          <span className="text-[11px] text-rose-200 line-clamp-2">
+          <span className="text-[11px] text-rose-200 max-h-[84px] overflow-y-auto opendive-scroll">
             {errorText}
           </span>
           <button
@@ -552,11 +560,11 @@ export function CommandBar() {
 
       {/* Under-Orb Spoken/Written Reply or Live Listening/Status Caption */}
       {!confirmation && !errorText && bubbleText && (
-        <div className="max-w-[336px] mt-1 rounded-2xl bg-[#151519]/92 border border-white/[0.13] backdrop-blur-2xl px-3.5 py-2 shadow-[0_12px_28px_rgba(0,0,0,0.55)] flex items-start gap-2 opendive-fade-in">
+        <div className="max-w-[404px] mt-1 rounded-2xl bg-[#151519]/92 border border-white/[0.13] backdrop-blur-2xl px-3.5 py-2 shadow-[0_12px_28px_rgba(0,0,0,0.55)] flex items-start gap-2 opendive-fade-in">
           {speaking && !active && !listening && (
             <Volume2 className="w-3.5 h-3.5 text-sky-300 shrink-0 mt-0.5 animate-pulse" />
           )}
-          <p className="text-[12px] leading-snug text-white/92 line-clamp-3">
+          <p className="text-[12px] leading-snug text-white/92 max-h-[190px] overflow-y-auto opendive-scroll whitespace-pre-wrap break-words">
             {bubbleText}
           </p>
           {!active && !listening && !transcribing && (

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invokeCmd } from "./useTauriEvents";
+import { getCopy } from "../i18n";
 import type { VoiceEngine } from "../types";
 
 interface SpeechRecognitionAlt {
@@ -69,10 +70,18 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+const AUDIO_CONSTRAINTS: MediaTrackConstraints = {
+  echoCancellation: true,
+  noiseSuppression: true,
+  autoGainControl: true,
+};
+
 export interface UseVoiceInputOptions {
   voiceEngine: VoiceEngine;
   language: string;
   hasCloudVoiceKey: boolean;
+  bargeInEnabled?: boolean;
+  bargeInBlocked?: boolean;
   onTranscriptReady: (text: string) => void;
   onBeforeStart?: () => void;
 }
@@ -81,6 +90,8 @@ export function useVoiceInput({
   voiceEngine,
   language,
   hasCloudVoiceKey,
+  bargeInEnabled = false,
+  bargeInBlocked = false,
   onTranscriptReady,
   onBeforeStart,
 }: UseVoiceInputOptions) {
@@ -104,12 +115,32 @@ export function useVoiceInput({
   const speechDetectedRef = useRef(false);
   const idleCancelledRef = useRef(false);
 
+  // Hands-Free Barge-In passive monitor refs
+  const bargeIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const bargeCtxRef = useRef<AudioContext | null>(null);
+  const bargeStreamRef = useRef<MediaStream | null>(null);
+
   const callbackRef = useRef(onTranscriptReady);
   callbackRef.current = onTranscriptReady;
   const beforeStartRef = useRef(onBeforeStart);
   beforeStartRef.current = onBeforeStart;
   const hasCloudKeyRef = useRef(hasCloudVoiceKey);
   hasCloudKeyRef.current = hasCloudVoiceKey;
+
+  const stopBargeInMonitor = useCallback(() => {
+    if (bargeIntervalRef.current !== null) {
+      clearInterval(bargeIntervalRef.current);
+      bargeIntervalRef.current = null;
+    }
+    if (bargeCtxRef.current) {
+      bargeCtxRef.current.close().catch(() => {});
+      bargeCtxRef.current = null;
+    }
+    if (bargeStreamRef.current) {
+      bargeStreamRef.current.getTracks().forEach((t) => t.stop());
+      bargeStreamRef.current = null;
+    }
+  }, []);
 
   const stopMetering = useCallback(() => {
     if (vadIntervalRef.current !== null) {
@@ -133,6 +164,7 @@ export function useVoiceInput({
   }, []);
 
   const cleanupMedia = useCallback(() => {
+    stopBargeInMonitor();
     stopMetering();
     if (recognitionRef.current) {
       try {
@@ -153,7 +185,7 @@ export function useVoiceInput({
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     }
-  }, [stopMetering]);
+  }, [stopBargeInMonitor, stopMetering]);
 
   useEffect(() => cleanupMedia, [cleanupMedia]);
 
@@ -177,17 +209,17 @@ export function useVoiceInput({
     }
   }, []);
 
-  const startMediaRecorder = useCallback(
-    async (engine: "auto" | "whisper" | "gemini") => {
+  const beginRecordingFromStream = useCallback(
+    (
+      stream: MediaStream,
+      engine: "auto" | "whisper" | "gemini",
+      preDetectedSpeech: boolean
+    ) => {
       try {
-        beforeStartRef.current?.();
-        setVoiceError(null);
-        speechDetectedRef.current = false;
-        idleCancelledRef.current = false;
-
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
         streamRef.current = stream;
         chunksRef.current = [];
+        speechDetectedRef.current = preDetectedSpeech;
+        idleCancelledRef.current = false;
 
         const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
           ? "audio/webm;codecs=opus"
@@ -307,8 +339,8 @@ export function useVoiceInput({
               if (rms >= continueThreshold) {
                 lastLoudAt = now;
               }
-              // Allow 2.6s of natural breathing/thinking pause while speaking
-              if (now - lastLoudAt >= 2600) {
+              const silenceLimit = preDetectedSpeech ? 2200 : 2600;
+              if (now - lastLoudAt >= silenceLimit) {
                 recorderRef.current.stop();
                 return;
               }
@@ -342,6 +374,8 @@ export function useVoiceInput({
         rec.start(250);
       } catch (err) {
         stopMetering();
+        stream.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
         setListening(false);
         setVoiceError(
           err instanceof Error ? err.message : "Mikrofon kullanılamıyor"
@@ -351,10 +385,140 @@ export function useVoiceInput({
     [stopMetering]
   );
 
+  const startMediaRecorder = useCallback(
+    async (engine: "auto" | "whisper" | "gemini") => {
+      try {
+        stopBargeInMonitor();
+        beforeStartRef.current?.();
+        setVoiceError(null);
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: AUDIO_CONSTRAINTS,
+        });
+        beginRecordingFromStream(stream, engine, false);
+      } catch (err) {
+        stopMetering();
+        setListening(false);
+        setVoiceError(
+          err instanceof Error ? err.message : "Mikrofon kullanılamıyor"
+        );
+      }
+    },
+    [beginRecordingFromStream, stopBargeInMonitor, stopMetering]
+  );
+
+  // Hands-free passive VAD monitor while agent is actively working
+  useEffect(() => {
+    const canMonitor =
+      bargeInEnabled &&
+      !bargeInBlocked &&
+      hasCloudVoiceKey &&
+      !listening &&
+      !transcribing;
+
+    if (!canMonitor) {
+      stopBargeInMonitor();
+      return;
+    }
+
+    let cancelled = false;
+    const armTimer = setTimeout(async () => {
+      try {
+        const AudioCtx = getAudioContextCtor();
+        if (!AudioCtx || !navigator.mediaDevices?.getUserMedia || cancelled) {
+          return;
+        }
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: AUDIO_CONSTRAINTS,
+        });
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        bargeStreamRef.current = stream;
+
+        const ctx = new AudioCtx();
+        bargeCtxRef.current = ctx;
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.65;
+        const source = ctx.createMediaStreamSource(stream);
+        source.connect(analyser);
+
+        const timeBins = new Uint8Array(analyser.fftSize);
+        let noiseFloor = 0.008;
+        let calibSamples = 0;
+        let hotMs = 0;
+        let lastTickAt = performance.now();
+
+        bargeIntervalRef.current = setInterval(() => {
+          if (cancelled) return;
+          const now = performance.now();
+          const dt = Math.max(10, now - lastTickAt);
+          lastTickAt = now;
+
+          analyser.getByteTimeDomainData(timeBins);
+          let sqSum = 0;
+          for (let i = 0; i < timeBins.length; i++) {
+            const norm = (timeBins[i] - 128) / 128;
+            sqSum += norm * norm;
+          }
+          const rms = Math.sqrt(sqSum / timeBins.length);
+
+          if (calibSamples < 8 || rms < 0.04) {
+            noiseFloor = Math.min(
+              0.02,
+              Math.max(0.003, noiseFloor * 0.9 + rms * 0.1)
+            );
+            calibSamples += 1;
+          }
+
+          const triggerThreshold = Math.max(0.024, noiseFloor * 3.0);
+          if (rms >= triggerThreshold) {
+            hotMs += dt;
+            if (hotMs >= 220) {
+              // Hand off warm microphone stream straight into full speech recording
+              if (bargeIntervalRef.current !== null) {
+                clearInterval(bargeIntervalRef.current);
+                bargeIntervalRef.current = null;
+              }
+              if (bargeCtxRef.current) {
+                bargeCtxRef.current.close().catch(() => {});
+                bargeCtxRef.current = null;
+              }
+              bargeStreamRef.current = null;
+              beforeStartRef.current?.();
+              setVoiceError(null);
+              beginRecordingFromStream(stream, "auto", true);
+            }
+          } else {
+            hotMs = Math.max(0, hotMs - dt * 1.5);
+          }
+        }, 60);
+      } catch {
+        // Ignore silent mic unavailability in background barge-in mode
+      }
+    }, 350);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(armTimer);
+      stopBargeInMonitor();
+    };
+  }, [
+    bargeInEnabled,
+    bargeInBlocked,
+    hasCloudVoiceKey,
+    listening,
+    transcribing,
+    beginRecordingFromStream,
+    stopBargeInMonitor,
+  ]);
+
   const startWebSpeech = useCallback((): boolean => {
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) return false;
 
+    stopBargeInMonitor();
     beforeStartRef.current?.();
     const rec = new Ctor();
     rec.lang = language === "en" ? "en-US" : "tr-TR";
@@ -401,12 +565,13 @@ export function useVoiceInput({
       setListening(false);
       setInterimText("");
       recognitionRef.current = null;
-      if (
-        (code === "network" || code === "service-not-allowed") &&
-        hasCloudKeyRef.current
-      ) {
-        fellBack = true;
-        void startMediaRecorder("auto");
+      if (code === "network" || code === "service-not-allowed") {
+        if (hasCloudKeyRef.current) {
+          fellBack = true;
+          void startMediaRecorder("auto");
+          return;
+        }
+        setVoiceError(getCopy(language).webSpeechNetworkError);
         return;
       }
       if (code !== "aborted" && code !== "no-speech") {
@@ -439,7 +604,7 @@ export function useVoiceInput({
       return false;
     }
     return true;
-  }, [language, startMediaRecorder]);
+  }, [language, startMediaRecorder, stopBargeInMonitor]);
 
   const toggleVoice = useCallback(() => {
     if (listening) {
