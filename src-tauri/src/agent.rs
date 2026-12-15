@@ -988,9 +988,47 @@ impl AgentRuntime {
 
             let mut parsed = match parse_agent_response(&raw_text) {
                 Ok(p) => p,
-                Err(err) => {
-                    self.emit_error(&app, step, format!("Yanıt ayrıştırma hatası: {err}"));
-                    break;
+                Err(first_err) => {
+                    let snippet: String = raw_text.chars().take(160).collect();
+                    tracing::warn!("Parse error on step {step} ({first_err}): {snippet}");
+                    let retry_obs = format!(
+                        "{observation}\n\nIMPORTANT: Previous output was invalid JSON ({first_err}). Return ONLY one compact valid JSON object with max 8 actions."
+                    );
+                    let retry_future = self.llm.call_vision_model(
+                        &current_settings,
+                        self.secrets.as_ref(),
+                        &system_prompt,
+                        &history_snapshot,
+                        &frame.base64_data,
+                        &frame.mime_type,
+                        &retry_obs,
+                    );
+                    let retry_res = tokio::select! {
+                        _ = step_token.cancelled() => {
+                            if self.coordinator.is_aborted() || self.coordinator.current_run_id() != run_id {
+                                break;
+                            }
+                            continue;
+                        }
+                        res = retry_future => res,
+                    };
+                    match retry_res {
+                        Ok(retry_text) => match parse_agent_response(&retry_text) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                self.emit_error(
+                                    &app,
+                                    step,
+                                    format!("Yanıt ayrıştırma hatası: {err}"),
+                                );
+                                break;
+                            }
+                        },
+                        Err(err) => {
+                            self.emit_error(&app, step, err.user_safe_message());
+                            break;
+                        }
+                    }
                 }
             };
 

@@ -274,20 +274,23 @@ pub enum ParseError {
 fn strip_markdown_fences(raw: &str) -> &str {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("```json") {
-        if let Some(inner) = rest.trim_start().strip_suffix("```") {
+        let body = rest.trim_start();
+        if let Some(inner) = body.strip_suffix("```") {
             return inner.trim();
         }
+        return body;
     }
     if let Some(rest) = trimmed.strip_prefix("```") {
-        if let Some(inner) = rest.trim_start().strip_suffix("```") {
+        let body = rest.trim_start();
+        if let Some(inner) = body.strip_suffix("```") {
             return inner.trim();
         }
+        return body;
     }
     trimmed
 }
 
-fn extract_json_object(raw: &str) -> Option<&str> {
-    let stripped = strip_markdown_fences(raw);
+fn extract_balanced_json_object(stripped: &str) -> Option<&str> {
     let mut start_idx = None;
     let mut depth: usize = 0;
     let mut in_string = false;
@@ -330,36 +333,489 @@ fn extract_json_object(raw: &str) -> Option<&str> {
     None
 }
 
-/// Parses and sanitizes the strict JSON turn payload returned by the vision/LLM model.
-pub fn parse_agent_response(raw: &str) -> Result<AgentTurnResponse, ParseError> {
-    let json_slice = extract_json_object(raw).ok_or(ParseError::NoJsonFound)?;
-    let mut parsed: AgentTurnResponse = serde_json::from_str(json_slice)?;
+/// Attempts to salvage a JSON object truncated mid-stream (e.g. maxOutputTokens hit
+/// during long Paint drawing batches) by closing open brackets/braces back from the
+/// last complete element boundary.
+fn recover_truncated_json(stripped: &str) -> Option<String> {
+    let start = stripped.find('{')?;
+    let slice = &stripped[start..];
 
-    // Sanitize actions (cap sleep durations, drop empty hotkeys).
-    parsed.actions = parsed
-        .actions
-        .into_iter()
-        .filter_map(|action| match action {
-            AgentAction::Wait { ms } => Some(AgentAction::Wait {
-                ms: ms.min(10_000),
-            }),
-            AgentAction::Hotkey { keys } => {
-                let cleaned: Vec<String> = keys
-                    .into_iter()
-                    .map(|k| k.trim().to_string())
-                    .filter(|k| !k.is_empty())
-                    .collect();
-                if cleaned.is_empty() {
-                    None
-                } else {
-                    Some(AgentAction::Hotkey { keys: cleaned })
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut candidates: Vec<(usize, Vec<char>)> = Vec::new();
+
+    for (idx, ch) in slice.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+
+        match ch {
+            '"' => in_string = true,
+            '{' | '[' => stack.push(ch),
+            '}' | ']' => {
+                stack.pop();
+                candidates.push((idx + ch.len_utf8(), stack.clone()));
+            }
+            ',' => {
+                // Cutting immediately BEFORE a comma leaves a valid prefix once open containers close.
+                candidates.push((idx, stack.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    // Also try closing directly at EOF before walking backward to earlier element boundaries.
+    if !in_string && !stack.is_empty() {
+        candidates.push((slice.len(), stack));
+    }
+
+    for (cut_end, open_stack) in candidates.into_iter().rev() {
+        let prefix = slice[..cut_end].trim_end();
+        let prefix = prefix.strip_suffix(',').unwrap_or(prefix).trim_end();
+        if prefix.is_empty() {
+            continue;
+        }
+        let mut candidate = String::with_capacity(prefix.len() + open_stack.len());
+        candidate.push_str(prefix);
+        for &opener in open_stack.iter().rev() {
+            candidate.push(if opener == '{' { '}' } else { ']' });
+        }
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&candidate) {
+            if !map.is_empty() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+fn get_any<'a>(map: &'a serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> Option<&'a serde_json::Value> {
+    for &k in keys {
+        if let Some(v) = map.get(k) {
+            if !v.is_null() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn as_norm_coord(v: &serde_json::Value) -> Option<u16> {
+    let f = match v {
+        serde_json::Value::Number(n) => n.as_f64()?,
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    if !f.is_finite() {
+        return None;
+    }
+    Some(f.clamp(0.0, 1000.0).round() as u16)
+}
+
+fn as_i32_rounded(v: &serde_json::Value) -> Option<i32> {
+    match v {
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .and_then(|x| i32::try_from(x).ok())
+            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i32)),
+        serde_json::Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map(|f| f.round() as i32),
+        _ => None,
+    }
+}
+
+fn as_u64_rounded(v: &serde_json::Value) -> Option<u64> {
+    match v {
+        serde_json::Value::Number(n) => n.as_u64().or_else(|| {
+            n.as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| f.round() as u64)
+        }),
+        serde_json::Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .map(|f| f.round() as u64),
+        _ => None,
+    }
+}
+
+fn parse_point_value(v: &serde_json::Value) -> Option<AnnotationPoint> {
+    match v {
+        serde_json::Value::Object(obj) => {
+            let x = get_any(obj, &["x", "x1"]).and_then(as_norm_coord)?;
+            let y = get_any(obj, &["y", "y1"]).and_then(as_norm_coord)?;
+            Some(AnnotationPoint { x, y })
+        }
+        serde_json::Value::Array(arr) if arr.len() >= 2 => {
+            let x = as_norm_coord(&arr[0])?;
+            let y = as_norm_coord(&arr[1])?;
+            Some(AnnotationPoint { x, y })
+        }
+        _ => None,
+    }
+}
+
+fn parse_annotation_value(v: &serde_json::Value) -> Option<Annotation> {
+    let obj = v.as_object()?;
+    let raw_kind = get_any(obj, &["type", "kind"])?
+        .as_str()?
+        .trim()
+        .to_ascii_lowercase();
+    let kind = match raw_kind.as_str() {
+        "circle" | "oval" | "ellipse" | "dot" => AnnotationType::Circle,
+        "arrow" | "pointer" => AnnotationType::Arrow,
+        "box" | "rect" | "rectangle" | "square" => AnnotationType::Box,
+        "freehand" | "line" | "path" | "stroke" | "polyline" => AnnotationType::Freehand,
+        _ => return None,
+    };
+
+    let x = get_any(obj, &["x", "x1", "from_x"])
+        .and_then(as_norm_coord)
+        .unwrap_or(0);
+    let y = get_any(obj, &["y", "y1", "from_y"])
+        .and_then(as_norm_coord)
+        .unwrap_or(0);
+    let w = get_any(obj, &["w", "width"]).and_then(as_norm_coord);
+    let h = get_any(obj, &["h", "height"]).and_then(as_norm_coord);
+    let x2 = get_any(obj, &["x2", "to_x"]).and_then(as_norm_coord);
+    let y2 = get_any(obj, &["y2", "to_y"]).and_then(as_norm_coord);
+    let points = get_any(obj, &["points", "path"])
+        .and_then(|pv| pv.as_array())
+        .map(|arr| arr.iter().filter_map(parse_point_value).collect::<Vec<_>>())
+        .filter(|pts| !pts.is_empty());
+    let color = get_any(obj, &["color", "stroke"])
+        .and_then(|s| s.as_str())
+        .map(|s| s.to_string());
+    let label = get_any(obj, &["label", "text"])
+        .and_then(|s| s.as_str())
+        .map(|s| s.to_string());
+
+    Some(Annotation {
+        kind,
+        x,
+        y,
+        w,
+        h,
+        x2,
+        y2,
+        points,
+        color,
+        label,
+    })
+}
+
+fn normalize_hotkey_tokens(v: &serde_json::Value) -> Vec<String> {
+    let mut keys = Vec::new();
+    match v {
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if s.contains('+') && s.trim().len() > 1 {
+                        for part in s.split('+') {
+                            let p = part.trim();
+                            if !p.is_empty() {
+                                keys.push(p.to_string());
+                            }
+                        }
+                    } else {
+                        let t = s.trim();
+                        if !t.is_empty() {
+                            keys.push(t.to_string());
+                        }
+                    }
                 }
             }
-            other => Some(other),
-        })
-        .collect();
+        }
+        serde_json::Value::String(s) => {
+            for part in s.split('+') {
+                let p = part.trim();
+                if !p.is_empty() {
+                    keys.push(p.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+    keys
+}
 
-    Ok(parsed)
+fn parse_action_value(v: &serde_json::Value, out: &mut Vec<AgentAction>) {
+    let Some(obj) = v.as_object() else {
+        return;
+    };
+    let Some(raw_type) = get_any(obj, &["type", "action", "kind"]).and_then(|t| t.as_str()) else {
+        return;
+    };
+    let kind = raw_type.trim().to_ascii_lowercase();
+
+    match kind.as_str() {
+        "move" | "mouse_move" | "hover" => {
+            if let (Some(x), Some(y)) = (
+                get_any(obj, &["x"]).and_then(as_norm_coord),
+                get_any(obj, &["y"]).and_then(as_norm_coord),
+            ) {
+                out.push(AgentAction::Move { x, y });
+            }
+        }
+        "click" | "left_click" | "tap" => {
+            if let (Some(x), Some(y)) = (
+                get_any(obj, &["x"]).and_then(as_norm_coord),
+                get_any(obj, &["y"]).and_then(as_norm_coord),
+            ) {
+                let button = get_any(obj, &["button"])
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.to_string());
+                let label = get_any(obj, &["label"])
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.to_string());
+                out.push(AgentAction::Click {
+                    x,
+                    y,
+                    button,
+                    label,
+                });
+            }
+        }
+        "double_click" | "dblclick" => {
+            if let (Some(x), Some(y)) = (
+                get_any(obj, &["x"]).and_then(as_norm_coord),
+                get_any(obj, &["y"]).and_then(as_norm_coord),
+            ) {
+                let label = get_any(obj, &["label"])
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.to_string());
+                out.push(AgentAction::DoubleClick { x, y, label });
+            }
+        }
+        "right_click" | "context_click" => {
+            if let (Some(x), Some(y)) = (
+                get_any(obj, &["x"]).and_then(as_norm_coord),
+                get_any(obj, &["y"]).and_then(as_norm_coord),
+            ) {
+                let label = get_any(obj, &["label"])
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.to_string());
+                out.push(AgentAction::RightClick { x, y, label });
+            }
+        }
+        "drag_drop" | "drag" | "draw" | "draw_line" | "line" | "stroke" | "swipe" => {
+            let label = get_any(obj, &["label"])
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string());
+            if let Some(pts_arr) = get_any(obj, &["points", "path"]).and_then(|p| p.as_array()) {
+                let pts: Vec<AnnotationPoint> =
+                    pts_arr.iter().filter_map(parse_point_value).collect();
+                if pts.len() >= 2 {
+                    for seg in pts.windows(2) {
+                        out.push(AgentAction::DragDrop {
+                            from_x: seg[0].x,
+                            from_y: seg[0].y,
+                            to_x: seg[1].x,
+                            to_y: seg[1].y,
+                            label: label.clone(),
+                        });
+                    }
+                    return;
+                }
+            }
+            if let (Some(from_x), Some(from_y), Some(to_x), Some(to_y)) = (
+                get_any(obj, &["from_x", "start_x", "x1", "x"]).and_then(as_norm_coord),
+                get_any(obj, &["from_y", "start_y", "y1", "y"]).and_then(as_norm_coord),
+                get_any(obj, &["to_x", "end_x", "x2"]).and_then(as_norm_coord),
+                get_any(obj, &["to_y", "end_y", "y2"]).and_then(as_norm_coord),
+            ) {
+                out.push(AgentAction::DragDrop {
+                    from_x,
+                    from_y,
+                    to_x,
+                    to_y,
+                    label,
+                });
+            }
+        }
+        "type_text" | "type" | "write" | "input_text" => {
+            if let Some(text) = get_any(obj, &["text", "value", "content"]).and_then(|s| s.as_str()) {
+                let submit = get_any(obj, &["submit", "press_enter", "enter"])
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
+                out.push(AgentAction::TypeText {
+                    text: text.to_string(),
+                    submit,
+                });
+            }
+        }
+        "hotkey" | "key" | "press_key" | "shortcut" => {
+            if let Some(kv) = get_any(obj, &["keys", "key", "shortcut"]) {
+                let keys = normalize_hotkey_tokens(kv);
+                if !keys.is_empty() {
+                    out.push(AgentAction::Hotkey { keys });
+                }
+            }
+        }
+        "scroll" | "wheel" => {
+            let x = get_any(obj, &["x"]).and_then(as_norm_coord);
+            let y = get_any(obj, &["y"]).and_then(as_norm_coord);
+            let dx = get_any(obj, &["dx", "delta_x"])
+                .and_then(as_i32_rounded)
+                .unwrap_or(0);
+            let dy = get_any(obj, &["dy", "delta_y", "amount"])
+                .and_then(as_i32_rounded)
+                .unwrap_or(0);
+            out.push(AgentAction::Scroll { x, y, dx, dy });
+        }
+        "wait" | "sleep" | "delay" => {
+            let ms = get_any(obj, &["ms", "duration_ms", "duration"])
+                .and_then(as_u64_rounded)
+                .or_else(|| {
+                    get_any(obj, &["seconds", "sec"]).and_then(|s| match s {
+                        serde_json::Value::Number(n) => n
+                            .as_f64()
+                            .filter(|f| f.is_finite() && *f >= 0.0)
+                            .map(|f| (f * 1000.0).round() as u64),
+                        serde_json::Value::String(st) => st
+                            .trim()
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|f| f.is_finite() && *f >= 0.0)
+                            .map(|f| (f * 1000.0).round() as u64),
+                        _ => None,
+                    })
+                })
+                .unwrap_or(250)
+                .min(10_000);
+            out.push(AgentAction::Wait { ms });
+        }
+        "open_url" | "navigate" | "goto" => {
+            if let Some(url) = get_any(obj, &["url", "href", "link"]).and_then(|s| s.as_str()) {
+                let trimmed = url.trim();
+                if !trimmed.is_empty() {
+                    out.push(AgentAction::OpenUrl {
+                        url: trimmed.to_string(),
+                    });
+                }
+            }
+        }
+        "launch_app" | "open_app" | "run_app" | "start_app" => {
+            if let Some(app) = get_any(obj, &["app", "name", "target"]).and_then(|s| s.as_str()) {
+                let trimmed = app.trim();
+                if !trimmed.is_empty() {
+                    out.push(AgentAction::LaunchApp {
+                        app: trimmed.to_string(),
+                    });
+                }
+            }
+        }
+        "set_overlay_style" => {
+            if let Some(style_val) = obj.get("style").filter(|v| !v.is_null()) {
+                if let Ok(style) = serde_json::from_value::<OverlayStyle>(style_val.clone()) {
+                    out.push(AgentAction::SetOverlayStyle { style });
+                }
+            }
+        }
+        "ask_confirm" => {
+            let message = obj
+                .get("message")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string();
+            let reason = obj
+                .get("reason")
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string());
+            out.push(AgentAction::AskConfirm { message, reason });
+        }
+        other => {
+            tracing::debug!("Skipping unsupported model action `{other}`");
+        }
+    }
+}
+
+/// Parses and sanitizes the model JSON turn payload defensively, tolerating Paint/drag
+/// aliases, nullable fields, numeric strings, and truncated multi-stroke responses.
+pub fn parse_agent_response(raw: &str) -> Result<AgentTurnResponse, ParseError> {
+    let stripped = strip_markdown_fences(raw);
+    let owned_json: String;
+    let json_slice = if let Some(balanced) = extract_balanced_json_object(stripped) {
+        balanced
+    } else if let Some(recovered) = recover_truncated_json(stripped) {
+        tracing::warn!("Recovered truncated model JSON response before parsing");
+        owned_json = recovered;
+        owned_json.as_str()
+    } else {
+        return Err(ParseError::NoJsonFound);
+    };
+
+    let val: serde_json::Value = serde_json::from_str(json_slice)?;
+    let Some(obj) = val.as_object() else {
+        // Trigger standard JsonError via serde_json when top-level JSON is not an object.
+        return Ok(serde_json::from_str::<AgentTurnResponse>(json_slice)?);
+    };
+
+    let thought = obj
+        .get("thought")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let overlay_text = obj
+        .get("overlay_text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let overlay_style = obj
+        .get("overlay_style")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value::<OverlayStyle>(v.clone()).ok());
+    let annotations = obj
+        .get("annotations")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(parse_annotation_value)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut actions = Vec::new();
+    if let Some(arr) = obj.get("actions").and_then(|v| v.as_array()) {
+        for item in arr {
+            parse_action_value(item, &mut actions);
+        }
+    }
+    let requires_confirmation = obj
+        .get("requires_confirmation")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let confirmation_reason = obj
+        .get("confirmation_reason")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string());
+    let done = obj.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    Ok(AgentTurnResponse {
+        thought,
+        overlay_text,
+        overlay_style,
+        annotations,
+        actions,
+        requires_confirmation,
+        confirmation_reason,
+        done,
+    })
 }
 
 #[cfg(test)]
@@ -500,5 +956,92 @@ Let me know if you need anything else."#;
             AgentAction::LaunchApp { app } if app == "paint"
         ));
         assert!(res.done);
+    }
+
+    #[test]
+    fn test_parse_paint_drag_aliases_nulls_and_line_annotations() {
+        let raw = r#"{
+            "thought": null,
+            "overlay_text": "Paint'te kare çiziyorum.",
+            "overlay_style": null,
+            "annotations": [
+                { "type": "line", "x1": 200, "y1": 200, "x2": 500, "y2": 200 },
+                { "type": "rect", "x": 350, "y": 350, "w": 300, "h": 300 }
+            ],
+            "actions": [
+                { "type": "drag", "x1": 200, "y1": 200, "x2": 500, "y2": 200 },
+                { "type": "drag_drop", "start_x": 500, "start_y": 200, "end_x": 500, "end_y": 500 },
+                { "type": "draw_line", "points": [{"x": 500, "y": 500}, {"x": 200, "y": 500}, {"x": 200, "y": 200}] },
+                { "type": "hotkey", "keys": "ctrl+z" },
+                { "type": "wait", "ms": 150.5 },
+                { "type": "scroll", "dx": 0.0, "dy": -3.2 }
+            ],
+            "requires_confirmation": null,
+            "confirmation_reason": null,
+            "done": true
+        }"#;
+
+        let res = parse_agent_response(raw).expect("Paint aliases and nulls must parse cleanly");
+        assert_eq!(res.thought, "");
+        assert!(!res.requires_confirmation);
+        assert!(res.done);
+        assert_eq!(res.annotations.len(), 2);
+        assert_eq!(res.annotations[0].kind, AnnotationType::Freehand);
+        assert_eq!(res.annotations[1].kind, AnnotationType::Box);
+        // 1 drag + 1 drag_drop + 2 segments from 3-point draw_line + hotkey + wait + scroll = 7
+        assert_eq!(res.actions.len(), 7);
+        assert!(matches!(
+            res.actions[0],
+            AgentAction::DragDrop {
+                from_x: 200,
+                from_y: 200,
+                to_x: 500,
+                to_y: 200,
+                ..
+            }
+        ));
+        assert!(matches!(
+            res.actions[1],
+            AgentAction::DragDrop {
+                from_x: 500,
+                from_y: 200,
+                to_x: 500,
+                to_y: 500,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &res.actions[4],
+            AgentAction::Hotkey { keys } if keys == &vec!["ctrl".to_string(), "z".to_string()]
+        ));
+        assert!(matches!(res.actions[5], AgentAction::Wait { ms: 151 }));
+        assert!(matches!(res.actions[6], AgentAction::Scroll { dx: 0, dy: -3, .. }));
+    }
+
+    #[test]
+    fn test_parse_recovers_truncated_paint_json() {
+        let truncated = r#"```json
+{
+  "thought": "Draw house in Paint",
+  "overlay_text": "Ev çiziliyor...",
+  "annotations": [],
+  "actions": [
+    { "type": "drag_drop", "from_x": 300, "from_y": 400, "to_x": 600, "to_y": 400 },
+    { "type": "drag_drop", "from_x": 600, "from_y": 400, "to_x": 600, "to_y": 700 },
+    { "type": "drag_drop", "from_x": 600, "from_y": 7"#;
+
+        let res = parse_agent_response(truncated).expect("must recover completed actions from truncated JSON");
+        assert_eq!(res.overlay_text, "Ev çiziliyor...");
+        assert_eq!(res.actions.len(), 2);
+        assert!(matches!(
+            res.actions[1],
+            AgentAction::DragDrop {
+                from_x: 600,
+                from_y: 400,
+                to_x: 600,
+                to_y: 700,
+                ..
+            }
+        ));
     }
 }

@@ -97,11 +97,11 @@ export function useVoiceInput({
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
-  const rafRef = useRef<number | null>(null);
+  const vadIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const wsSilenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const maxTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const speechDetectedRef = useRef(false);
-  const manualStopRef = useRef(false);
   const idleCancelledRef = useRef(false);
 
   const callbackRef = useRef(onTranscriptReady);
@@ -112,11 +112,15 @@ export function useVoiceInput({
   hasCloudKeyRef.current = hasCloudVoiceKey;
 
   const stopMetering = useCallback(() => {
-    if (rafRef.current !== null) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
+    if (vadIntervalRef.current !== null) {
+      clearInterval(vadIntervalRef.current);
+      vadIntervalRef.current = null;
     }
-    if (maxTimerRef.current) {
+    if (wsSilenceTimerRef.current !== null) {
+      clearTimeout(wsSilenceTimerRef.current);
+      wsSilenceTimerRef.current = null;
+    }
+    if (maxTimerRef.current !== null) {
       clearTimeout(maxTimerRef.current);
       maxTimerRef.current = null;
     }
@@ -154,7 +158,10 @@ export function useVoiceInput({
   useEffect(() => cleanupMedia, [cleanupMedia]);
 
   const stopListening = useCallback(() => {
-    manualStopRef.current = true;
+    if (wsSilenceTimerRef.current !== null) {
+      clearTimeout(wsSilenceTimerRef.current);
+      wsSilenceTimerRef.current = null;
+    }
     if (recognitionRef.current) {
       try {
         recognitionRef.current.stop();
@@ -176,7 +183,6 @@ export function useVoiceInput({
         beforeStartRef.current?.();
         setVoiceError(null);
         speechDetectedRef.current = false;
-        manualStopRef.current = false;
         idleCancelledRef.current = false;
 
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -233,7 +239,7 @@ export function useVoiceInput({
           }
         };
 
-        // Start Web Audio analyser for real-time sound waves & silence VAD
+        // Adaptive noise-floor + hysteresis VAD on fixed 45ms timer (never throttled when blurred)
         const AudioCtx = getAudioContextCtor();
         if (AudioCtx) {
           const ctx = new AudioCtx();
@@ -248,17 +254,19 @@ export function useVoiceInput({
           const timeBins = new Uint8Array(analyser.fftSize);
 
           const startedAt = performance.now();
-          let lastFrameAt = startedAt;
-          let lastUiEmitAt = startedAt;
+          let lastTickAt = startedAt;
           let lastLoudAt = startedAt;
           let speechAccumMs = 0;
+          let noiseFloor = 0.005;
+          let calibSamples = 0;
 
-          const tick = (now: number) => {
+          vadIntervalRef.current = setInterval(() => {
             if (!recorderRef.current || recorderRef.current.state !== "recording") {
               return;
             }
-            const dt = now - lastFrameAt;
-            lastFrameAt = now;
+            const now = performance.now();
+            const dt = Math.max(10, now - lastTickAt);
+            lastTickAt = now;
 
             analyser.getByteFrequencyData(freqBins);
             analyser.getByteTimeDomainData(timeBins);
@@ -270,55 +278,65 @@ export function useVoiceInput({
             }
             const rms = Math.sqrt(sqSum / timeBins.length);
 
-            // Track voice activity & auto-stop after 1200ms silence once speech began
-            if (rms > 0.022) {
-              speechAccumMs += dt;
-              lastLoudAt = now;
-              if (speechAccumMs >= 120) {
-                speechDetectedRef.current = true;
+            if (!speechDetectedRef.current) {
+              if (calibSamples < 5 || rms < 0.035) {
+                noiseFloor = Math.min(
+                  0.018,
+                  Math.max(0.002, noiseFloor * 0.92 + rms * 0.08)
+                );
+                calibSamples += 1;
               }
             }
 
-            if (speechDetectedRef.current && now - lastLoudAt >= 1200) {
-              recorderRef.current.stop();
-              return;
-            }
-            if (!speechDetectedRef.current && now - startedAt >= 7000) {
-              idleCancelledRef.current = true;
-              recorderRef.current.stop();
-              return;
-            }
+            const startThreshold = Math.max(0.014, noiseFloor * 2.4);
+            const continueThreshold = Math.max(0.009, noiseFloor * 1.6);
 
-            if (now - lastUiEmitAt >= 42) {
-              lastUiEmitAt = now;
-              const level = Math.min(1, rms * 5.2);
-              const avgRange = (start: number, end: number) => {
-                let s = 0;
-                for (let idx = start; idx <= end; idx++) {
-                  s += freqBins[idx] ?? 0;
+            if (!speechDetectedRef.current) {
+              if (rms >= startThreshold) {
+                speechAccumMs += dt;
+                lastLoudAt = now;
+                if (speechAccumMs >= 160) {
+                  speechDetectedRef.current = true;
                 }
-                return Math.min(1, s / ((end - start + 1) * 190));
-              };
-              setAudioLevel(level);
-              setBands([
-                avgRange(2, 5),
-                avgRange(6, 11),
-                avgRange(12, 20),
-                avgRange(21, 34),
-              ]);
+              } else if (now - startedAt >= 12000) {
+                idleCancelledRef.current = true;
+                recorderRef.current.stop();
+                return;
+              }
+            } else {
+              if (rms >= continueThreshold) {
+                lastLoudAt = now;
+              }
+              // Allow 2.6s of natural breathing/thinking pause while speaking
+              if (now - lastLoudAt >= 2600) {
+                recorderRef.current.stop();
+                return;
+              }
             }
 
-            rafRef.current = requestAnimationFrame(tick);
-          };
-
-          rafRef.current = requestAnimationFrame(tick);
+            const level = Math.min(1, rms * 8.0);
+            const avgRange = (start: number, end: number) => {
+              let s = 0;
+              for (let idx = start; idx <= end; idx++) {
+                s += freqBins[idx] ?? 0;
+              }
+              return Math.min(1, s / ((end - start + 1) * 165));
+            };
+            setAudioLevel(level);
+            setBands([
+              avgRange(2, 5),
+              avgRange(6, 11),
+              avgRange(12, 20),
+              avgRange(21, 34),
+            ]);
+          }, 45);
         }
 
         maxTimerRef.current = setTimeout(() => {
           if (recorderRef.current && recorderRef.current.state === "recording") {
             recorderRef.current.stop();
           }
-        }, 20000);
+        }, 60000);
 
         setListening(true);
         rec.start(250);
@@ -340,27 +358,45 @@ export function useVoiceInput({
     beforeStartRef.current?.();
     const rec = new Ctor();
     rec.lang = language === "en" ? "en-US" : "tr-TR";
-    rec.continuous = false;
+    rec.continuous = true;
     rec.interimResults = true;
 
-    let finalAccum = "";
+    let latestTranscript = "";
     let fellBack = false;
 
+    const clearWsTimer = () => {
+      if (wsSilenceTimerRef.current !== null) {
+        clearTimeout(wsSilenceTimerRef.current);
+        wsSilenceTimerRef.current = null;
+      }
+    };
+
     rec.onresult = (ev) => {
-      let interim = "";
-      for (let i = ev.resultIndex; i < ev.results.length; i++) {
-        const res = ev.results[i];
-        const txt = res[0]?.transcript ?? "";
-        if (res.isFinal) {
-          finalAccum += `${txt} `;
-        } else {
-          interim += txt;
+      const parts: string[] = [];
+      for (let i = 0; i < ev.results.length; i++) {
+        const txt = ev.results[i][0]?.transcript?.trim() ?? "";
+        if (txt) {
+          parts.push(txt);
         }
       }
-      setInterimText((finalAccum + interim).trim());
+      const combined = parts.join(" ").trim();
+      latestTranscript = combined;
+      setInterimText(combined);
+
+      clearWsTimer();
+      if (combined) {
+        wsSilenceTimerRef.current = setTimeout(() => {
+          try {
+            rec.stop();
+          } catch {
+            // ignore
+          }
+        }, 2600);
+      }
     };
 
     rec.onerror = (ev) => {
+      clearWsTimer();
       const code = ev.error || "speech_error";
       setListening(false);
       setInterimText("");
@@ -379,9 +415,10 @@ export function useVoiceInput({
     };
 
     rec.onend = () => {
+      clearWsTimer();
       if (fellBack) return;
       setListening(false);
-      const finished = finalAccum.trim();
+      const finished = latestTranscript.trim();
       setInterimText("");
       recognitionRef.current = null;
       if (finished) {
@@ -396,6 +433,7 @@ export function useVoiceInput({
     try {
       rec.start();
     } catch {
+      clearWsTimer();
       setListening(false);
       recognitionRef.current = null;
       return false;
@@ -423,7 +461,6 @@ export function useVoiceInput({
       return;
     }
 
-    // Explicit Web Speech mode
     const ok = startWebSpeech();
     if (!ok) {
       void startMediaRecorder("auto");

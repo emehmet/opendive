@@ -124,11 +124,12 @@ RULES:
 - Coordinates use 0..1000 normalized grid (0,0 top-left; 1000,1000 bottom-right of active monitor).
 - To open desktop apps (Paint, Notepad, Calculator, Explorer, Chrome, Edge, Word, Excel, VS Code, Spotify, Settings), use {{"type":"launch_app","app":"paint"}} — NEVER use Win+R!
 - To open websites (YouTube, Google, Gmail, etc.), use {{"type":"open_url","url":"https://..."}} — NEVER use Win+R or terminal!
+- For drawing/painting (e.g. Paint), use {{"type":"drag_drop","from_x":...,"from_y":...,"to_x":...,"to_y":...}} strokes (max 12 actions per step; continue across steps if needed). Keep `thought` <= 10 words.
 - Current overlay_style: {style_json}. Update via `overlay_style` or `set_overlay_style` if user asks.
 {confirm_rule}
 
 STRICT JSON ONLY:
-{{"thought":"","overlay_text":"","overlay_style":null,"annotations":[{{"type":"circle|arrow|box|freehand","x":0,"y":0,"w":50,"h":40,"x2":100,"y2":100,"color":"#60a5fa","label":""}}],"actions":[{{"type":"launch_app","app":"paint"}},{{"type":"open_url","url":"https://..."}},{{"type":"click","x":500,"y":300,"label":""}},{{"type":"type_text","text":"","submit":true}}],"requires_confirmation":false,"confirmation_reason":null,"done":false}}"##
+{{"thought":"","overlay_text":"","overlay_style":null,"annotations":[{{"type":"circle|arrow|box|freehand","x":0,"y":0,"w":50,"h":40,"x2":100,"y2":100,"color":"#60a5fa","label":""}}],"actions":[{{"type":"launch_app","app":"paint"}},{{"type":"open_url","url":"https://..."}},{{"type":"click","x":500,"y":300,"label":""}},{{"type":"drag_drop","from_x":300,"from_y":300,"to_x":500,"to_y":500}},{{"type":"type_text","text":"","submit":true}}],"requires_confirmation":false,"confirmation_reason":null,"done":false}}"##
     )
 }
 
@@ -170,7 +171,7 @@ pub fn build_gemini_payload(
 
     let mut gen_cfg = json!({
         "temperature": 0.1,
-        "maxOutputTokens": 512,
+        "maxOutputTokens": 2048,
         "responseMimeType": "application/json"
     });
     if disable_thinking {
@@ -361,10 +362,9 @@ impl LlmClient {
 
         let v: Value =
             serde_json::from_str(&text).map_err(|e| ProviderError::InvalidPayload(e.to_string()))?;
-        let out = v["candidates"][0]["content"]["parts"][0]["text"]
-            .as_str()
+        let out = extract_gemini_candidate_text(&v)
             .ok_or_else(|| ProviderError::InvalidPayload("Missing text candidate".to_string()))?;
-        Ok(out.to_string())
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -406,7 +406,7 @@ impl LlmClient {
         let mut body = json!({
             "model": model,
             "temperature": 0.1,
-            "max_tokens": 512,
+            "max_tokens": 2048,
             "messages": messages,
             "response_format": { "type": "json_object" }
         });
@@ -487,7 +487,7 @@ impl LlmClient {
 
         let payload = json!({
             "model": model,
-            "max_tokens": 512,
+            "max_tokens": 2048,
             "temperature": 0.1,
             "system": system_prompt,
             "messages": messages
@@ -624,8 +624,7 @@ impl LlmClient {
             }
             let v: Value = serde_json::from_str(&text)
                 .map_err(|e| ProviderError::InvalidPayload(e.to_string()))?;
-            let transcript = v["candidates"][0]["content"]["parts"][0]["text"]
-                .as_str()
+            let transcript = extract_gemini_candidate_text(&v)
                 .ok_or_else(|| ProviderError::InvalidPayload("Missing transcript".to_string()))?;
             return Ok(transcript.trim().to_string());
         }
@@ -669,6 +668,29 @@ impl LlmClient {
     }
 }
 
+pub fn extract_gemini_candidate_text(v: &Value) -> Option<String> {
+    let parts = v["candidates"][0]["content"]["parts"].as_array()?;
+    let primary: String = parts
+        .iter()
+        .filter(|p| !p["thought"].as_bool().unwrap_or(false))
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("");
+    if !primary.trim().is_empty() {
+        return Some(primary);
+    }
+    let fallback: String = parts
+        .iter()
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("");
+    if fallback.trim().is_empty() {
+        None
+    } else {
+        Some(fallback)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -684,9 +706,9 @@ mod tests {
     }
 
     #[test]
-    fn test_gemini_payload_sets_zero_thinking_budget_and_512_tokens() {
+    fn test_gemini_payload_sets_zero_thinking_budget_and_2048_tokens() {
         let p = build_gemini_payload("sys", &[], "abc", "image/jpeg", "obs", true);
-        assert_eq!(p["generationConfig"]["maxOutputTokens"], 512);
+        assert_eq!(p["generationConfig"]["maxOutputTokens"], 2048);
         assert_eq!(
             p["generationConfig"]["thinkingConfig"]["thinkingBudget"],
             0
@@ -694,6 +716,25 @@ mod tests {
         assert_eq!(
             p["generationConfig"]["responseMimeType"],
             "application/json"
+        );
+    }
+
+    #[test]
+    fn test_extract_gemini_candidate_text_skips_thought_parts() {
+        let resp = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "thought": true, "text": "Let me think..." },
+                        { "text": "{\"thought\":\"\",\"overlay_text\":\"Hazır\",\"done\":true}" }
+                    ]
+                }
+            }]
+        });
+        let extracted = extract_gemini_candidate_text(&resp).unwrap();
+        assert_eq!(
+            extracted,
+            "{\"thought\":\"\",\"overlay_text\":\"Hazır\",\"done\":true}"
         );
     }
 }
