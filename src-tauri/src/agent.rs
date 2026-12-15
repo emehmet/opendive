@@ -837,10 +837,13 @@ impl AgentRuntime {
         }
 
         let mut active_goal = initial_goal;
-        let max_steps = {
+        let (max_steps, start_mode) = {
             let s = self.settings.read().await;
-            s.max_steps.clamp(1, 50)
+            (s.max_steps.clamp(1, 50), s.mode)
         };
+        if start_mode == AgentMode::Autonomous {
+            let _ = app.emit("overlay:clear", ());
+        }
 
         let mut active_monitor_idx: Option<usize> = None;
         let mut last_bounds: Option<MonitorBounds> = None;
@@ -1255,16 +1258,20 @@ impl AgentRuntime {
                 parsed.actions.retain(|a| !a.is_os_input());
             }
 
-            let _ = app.emit_to(
-                "overlay",
-                "overlay:render",
-                OverlayRenderEvent {
-                    annotations: parsed.annotations.clone(),
-                    overlay_text: parsed.overlay_text.clone(),
-                    mode: mode_now,
-                    active: true,
-                },
-            );
+            if mode_now == AgentMode::Guide {
+                let _ = app.emit_to(
+                    "overlay",
+                    "overlay:render",
+                    OverlayRenderEvent {
+                        annotations: parsed.annotations.clone(),
+                        overlay_text: parsed.overlay_text.clone(),
+                        mode: mode_now,
+                        active: true,
+                    },
+                );
+            } else {
+                let _ = app.emit("overlay:clear", ());
+            }
 
             {
                 let mut hist = self.history.lock().await;

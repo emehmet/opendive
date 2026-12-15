@@ -31,6 +31,7 @@ const DEFAULT_SETTINGS: PublicSettings = {
   model_speed: "balanced",
   custom_instructions: "",
   voice_engine: "auto",
+  tts_voice: "auto",
   capture_format: "jpeg",
   language: "tr",
   overlay_style: {
@@ -109,6 +110,7 @@ export function SettingsWindow() {
       model_speed: updated.model_speed,
       voice_reply_enabled: updated.voice_reply_enabled,
       hands_free_steering: updated.hands_free_steering,
+      tts_voice: updated.tts_voice,
       confirm_sensitive_actions: updated.confirm_sensitive_actions,
       configured_providers: updated.configured_providers,
       masked_keys: updated.masked_keys,
@@ -205,6 +207,7 @@ export function SettingsWindow() {
         model_speed: draft.model_speed,
         custom_instructions: draft.custom_instructions,
         voice_engine: draft.voice_engine,
+        tts_voice: draft.tts_voice,
         capture_format: draft.capture_format,
         language: draft.language,
         overlay_style: draft.overlay_style,
@@ -568,6 +571,38 @@ export function SettingsWindow() {
               <option value="webp">WebP</option>
             </select>
           </div>
+        </div>
+
+        {/* Neural Assistant Voice */}
+        <div className="space-y-1">
+          <label className="text-[10px] text-white/55">{t.ttsVoice}</label>
+          <select
+            value={draft.tts_voice}
+            onChange={(e) =>
+              setDraft((prev) => ({
+                ...prev,
+                tts_voice: e.target.value,
+              }))
+            }
+            className="w-full rounded-xl border border-white/[0.1] bg-[#1e1e22] px-2.5 py-1.5 text-xs text-white"
+          >
+            <option value="auto">{t.ttsVoiceAuto}</option>
+            <optgroup label="Gemini 3.8 Neural">
+              <option value="Aoede">Aoede (Natural &amp; Warm)</option>
+              <option value="Kore">Kore (Clear &amp; Firm)</option>
+              <option value="Puck">Puck (Upbeat)</option>
+              <option value="Zephyr">Zephyr (Bright)</option>
+              <option value="Charon">Charon (Calm)</option>
+              <option value="Sulafat">Sulafat (Warm)</option>
+            </optgroup>
+            <optgroup label="OpenAI Neural">
+              <option value="coral">coral (Natural)</option>
+              <option value="nova">nova (Warm)</option>
+              <option value="sage">sage (Calm)</option>
+              <option value="alloy">alloy (Balanced)</option>
+              <option value="ash">ash (Clear)</option>
+            </optgroup>
+          </select>
         </div>
 
         {/* Skydive Custom Instructions */}

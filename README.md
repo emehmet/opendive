@@ -1,138 +1,138 @@
-# OpenDive
+# OpenDive 🌊
 
-<p align="center">
-  <strong>Open-source, MIT-licensed, ultra-fast AI desktop assistant with real-time transparent screen overlays, mid-flight steering, and Bring-Your-Own-Key (BYOK) freedom on Windows &amp; macOS.</strong>
-</p>
+**An open-source, MIT-licensed desktop voice assistant for Windows and macOS — built in Rust + Tauri v2 with full Bring-Your-Own-Key (BYOK) freedom and a minimal floating voice orb inspired by OpenAI Skydive.**
 
-<p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22d3ee.svg" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/Built%20with-Tauri%20v2%20%2B%20Rust-f97316.svg" alt="Tauri v2 + Rust" />
-  <img src="https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS-38bdf8.svg" alt="Windows and macOS" />
-  <img src="https://img.shields.io/badge/BYOK-Gemini%20%7C%20OpenAI%20%7C%20Claude%20%7C%20Ollama-10b981.svg" alt="BYOK Multi-Provider" />
-</p>
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-informational)](#download--installation)
+[![Version](https://img.shields.io/badge/Release-v0.4.0-emerald)](#whats-new-in-v040)
+[![Built With](https://img.shields.io/badge/Stack-Rust%20%2B%20Tauri%20v2%20%2B%20React-orange)](#architecture)
+
+OpenDive listens to your voice through an always-on-top floating orb, sees your screen cleanly via native OS accessibility + vision models, executes tasks autonomously or guides you step by step, speaks back in human-like neural voices when supported by your API keys, and lets you steer it mid-task just by speaking.
+
+No subscriptions. No vendor lock-in. 100% open source — **looking for contributors to help take it further!**
 
 ---
 
-## Demo Preview
+## What's New in v0.4.0
 
-> **Demo GIF Placeholder** — Drop a screen recording at `docs/demo.gif` to showcase Guide Mode overlays, mid-flight voice/text steering, and Autonomous Mode action batching.
+- **Human-Like Neural TTS (BYOK Smart Routing):** Replaces robotic browser/OS `speechSynthesis` with **Gemini 3.8 Neural TTS** (`gemini-3.8-flash-lite-tts` -> `gemini-3.8-flash-tts` -> `gemini-2.5-flash-preview-tts`) or **OpenAI Neural TTS** (`gpt-4o-mini-tts` -> `tts-1`) using your saved API keys.
+- **Silent Text-Only Fallback When Provider Has No TTS:** If you run **Anthropic Claude** or local **Ollama** without a Gemini or OpenAI key, OpenDive automatically operates in clean text-only mode beneath the orb — zero robotic speech and zero error popups.
+- **Clean Autonomous Desktop (No Blue Overlay Boxes):** Visual overlay boxes, arrows, and highlights render strictly in **Guide Mode**. **Autonomous Mode** keeps your screen completely clear while OpenDive works.
+- **Selectable Neural Voices:** Choose `Auto (Natural)` or pick specific Gemini (`Aoede`, `Kore`, `Puck`, `Zephyr`, `Charon`, `Sulafat`) or OpenAI (`coral`, `nova`, `sage`, `alloy`, `ash`) voices right from System Tray Settings.
+- **Open-Source Community Ready:** Added [CONTRIBUTING.md](CONTRIBUTING.md), issue/PR templates, and an open roadmap for macOS testing, the Phase 2 browser extension, local VLM tuning, and installer signing.
 
-```text
-┌─────────────────────────────────────────────────────────────────────────┐
-│  [docs/demo.gif]  Floating Spotlight Bar + Transparent Screen Overlay   │
-│  • Ctrl+Shift+Space / Cmd+Shift+Space toggles Command Bar               │
-│  • Animated target circles, vector arrows, boxes, freehand & cursor     │
-│  • Instant Guide Mode ↔ Autonomous Mode & Mid-Flight Steering           │
-└─────────────────────────────────────────────────────────────────────────┘
-```
+---
+
+## Core Capabilities
+
+### 1. Minimal Floating Voice Orb + Adaptive VAD & Live Steering
+- **Pure Voice Orb UI:** Compact draggable pill on screen (`Ctrl+Shift+Space` / `Cmd+Shift+Space`, or `Alt+Shift+Space` fallback) with organic 3-dot morph and voice-reactive waveform halo.
+- **Live Mid-Flight Steering (Barge-In):** Speak while OpenDive is working to interrupt and redirect the active plan immediately without touching the mouse.
+- **System Tray Control:** Switch Autonomous/Guide mode, Fastest/Balanced model latency, Voice Replies, Hands-Free Steering, Custom Instructions, and BYOK keys from the tray menu.
+
+### 2. High-Speed Rust Perception & Action Engine
+- **Fast Screen Scaling + Set-of-Mark (SoM):** Scales screenshots cleanly in Rust (JPEG/WebP), annotates clickable UI elements internally on the vision frame for higher precision, and detects subtle UI state changes across steps.
+- **Hybrid UI Tree:** Windows UI Automation (bounded with a `400ms` hard timeout so apps never stall OpenDive) and macOS `AXUIElement` Accessibility Tree.
+- **Native OS Tools + GUI Actions:** Combines pixel/element control (`click_element`, `click`, `drag_path`, `type_text`, `hotkey`, `scroll`) with fast native actions (`open_url`, `launch_app`, `run_shell`, `system_query`, `focus_window`, `switch_monitor`, `manage_window`, `system_control`, `clipboard_read`, `clipboard_write`).
+
+### 3. Security, Privacy & Emergency Stop
+- **OS Keyring Storage:** Raw API keys live strictly inside Windows Credential Manager / macOS Keychain via Rust (`SecretStore`) — frontend windows receive only masked hints (`AIza••••9999`).
+- **Default-Deny Safety Policy:** Blocks unapproved dangerous commands/hotkeys, validates remote provider URLs for HTTPS, restricts WebSocket bridge origin + uses constant-time token auth (`ws://127.0.0.1:47821`), and enforces strict Tauri CSP + per-window capabilities.
+- **Triple Emergency Abort:** Double-tap `Esc`, press `Ctrl+Shift+X` / `Cmd+Shift+X`, or click the crimson Stop button on the orb to halt instantly and release all held keys/mouse buttons.
+
+---
+
+## BYOK Provider & Voice Matrix
+
+| Provider | Vision Agent | Speech-to-Text (STT) | Neural Voice Reply (TTS) | Storage |
+| :--- | :--- | :--- | :--- | :--- |
+| **Gemini** (`gemini-2.5-flash`, `gemini-3.8-flash`, `gemini-2.5-pro`) | Supported | Built-in Gemini Audio | **Gemini 3.8 Flash-Lite TTS** (`Aoede`, `Kore`, `Puck`, `Zephyr`, `Charon`, `Sulafat`) | OS Keychain / Credential Manager |
+| **OpenAI** (`gpt-4.1-mini`, `gpt-4o`, `gpt-4.1`) | Supported | Whisper API | **OpenAI Neural TTS** (`gpt-4o-mini-tts` / `coral`, `nova`, `sage`, `alloy`, `ash`) | OS Keychain / Credential Manager |
+| **Anthropic** (`claude-sonnet-4-5`, `claude-3-7-sonnet-latest`) | Supported | Web Speech (or uses saved Gemini/OpenAI key) | **Clean Text-Only Mode** *(or Gemini/OpenAI TTS if saved)* | OS Keychain / Credential Manager |
+| **Ollama** (`qwen2.5vl:7b`, `llama3.2-vision:11b`) | Local VLM | Web Speech (or uses saved Gemini/OpenAI key) | **Clean Text-Only Mode** *(or Gemini/OpenAI TTS if saved)* | Local `127.0.0.1` endpoint |
 
 ---
 
 ## OpenDive vs. OpenAI Skydive
 
-| Capability | OpenDive (Phase 1) | OpenAI Skydive |
+| Feature | OpenDive (`v0.4.0`) | Skydive-Style Assistants |
 | :--- | :--- | :--- |
-| **License & Source** | **MIT Open Source** — fully auditable Rust + React codebase | Proprietary / closed-source |
-| **Desktop Platforms** | **Windows 10/11 & macOS 12+** (native `.msi`/`.exe` & `.dmg`) | macOS-first / limited rollout |
-| **Model & Pricing** | **BYOK + Local Ollama** — zero subscription lock-in | Tied to ChatGPT subscription |
-| **Supported AI Models** | Gemini (`2.5-flash` / `3.8-flash`), OpenAI, Anthropic Claude, Ollama | OpenAI models only |
-| **HUD Architecture** | Minimal Top Capsule + System Tray Settings + Click-Through Fullscreen Overlay | Floating bar + Screen overlay |
-| **Mid-Flight Steering** | **Live cancel & pivot** via text or voice mid-action | Supported |
-| **Voice & Text** | Seamless single-session switch (Web Speech, Whisper, Gemini Audio) | Voice + text |
-| **Screen Perception** | **Hybrid:** `xcap` 1280px JPEG q70 (`<150KB`) + **400ms bounded UIA / AXUIElement** | Vision + OS tree |
-| **Action Batching** | Sequential multi-action execution (`actions: [...]`) + native `open_url` in Rust | Action batching |
-| **Guide vs. Autonomous** | Hard-enforced **Guide Mode** (zero mouse hijack) + **Autonomous Mode** | Guide + Autonomous |
-| **Sensitive Action Lock** | Inline confirmation strip beneath the pill for risky actions, hotkeys & `ask_confirm` | Confirmation prompts |
-| **Emergency Kill-Switch** | **Triple kill-switch:** Double `Esc`, `Ctrl/Cmd+Shift+X`, Integrated Capsule `Stop` button | Interrupt control |
-| **Custom Overlay Themes** | Natural-language live styling (`set_overlay_style` / `overlay_style`) | Fixed overlay UI |
-| **Browser Turbo Bridge** | Built-in `ws://127.0.0.1:47821` (random token) ready for Phase 2 Extension | Built-in browser hook |
+| **License** | **100% Open Source (MIT)** | Closed / Subscription-bound |
+| **Providers (BYOK)** | Gemini, OpenAI, Claude, Local Ollama | Single ecosystem |
+| **Platforms** | Windows + macOS (Apple Silicon & Intel) | Platform-restricted |
+| **Natural Voice TTS** | BYOK Neural TTS + silent text-only fallback | Hosted service only |
+| **Overlay Privacy** | Zero boxes in Autonomous Mode; visuals only in Guide Mode | Always-on HUD |
+| **Safety Guardrails** | Rust policy engine + OS keyring + double-Esc kill switch | Cloud policy only |
 
 ---
 
-## Architecture (Tauri v2 + Rust)
+## Download & Installation
+
+Grab the latest installers directly from [GitHub Releases](https://github.com/hasanyahsitr/opendive/releases):
+
+- **Windows:** `OpenDive_x.y.z_x64-setup.exe` or `OpenDive_x.y.z_x64_en-US.msi`
+- **macOS (Universal — Apple Silicon + Intel):** `OpenDive_x.y.z_universal.dmg`
+
+> [!NOTE]
+> Community releases are currently unsigned. On Windows SmartScreen, choose **More info -> Run anyway**. On macOS, open via **Right-click -> Open** (or `xattr -cr /Applications/OpenDive.app`) and grant **Screen Recording**, **Accessibility**, and **Microphone** permissions in System Settings.
+
+### Quick Start
+1. Launch **OpenDive**. An icon appears in your system tray / menu bar and the minimal orb floats on screen.
+2. Right-click the tray icon -> **Settings** (or right-click the orb).
+3. Select your LLM provider and save your local API key (or configure local Ollama).
+4. Click the orb or press `Ctrl+Shift+Space` / `Cmd+Shift+Space` and speak!
+
+---
+
+## Architecture
 
 ```text
-┌──────────────────────────────────────────────────────────────────┐
-│                 React 19 + TypeScript + Tailwind v4              │
-│  ┌─────────────────────────┐   ┌──────────────────────────────┐  │
-│  │  Top Floating Capsule   │   │  Transparent Overlay Window  │  │
-│  │  • Skydive Compact Pill │   │  • Click-through AlwaysOnTop │  │
-│  │  • Live Phase & Wave UI │   │  • Target Circle/Arrow/Box   │  │
-│  │  • Inline Confirm Strip │   │  • Freehand & Live Trail     │  │
-│  │  • Tray Settings Window │   │  • Customizable Caption Card │  │
-│  └────────────┬────────────┘   └──────────────▲───────────────┘  │
-└───────────────┼───────────────────────────────┼──────────────────┘
-                │ Tauri IPC Commands            │ Tauri Events
-┌───────────────▼───────────────────────────────┴──────────────────┐
-│                         Rust Core Engine                         │
-│  • capture.rs   : xcap -> 1280px JPEG q70 (<150KB) + frame diff  │
-│  • ui_tree/     : Bounded 400ms Windows UIA / macOS AXUIElement  │
-│  • providers.rs : Pooled HTTP + Gemini thinkingBudget=0 (fast)   │
-│  • safety.rs    : Key/target/hotkey policy + safe http/https URL │
-│  • input.rs     : enigo smooth interpolation + Batch + open_url  │
-│  • agent.rs     : Tokio async loop + Steering + No-Activate guard│
-│  • ws_bridge.rs : ws://127.0.0.1:47821 (header/origin auth)      │
-└──────────────────────────────────────────────────────────────────┘
+src-tauri/src/
+├── lib.rs            # Tray menu, global hotkeys, window permissions, IPC commands
+├── agent.rs          # Vision + OS tool agent loop, barge-in coordinator, SoM hints
+├── providers.rs      # Gemini 3.8/2.5, OpenAI, Anthropic, Ollama + Neural TTS/STT
+├── capture.rs        # High-speed screen capture, scaling, Set-of-Mark badges
+├── ui_tree/          # Windows UI Automation (400ms timeout) & macOS AXUIElement
+├── system_tools.rs   # Cross-platform queries, launch_app, window & clipboard ops
+├── input.rs          # Safe enigo wrapper with cancellable typing & release guards
+├── safety.rs         # Default-deny policy engine + confirmation triggers
+├── settings.rs       # Keyring SecretStore + masked PublicSettings DTO
+└── ws_bridge.rs      # Hardened localhost WS server (127.0.0.1:47821) for Phase 2
 ```
 
 ---
 
-## Security, Privacy & Emergency Kill-Switch
+## Local Development & Testing
 
-- **OS Keychain BYOK Storage:** API keys are stored strictly on-device inside **Windows Credential Manager** / **macOS Keychain** via `keyring` (never exposed to overlay/IPC events). Non-secret preferences live in your OS app config directory with `0600` permissions on Unix.
-- **Hard-Enforced Guide Mode:** When **Guide Mode** (`Rehber Modu`) is active, the Rust backend drops all OS mouse and keyboard input actions before executing any step—only visual overlay drawings and style updates are permitted.
-- **Sensitive Action Lock & Focus Guard:** Before executing any batch in Autonomous Mode, `safety.rs` validates target apps, risky keywords (`send`, `delete`, `remove`, `pay`, `purchase`, `submit`, `format`, etc.), dangerous hotkeys (`Win+R`, `Alt+F4`, `Cmd+Q`, `Shift+Delete`), and `http`/`https`-only `open_url` calls, pausing cleanly on an inline **Approve / Cancel** bar without stealing target window focus (`WS_EX_NOACTIVATE` + capture exclusion).
-- **Triple Emergency Kill-Switch:**
-  1. **Double `Esc`** (press `Escape` twice within 450ms anywhere during an active run)
-  2. **Global Hotkey** (`Ctrl+Shift+X` / `Cmd+Shift+X`)
-  3. **Crimson Stop Button** integrated directly into the floating top capsule (with single `Esc` to dismiss confirmations cleanly)
-
----
-
-## Supported BYOK Providers
-
-| Provider | Recommended Models | Notes |
-| :--- | :--- | :--- |
-| **Google Gemini** | `gemini-2.5-flash`, `gemini-3.8-flash` | Ultra-low latency vision + native JSON mode + Gemini Audio transcription |
-| **OpenAI** | `gpt-4.1-mini`, `gpt-4o` | Vision + Whisper (`whisper-1`) voice transcription |
-| **Anthropic** | `claude-sonnet-4-5` | High-precision multi-step desktop reasoning |
-| **Ollama (Local)** | `qwen2.5vl:7b`, `llama3.2-vision:11b` | 100% offline privacy via `http://127.0.0.1:11434/v1` |
-
----
-
-## Local Development (Windows & macOS)
-
-### Prerequisites
-- [Node.js 22+](https://nodejs.org/)
-- [Rust stable toolchain](https://rustup.rs/)
-- **Windows:** WebView2 Runtime (preinstalled on Windows 10/11) + Visual Studio Build Tools (C++ workload)
-- **macOS:** Xcode Command Line Tools (`xcode-select --install`), plus **Screen Recording** and **Accessibility** permissions for the app/terminal in *System Settings → Privacy & Security*.
-
-### Run Locally
 ```bash
-git clone https://github.com/hasanyahsitr/opendive.git
-cd opendive
-npm install
+# Install frontend dependencies
+npm ci
+
+# Run desktop app in development mode (Windows / macOS)
 npm run tauri dev
-```
 
-### Build Production Installers Locally
-```bash
-npm run tauri build
+# Verify TypeScript & Vite bundle
+npx tsc --noEmit && npm run build
+
+# Verify Rust backend & unit tests (zero warnings)
+cd src-tauri
+cargo check
+cargo test --locked
 ```
-- **Windows output:** `src-tauri/target/release/bundle/nsis/*.exe` & `msi/*.msi`
-- **macOS output:** `src-tauri/target/release/bundle/dmg/*.dmg`
 
 ---
 
-## Automated GitHub Releases
+## Community Roadmap & Help Wanted
 
-Push a version tag (`v*`) to trigger `.github/workflows/release.yml`, which verifies TypeScript, Vite, and Rust unit tests on Ubuntu and then builds & publishes **Windows (`.msi` / `.exe`)** and **macOS (`.dmg`)** installers automatically to GitHub Releases:
+OpenDive is built in public so developers can extend what comes next. Contributions and PRs are especially welcome for:
 
-```bash
-git tag v0.1.0
-git push origin v0.1.0
-```
+- [ ] **macOS Live QA:** Real-device testing on Apple Silicon & Intel for `AXUIElement`, Retina HiDPI multi-monitor coordinates, and audio capture.
+- [ ] **Phase 2 Chrome/Edge Turbo Extension:** Companion MV3 browser extension connecting to `ws://127.0.0.1:47821` with `x-opendive-token` for direct DOM reading & ultra-fast browser actions.
+- [ ] **Local VLM Calibration:** Tighter JSON prompt templates and vision benchmarks for Ollama (`Qwen2.5-VL`, `Qwen3-VL`, `Llama 3.2 Vision`).
+- [ ] **Multi-Monitor Edge Cases:** Mixed Windows DPI scaling validation across 3+ screens.
+- [ ] **Signed Releases:** Windows Authenticode & Apple Developer ID / notarization automation in [release.yml](.github/workflows/release.yml).
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) to get started!
 
 ---
 

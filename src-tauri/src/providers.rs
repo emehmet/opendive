@@ -128,7 +128,7 @@ pub fn build_system_prompt(
             "MODE: GUIDE. NEVER output OS mouse/keyboard actions (`actions` empty except `set_overlay_style`). Draw `annotations` (circle/arrow/box/freehand) and short `overlay_text`, then `done:true`."
         }
         AgentMode::Autonomous => {
-            "MODE: AUTONOMOUS. Combine GUI vision (`click_element`, `click`, `drag_path`, `type_text`, `hotkey`) with native OS/window tools (`system_query`, `run_shell`, `focus_window`, `switch_monitor`, `manage_window`, `system_control`, `clipboard_read`, `clipboard_write`, `launch_app`, `open_url`)."
+            "MODE: AUTONOMOUS. Combine GUI vision (`click_element`, `click`, `drag_path`, `type_text`, `hotkey`) with native OS/window tools (`system_query`, `run_shell`, `focus_window`, `switch_monitor`, `manage_window`, `system_control`, `clipboard_read`, `clipboard_write`, `launch_app`, `open_url`). ALWAYS keep `annotations: []` empty (never draw boxes, arrows, or circles on the desktop in autonomous mode)."
         }
     };
 
@@ -735,6 +735,529 @@ impl LlmClient {
             .ok_or_else(|| ProviderError::InvalidPayload("Missing transcript text".to_string()))?;
         Ok(transcript.trim().to_string())
     }
+
+    /// Synthesize natural speech using user's BYOK neural TTS key (Gemini 3.8 / OpenAI).
+    /// Returns `Ok(None)` cleanly if voice replies are disabled, text is empty,
+    /// the configured providers have no neural TTS backend (e.g. Anthropic/Ollama only),
+    /// or the TTS request fails transiently — so the UI stays quietly in text-only mode.
+    pub async fn synthesize_speech(
+        &self,
+        text: &str,
+        settings: &AppSettings,
+        secrets: &dyn SecretStore,
+    ) -> Result<Option<SynthesizedSpeech>, ProviderError> {
+        if !settings.voice_reply_enabled {
+            return Ok(None);
+        }
+        let clean = sanitize_text_for_tts(text);
+        if clean.is_empty() {
+            return Ok(None);
+        }
+
+        let style_hint = "Speak warmly, clearly, and naturally in a concise conversational desktop assistant tone.";
+        match resolve_tts_backend(settings, secrets) {
+            TtsBackend::TextOnly => Ok(None),
+            TtsBackend::Gemini { api_key, voice } => {
+                Ok(self
+                    .synthesize_gemini_tts(&api_key, voice, &clean, style_hint)
+                    .await)
+            }
+            TtsBackend::OpenAi {
+                api_key,
+                base_url,
+                voice,
+            } => {
+                Ok(self
+                    .synthesize_openai_tts(&api_key, &base_url, voice, &clean, style_hint)
+                    .await)
+            }
+        }
+    }
+
+    async fn synthesize_gemini_tts(
+        &self,
+        api_key: &str,
+        voice: &str,
+        text: &str,
+        style_hint: &str,
+    ) -> Option<SynthesizedSpeech> {
+        // Tier 1 & Tier 2: Gemini 3.8 Interactions neural TTS (101 languages auto-detected)
+        for model in ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"] {
+            let payload = json!({
+                "model": model,
+                "input": [{
+                    "type": "user_input",
+                    "content": [{
+                        "type": "text",
+                        "text": text,
+                        "annotations": [{
+                            "type": "speech_metadata",
+                            "style": style_hint
+                        }]
+                    }]
+                }],
+                "response_format": { "type": "audio" },
+                "generation_config": {
+                    "speech_config": [{ "voice": voice }]
+                }
+            });
+
+            match self
+                .http
+                .post("https://generativelanguage.googleapis.com/v1beta/interactions")
+                .header("x-goog-api-key", api_key)
+                .timeout(Duration::from_secs(15))
+                .json(&payload)
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    if status == 200 {
+                        if let Ok(json_val) = resp.json::<Value>().await {
+                            if let Some((b64, mime)) = extract_gemini_interactions_audio(&json_val)
+                            {
+                                if let Ok(raw) = BASE64.decode(b64.as_bytes()) {
+                                    if !raw.is_empty() {
+                                        let wav = ensure_playable_wav(&raw, mime.as_deref());
+                                        return Some(SynthesizedSpeech {
+                                            audio_base64: BASE64.encode(&wav),
+                                            mime_type: "audio/wav".to_string(),
+                                            provider: "gemini".to_string(),
+                                            model: model.to_string(),
+                                            voice: voice.to_string(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    } else if status == 401 || status == 403 {
+                        tracing::warn!("Gemini TTS auth failed ({status}); skipping speech");
+                        return None;
+                    } else {
+                        tracing::debug!("Gemini TTS {model} returned HTTP {status}; trying fallback");
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!("Gemini TTS {model} request failed: {err}");
+                }
+            }
+        }
+
+        // Tier 3: Gemini 2.5 Flash Preview TTS via generateContent (returns raw PCM16 -> WAV)
+        let fallback_model = "gemini-2.5-flash-preview-tts";
+        let fallback_url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{fallback_model}:generateContent"
+        );
+        let fallback_payload = json!({
+            "contents": [{
+                "role": "user",
+                "parts": [{ "text": format!("Say calmly and naturally: {text}") }]
+            }],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {
+                        "prebuiltVoiceConfig": {
+                            "voiceName": voice
+                        }
+                    }
+                }
+            }
+        });
+
+        match self
+            .http
+            .post(&fallback_url)
+            .header("x-goog-api-key", api_key)
+            .timeout(Duration::from_secs(15))
+            .json(&fallback_payload)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().as_u16() == 200 => {
+                if let Ok(json_val) = resp.json::<Value>().await {
+                    if let Some((b64, mime)) = extract_gemini_generate_content_audio(&json_val) {
+                        if let Ok(raw) = BASE64.decode(b64.as_bytes()) {
+                            if !raw.is_empty() {
+                                let wav = ensure_playable_wav(&raw, mime.as_deref());
+                                return Some(SynthesizedSpeech {
+                                    audio_base64: BASE64.encode(&wav),
+                                    mime_type: "audio/wav".to_string(),
+                                    provider: "gemini".to_string(),
+                                    model: fallback_model.to_string(),
+                                    voice: voice.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(resp) => {
+                tracing::debug!(
+                    "Gemini fallback TTS returned HTTP {}",
+                    resp.status().as_u16()
+                );
+            }
+            Err(err) => {
+                tracing::debug!("Gemini fallback TTS request failed: {err}");
+            }
+        }
+
+        None
+    }
+
+    async fn synthesize_openai_tts(
+        &self,
+        api_key: &str,
+        base_url: &str,
+        voice: &str,
+        text: &str,
+        style_hint: &str,
+    ) -> Option<SynthesizedSpeech> {
+        let url = format!("{}/audio/speech", base_url.trim_end_matches('/'));
+        let primary_payload = json!({
+            "model": "gpt-4o-mini-tts",
+            "voice": voice,
+            "input": text,
+            "instructions": style_hint,
+            "response_format": "mp3"
+        });
+
+        match self
+            .http
+            .post(&url)
+            .bearer_auth(api_key)
+            .timeout(Duration::from_secs(15))
+            .json(&primary_payload)
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                if status == 200 {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if !bytes.is_empty() {
+                            return Some(SynthesizedSpeech {
+                                audio_base64: BASE64.encode(&bytes),
+                                mime_type: "audio/mpeg".to_string(),
+                                provider: "openai".to_string(),
+                                model: "gpt-4o-mini-tts".to_string(),
+                                voice: voice.to_string(),
+                            });
+                        }
+                    }
+                } else if status == 400 || status == 404 {
+                    let fb_voice = if voice == "alloy" || voice == "nova" {
+                        voice
+                    } else {
+                        "nova"
+                    };
+                    let fb_payload = json!({
+                        "model": "tts-1",
+                        "voice": fb_voice,
+                        "input": text,
+                        "response_format": "mp3"
+                    });
+                    if let Ok(fb_resp) = self
+                        .http
+                        .post(&url)
+                        .bearer_auth(api_key)
+                        .timeout(Duration::from_secs(15))
+                        .json(&fb_payload)
+                        .send()
+                        .await
+                    {
+                        if fb_resp.status().as_u16() == 200 {
+                            if let Ok(bytes) = fb_resp.bytes().await {
+                                if !bytes.is_empty() {
+                                    return Some(SynthesizedSpeech {
+                                        audio_base64: BASE64.encode(&bytes),
+                                        mime_type: "audio/mpeg".to_string(),
+                                        provider: "openai".to_string(),
+                                        model: "tts-1".to_string(),
+                                        voice: fb_voice.to_string(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    tracing::debug!("OpenAI TTS returned HTTP {status}");
+                }
+            }
+            Err(err) => {
+                tracing::debug!("OpenAI TTS request failed: {err}");
+            }
+        }
+
+        None
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SynthesizedSpeech {
+    pub audio_base64: String,
+    pub mime_type: String,
+    pub provider: String,
+    pub model: String,
+    pub voice: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TtsBackend {
+    Gemini {
+        api_key: String,
+        voice: &'static str,
+    },
+    OpenAi {
+        api_key: String,
+        base_url: String,
+        voice: &'static str,
+    },
+    TextOnly,
+}
+
+const GEMINI_VOICES: &[&str] = &["Aoede", "Kore", "Puck", "Zephyr", "Charon", "Sulafat"];
+const OPENAI_VOICES: &[&str] = &["coral", "nova", "sage", "alloy", "ash"];
+
+pub fn resolve_gemini_voice(pref: &str) -> &'static str {
+    let trimmed = pref.trim();
+    GEMINI_VOICES
+        .iter()
+        .copied()
+        .find(|v| v.eq_ignore_ascii_case(trimmed))
+        .unwrap_or("Aoede")
+}
+
+pub fn resolve_openai_voice(pref: &str) -> &'static str {
+    let trimmed = pref.trim();
+    OPENAI_VOICES
+        .iter()
+        .copied()
+        .find(|v| v.eq_ignore_ascii_case(trimmed))
+        .unwrap_or("coral")
+}
+
+fn read_nonempty_key(
+    settings: &AppSettings,
+    secrets: &dyn SecretStore,
+    kind: ProviderKind,
+) -> Option<String> {
+    if let Ok(Some(k)) = secrets.get_key(kind) {
+        let trimmed = k.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    settings
+        .legacy_api_keys
+        .get(kind.key())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn resolve_tts_backend(settings: &AppSettings, secrets: &dyn SecretStore) -> TtsBackend {
+    let gemini_key = read_nonempty_key(settings, secrets, ProviderKind::Gemini);
+    let openai_key = read_nonempty_key(settings, secrets, ProviderKind::OpenAi);
+    let openai_url = validate_provider_url(&settings.openai_base_url)
+        .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
+
+    let gemini_choice = |key: String| TtsBackend::Gemini {
+        api_key: key,
+        voice: resolve_gemini_voice(&settings.tts_voice),
+    };
+    let openai_choice = |key: String| TtsBackend::OpenAi {
+        api_key: key,
+        base_url: openai_url.clone(),
+        voice: resolve_openai_voice(&settings.tts_voice),
+    };
+
+    match settings.active_provider {
+        ProviderKind::OpenAi => {
+            if let Some(k) = openai_key {
+                openai_choice(k)
+            } else if let Some(k) = gemini_key {
+                gemini_choice(k)
+            } else {
+                TtsBackend::TextOnly
+            }
+        }
+        ProviderKind::Gemini | ProviderKind::Anthropic | ProviderKind::Ollama => {
+            if let Some(k) = gemini_key {
+                gemini_choice(k)
+            } else if let Some(k) = openai_key {
+                openai_choice(k)
+            } else {
+                TtsBackend::TextOnly
+            }
+        }
+    }
+}
+
+pub fn sanitize_text_for_tts(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(620));
+    let mut chars_used = 0usize;
+
+    for token in raw.split_whitespace() {
+        if token.starts_with("http://") || token.starts_with("https://") {
+            continue;
+        }
+        let cleaned = token
+            .trim_matches(|c: char| matches!(c, '*' | '`' | '#' | '_' | '~'))
+            .replace("**", "")
+            .replace('`', "");
+        let cleaned = cleaned.trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let token_len = cleaned.chars().count();
+        if !out.is_empty() && chars_used + 1 + token_len > 600 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+            chars_used += 1;
+        }
+        if token_len > 600 && out.is_empty() {
+            let truncated: String = cleaned.chars().take(600).collect();
+            out.push_str(&truncated);
+            break;
+        }
+        out.push_str(cleaned);
+        chars_used += token_len;
+    }
+
+    out.trim().to_string()
+}
+
+pub fn wrap_pcm16_to_wav(
+    pcm: &[u8],
+    sample_rate: u32,
+    channels: u16,
+    bits_per_sample: u16,
+) -> Vec<u8> {
+    let block_align = channels.saturating_mul(bits_per_sample / 8).max(1);
+    let byte_rate = sample_rate.saturating_mul(block_align as u32);
+    let data_len = u32::try_from(pcm.len()).unwrap_or(u32::MAX);
+    let riff_size = 36u32.saturating_add(data_len);
+
+    let mut out = Vec::with_capacity(44 + pcm.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&bits_per_sample.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(pcm);
+    out
+}
+
+pub fn ensure_playable_wav(raw: &[u8], mime_hint: Option<&str>) -> Vec<u8> {
+    if raw.len() >= 12 && &raw[0..4] == b"RIFF" && &raw[8..12] == b"WAVE" {
+        return raw.to_vec();
+    }
+    let sample_rate = mime_hint
+        .and_then(|m| {
+            m.split(';').find_map(|part| {
+                let p = part.trim().to_ascii_lowercase();
+                p.strip_prefix("rate=")
+                    .and_then(|r| r.trim().parse::<u32>().ok())
+            })
+        })
+        .filter(|r| (8_000..=192_000).contains(r))
+        .unwrap_or(24_000);
+
+    wrap_pcm16_to_wav(raw, sample_rate, 1, 16)
+}
+
+fn extract_audio_item(item: &Value) -> Option<(String, Option<String>)> {
+    if item["type"].as_str() != Some("audio") {
+        return None;
+    }
+    let b64 = item["data"]
+        .as_str()
+        .or_else(|| item["audio"]["data"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let mime = item["mime_type"]
+        .as_str()
+        .or_else(|| item["mimeType"].as_str())
+        .or_else(|| item["audio"]["mime_type"].as_str())
+        .or_else(|| item["audio"]["mimeType"].as_str())
+        .map(ToString::to_string);
+    Some((b64.to_string(), mime))
+}
+
+pub fn extract_gemini_interactions_audio(v: &Value) -> Option<(String, Option<String>)> {
+    if let Some(b64) = v["output_audio"]["data"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mime = v["output_audio"]["mime_type"]
+            .as_str()
+            .or_else(|| v["output_audio"]["mimeType"].as_str())
+            .map(ToString::to_string);
+        return Some((b64.to_string(), mime));
+    }
+
+    if let Some(outputs) = v["outputs"].as_array() {
+        for item in outputs {
+            if let Some(found) = extract_audio_item(item) {
+                return Some(found);
+            }
+        }
+    }
+
+    if let Some(steps) = v["steps"].as_array() {
+        for step in steps {
+            if let Some(content) = step["content"].as_array() {
+                for item in content {
+                    if let Some(found) = extract_audio_item(item) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+    }
+
+    extract_gemini_generate_content_audio(v)
+}
+
+pub fn extract_gemini_generate_content_audio(v: &Value) -> Option<(String, Option<String>)> {
+    let parts = v["candidates"]
+        .as_array()?
+        .first()?["content"]["parts"]
+        .as_array()?;
+    for part in parts {
+        let inline = if part.get("inlineData").is_some() {
+            &part["inlineData"]
+        } else if part.get("inline_data").is_some() {
+            &part["inline_data"]
+        } else {
+            continue;
+        };
+        if let Some(b64) = inline["data"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mime = inline["mimeType"]
+                .as_str()
+                .or_else(|| inline["mime_type"].as_str())
+                .map(ToString::to_string);
+            return Some((b64.to_string(), mime));
+        }
+    }
+    None
 }
 
 pub fn extract_gemini_candidate_text(v: &Value) -> Option<String> {
@@ -876,5 +1399,126 @@ mod tests {
             extracted,
             "{\"thought\":\"\",\"overlay_text\":\"Hazır\",\"done\":true}"
         );
+    }
+
+    #[test]
+    fn test_wrap_pcm16_to_wav_and_ensure_playable_wav() {
+        let pcm = vec![1u8, 2, 3, 4];
+        let wav = wrap_pcm16_to_wav(&pcm, 24_000, 1, 16);
+        assert_eq!(wav.len(), 48);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]), 24_000);
+
+        let wrapped = ensure_playable_wav(&pcm, Some("audio/l16;codec=pcm;rate=24000"));
+        assert_eq!(wrapped, wav);
+
+        // Existing WAV buffer must not be double-wrapped
+        let passthrough = ensure_playable_wav(&wav, Some("audio/wav"));
+        assert_eq!(passthrough.len(), 48);
+        assert_eq!(passthrough, wav);
+    }
+
+    #[test]
+    fn test_extract_gemini_interactions_and_generate_content_audio() {
+        let inter_output_audio = json!({
+            "output_audio": {
+                "data": "UklGRg==",
+                "mime_type": "audio/wav"
+            }
+        });
+        assert_eq!(
+            extract_gemini_interactions_audio(&inter_output_audio),
+            Some(("UklGRg==".to_string(), Some("audio/wav".to_string())))
+        );
+
+        let inter_steps = json!({
+            "steps": [{
+                "content": [
+                    { "type": "text", "text": "ok" },
+                    { "type": "audio", "data": "AQI=", "mimeType": "audio/pcm;rate=24000" }
+                ]
+            }]
+        });
+        assert_eq!(
+            extract_gemini_interactions_audio(&inter_steps),
+            Some(("AQI=".to_string(), Some("audio/pcm;rate=24000".to_string())))
+        );
+
+        let gen_content = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "inlineData": {
+                            "mimeType": "audio/L16;rate=24000",
+                            "data": "AQIDBA=="
+                        }
+                    }]
+                }
+            }]
+        });
+        assert_eq!(
+            extract_gemini_generate_content_audio(&gen_content),
+            Some((
+                "AQIDBA==".to_string(),
+                Some("audio/L16;rate=24000".to_string())
+            ))
+        );
+    }
+
+    #[test]
+    fn test_tts_provider_resolution_text_only_when_no_tts_key() {
+        let store = crate::settings::MemorySecretStore::default();
+        store
+            .set_key(ProviderKind::Anthropic, "sk-ant-123")
+            .unwrap();
+
+        let mut settings = AppSettings::default();
+        settings.active_provider = ProviderKind::Anthropic;
+        assert_eq!(
+            resolve_tts_backend(&settings, &store),
+            TtsBackend::TextOnly
+        );
+
+        settings.active_provider = ProviderKind::Ollama;
+        assert_eq!(
+            resolve_tts_backend(&settings, &store),
+            TtsBackend::TextOnly
+        );
+
+        store.set_key(ProviderKind::Gemini, "AIzaTest123").unwrap();
+        settings.active_provider = ProviderKind::Gemini;
+        settings.tts_voice = "auto".to_string();
+        assert_eq!(
+            resolve_tts_backend(&settings, &store),
+            TtsBackend::Gemini {
+                api_key: "AIzaTest123".to_string(),
+                voice: "Aoede"
+            }
+        );
+
+        store.set_key(ProviderKind::OpenAi, "sk-openai-123").unwrap();
+        settings.active_provider = ProviderKind::OpenAi;
+        settings.tts_voice = "nova".to_string();
+        assert_eq!(
+            resolve_tts_backend(&settings, &store),
+            TtsBackend::OpenAi {
+                api_key: "sk-openai-123".to_string(),
+                base_url: "https://api.openai.com/v1".to_string(),
+                voice: "nova"
+            }
+        );
+    }
+
+    #[test]
+    fn test_sanitize_text_for_tts() {
+        let input = "**YouTube** açıldı — detaylar https://youtube.com/watch?v=abc adresinde `hazır`.";
+        let clean = sanitize_text_for_tts(input);
+        assert_eq!(clean, "YouTube açıldı — detaylar adresinde hazır.");
+
+        let long = vec!["kelime"; 200].join(" ");
+        let trimmed = sanitize_text_for_tts(&long);
+        assert!(trimmed.chars().count() <= 600);
+        assert!(!trimmed.is_empty());
     }
 }

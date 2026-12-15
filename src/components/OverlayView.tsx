@@ -71,10 +71,12 @@ export function OverlayView() {
 
   return (
     <div className="fixed inset-0 pointer-events-none bg-transparent overflow-hidden">
-      <OverlayCanvas
-        annotations={annotations}
-        accentColor={overlayStyle.accent_color ?? "#60a5fa"}
-      />
+      {mode === "guide" && annotations.length > 0 && (
+        <OverlayCanvas
+          annotations={annotations}
+          accentColor={overlayStyle.accent_color ?? "#60a5fa"}
+        />
+      )}
 
       {mode === "guide" && (
         <OverlayCaptionCard

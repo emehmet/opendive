@@ -31,7 +31,8 @@ const dict = {
     webSpeechNetworkError:
       "Web Speech ağ hatası — Ayarlar > Ses Motoru'nu Otomatik veya Gemini Audio yapın.",
     voiceReplyLabel: "Sesli Yanıt (TTS)",
-    voiceReplyHint: "Sonuçları sesli okur ve figür altında gösterir.",
+    voiceReplyHint:
+      "Gemini/OpenAI anahtarı varsa doğal sesle okur; yoksa figür altında metin gösterir.",
     handsFreeBargeLabel: "Çalışırken Sesle Araya Girme",
     handsFreeBargeHint: "İşlem sırasında konuşarak akışı anında yönlendirin.",
     confirmActionsLabel: "Hassas İşlem Onayı",
@@ -55,6 +56,8 @@ const dict = {
     ollamaUrl: "Ollama / OpenAI-Uyumlu URL",
     openaiUrl: "OpenAI Base URL",
     voiceEngine: "Ses Motoru",
+    ttsVoice: "Asistan Sesi",
+    ttsVoiceAuto: "Otomatik (Doğal)",
     captureFormat: "Ekran Formatı",
     overlayTheme: "Overlay Teması",
     fontSize: "Yazı Boyutu",
@@ -101,7 +104,8 @@ const dict = {
     webSpeechNetworkError:
       "Web Speech network error — switch Voice to Auto or Gemini Audio in Settings.",
     voiceReplyLabel: "Spoken Replies (TTS)",
-    voiceReplyHint: "Speaks results aloud and shows text under the orb.",
+    voiceReplyHint:
+      "Speaks with natural neural voice when Gemini/OpenAI key exists; otherwise shows text under the orb.",
     handsFreeBargeLabel: "Hands-Free Barge-In",
     handsFreeBargeHint: "Speak mid-task without clicking to steer live.",
     confirmActionsLabel: "Confirm Sensitive Actions",
@@ -125,6 +129,8 @@ const dict = {
     ollamaUrl: "Ollama / OpenAI-Compatible URL",
     openaiUrl: "OpenAI Base URL",
     voiceEngine: "Voice",
+    ttsVoice: "Assistant Voice",
+    ttsVoiceAuto: "Auto (Natural)",
     captureFormat: "Format",
     overlayTheme: "Overlay Theme",
     fontSize: "Font Size",

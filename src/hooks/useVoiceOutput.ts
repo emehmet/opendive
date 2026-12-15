@@ -1,131 +1,109 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { invokeCmd, isTauriRuntime } from "./useTauriEvents";
+import type { SynthesizedSpeech } from "../types";
 
-function pickPreferredVoice(
-  voices: SpeechSynthesisVoice[],
-  language: string
-): SpeechSynthesisVoice | null {
-  if (voices.length === 0) return null;
-  const targetPrefix = language === "en" ? "en" : "tr";
-  const matching = voices.filter((v) =>
-    v.lang.toLowerCase().startsWith(targetPrefix)
-  );
-  if (matching.length === 0) return null;
-
-  const preferredHints =
-    targetPrefix === "tr"
-      ? ["emel", "tolga", "yelda", "natural", "google", "online"]
-      : ["natural", "aria", "jenny", "samantha", "google", "online"];
-
-  for (const hint of preferredHints) {
-    const found = matching.find((v) => v.name.toLowerCase().includes(hint));
-    if (found) return found;
-  }
-  return matching[0];
-}
-
-export function useVoiceOutput(language: string) {
+export function useVoiceOutput(_language?: string) {
   const [speaking, setSpeaking] = useState(false);
-  const voicesRef = useRef<SpeechSynthesisVoice[]>([]);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const blobUrlRef = useRef<string | null>(null);
   const safetyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingSpeakTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const playSeqRef = useRef<number>(0);
 
-  useEffect(() => {
-    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
-      return;
-    }
-    const synth = window.speechSynthesis;
-    const refresh = () => {
-      voicesRef.current = synth.getVoices();
-    };
-    refresh();
-    synth.addEventListener("voiceschanged", refresh);
-    return () => {
-      synth.removeEventListener("voiceschanged", refresh);
-      if (safetyTimerRef.current) clearTimeout(safetyTimerRef.current);
-      if (pendingSpeakTimerRef.current) clearTimeout(pendingSpeakTimerRef.current);
-      try {
-        synth.cancel();
-      } catch {
-        // ignore
-      }
-    };
-  }, []);
-
-  const stopSpeaking = useCallback(() => {
-    if (pendingSpeakTimerRef.current) {
-      clearTimeout(pendingSpeakTimerRef.current);
-      pendingSpeakTimerRef.current = null;
-    }
+  const cleanupAudio = useCallback(() => {
     if (safetyTimerRef.current) {
       clearTimeout(safetyTimerRef.current);
       safetyTimerRef.current = null;
     }
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+    if (audioRef.current) {
       try {
-        window.speechSynthesis.cancel();
+        audioRef.current.onended = null;
+        audioRef.current.onerror = null;
+        audioRef.current.pause();
+        audioRef.current.src = "";
       } catch {
         // ignore
       }
+      audioRef.current = null;
     }
-    setSpeaking(false);
+    if (blobUrlRef.current) {
+      URL.revokeObjectURL(blobUrlRef.current);
+      blobUrlRef.current = null;
+    }
   }, []);
 
+  useEffect(() => {
+    return () => {
+      playSeqRef.current += 1;
+      cleanupAudio();
+    };
+  }, [cleanupAudio]);
+
+  const stopSpeaking = useCallback(() => {
+    playSeqRef.current += 1;
+    cleanupAudio();
+    setSpeaking(false);
+  }, [cleanupAudio]);
+
   const speak = useCallback(
-    (rawText: string) => {
+    async (rawText: string) => {
       const text = rawText.trim();
-      if (!text) return;
-      if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      if (!text || !isTauriRuntime()) return;
+
+      const seq = ++playSeqRef.current;
+      cleanupAudio();
+      setSpeaking(false);
+
+      const res = await invokeCmd<SynthesizedSpeech | null>(
+        "synthesize_speech",
+        { text }
+      ).catch(() => null);
+
+      if (seq !== playSeqRef.current || !res?.audio_base64) {
+        setSpeaking(false);
         return;
       }
 
-      stopSpeaking();
-      const synth = window.speechSynthesis;
-      setSpeaking(true);
-
-      // Windows WebView2 needs a brief 35ms tick after synth.cancel() before speak() fires reliably
-      pendingSpeakTimerRef.current = setTimeout(() => {
-        pendingSpeakTimerRef.current = null;
-        try {
-          const utter = new SpeechSynthesisUtterance(text);
-          utter.lang = language === "en" ? "en-US" : "tr-TR";
-          utter.rate = 1.05;
-          const voices =
-            voicesRef.current.length > 0 ? voicesRef.current : synth.getVoices();
-          const selected = pickPreferredVoice(voices, language);
-          if (selected) {
-            utter.voice = selected;
-          }
-          utter.onstart = () => setSpeaking(true);
-          utter.onend = () => {
-            if (safetyTimerRef.current) {
-              clearTimeout(safetyTimerRef.current);
-              safetyTimerRef.current = null;
-            }
-            setSpeaking(false);
-          };
-          utter.onerror = () => {
-            if (safetyTimerRef.current) {
-              clearTimeout(safetyTimerRef.current);
-              safetyTimerRef.current = null;
-            }
-            setSpeaking(false);
-          };
-
-          const dynamicTimeoutMs = Math.max(
-            12000,
-            Math.min(45000, text.length * 115)
-          );
-          safetyTimerRef.current = setTimeout(
-            () => setSpeaking(false),
-            dynamicTimeoutMs
-          );
-          synth.speak(utter);
-        } catch {
-          setSpeaking(false);
+      try {
+        const binary = atob(res.audio_base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+          bytes[i] = binary.charCodeAt(i);
         }
-      }, 35);
+        const blob = new Blob([bytes], {
+          type: res.mime_type || "audio/wav",
+        });
+        const url = URL.createObjectURL(blob);
+        if (seq !== playSeqRef.current) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+
+        const audio = new Audio(url);
+        blobUrlRef.current = url;
+        audioRef.current = audio;
+
+        const finish = () => {
+          if (audioRef.current === audio) {
+            cleanupAudio();
+            setSpeaking(false);
+          }
+        };
+
+        audio.onended = finish;
+        audio.onerror = finish;
+        safetyTimerRef.current = setTimeout(
+          finish,
+          Math.max(12000, Math.min(60000, text.length * 140))
+        );
+
+        setSpeaking(true);
+        await audio.play();
+      } catch {
+        cleanupAudio();
+        setSpeaking(false);
+      }
     },
-    [language, stopSpeaking]
+    [cleanupAudio]
   );
 
   return { speaking, speak, stopSpeaking };

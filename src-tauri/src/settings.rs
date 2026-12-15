@@ -157,6 +157,10 @@ fn default_zero() -> u32 {
     0
 }
 
+fn default_auto_voice() -> String {
+    "auto".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
@@ -183,6 +187,8 @@ pub struct AppSettings {
     pub voice_reply_enabled: bool,
     #[serde(default = "default_true")]
     pub hands_free_steering: bool,
+    #[serde(default = "default_auto_voice")]
+    pub tts_voice: String,
     // Legacy plaintext field accepted ONLY for one-time migration into OS keychain, never serialized.
     #[serde(default, skip_serializing, rename = "api_keys")]
     pub legacy_api_keys: HashMap<String, String>,
@@ -207,6 +213,7 @@ impl Default for AppSettings {
             model_speed: ModelSpeed::Balanced,
             custom_instructions: String::new(),
             voice_engine: VoiceEngine::Auto,
+            tts_voice: default_auto_voice(),
             capture_format: CaptureFormat::Jpeg,
             language: "tr".to_string(),
             overlay_style: OverlayStyle::default_dark(),
@@ -266,6 +273,7 @@ impl AppSettings {
             confirm_sensitive_actions: self.confirm_sensitive_actions,
             voice_reply_enabled: self.voice_reply_enabled,
             hands_free_steering: self.hands_free_steering,
+            tts_voice: self.tts_voice.clone(),
         }
     }
 
@@ -292,6 +300,7 @@ pub struct PublicSettings {
     pub model_speed: ModelSpeed,
     pub custom_instructions: String,
     pub voice_engine: VoiceEngine,
+    pub tts_voice: String,
     pub capture_format: CaptureFormat,
     pub language: String,
     pub overlay_style: OverlayStyle,
@@ -322,6 +331,8 @@ pub struct PublicSettingsPatch {
     #[serde(default)]
     pub custom_instructions: String,
     pub voice_engine: VoiceEngine,
+    #[serde(default = "default_auto_voice")]
+    pub tts_voice: String,
     pub capture_format: CaptureFormat,
     pub language: String,
     pub overlay_style: OverlayStyle,
@@ -358,6 +369,12 @@ impl PublicSettingsPatch {
         target.confirm_sensitive_actions = self.confirm_sensitive_actions;
         target.voice_reply_enabled = self.voice_reply_enabled;
         target.hands_free_steering = self.hands_free_steering;
+        let voice = self.tts_voice.trim();
+        target.tts_voice = if voice.is_empty() {
+            default_auto_voice()
+        } else {
+            voice.chars().take(64).collect()
+        };
     }
 }
 
@@ -527,6 +544,7 @@ mod tests {
         let mut loaded = load_settings(&file, &store);
         assert_eq!(loaded.model_speed, ModelSpeed::Balanced);
         assert!(loaded.custom_instructions.is_empty());
+        assert_eq!(loaded.tts_voice, "auto");
 
         let long_instructions = "  ".to_string() + &"a".repeat(1700) + "  ";
         let patch = PublicSettingsPatch {
@@ -546,11 +564,13 @@ mod tests {
             confirm_sensitive_actions: loaded.confirm_sensitive_actions,
             voice_reply_enabled: loaded.voice_reply_enabled,
             hands_free_steering: loaded.hands_free_steering,
+            tts_voice: "  Aoede  ".to_string(),
         };
         patch.apply_into(&mut loaded);
         assert_eq!(loaded.model_speed, ModelSpeed::Fastest);
         assert_eq!(loaded.mouse_speed, MouseSpeed::Fast);
         assert_eq!(loaded.custom_instructions.chars().count(), 1500);
+        assert_eq!(loaded.tts_voice, "Aoede");
         let _ = fs::remove_dir_all(&dir);
     }
 }

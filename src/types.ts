@@ -55,6 +55,7 @@ export interface PublicSettings {
   model_speed: ModelSpeed;
   custom_instructions: string;
   voice_engine: VoiceEngine;
+  tts_voice: string;
   capture_format: CaptureFormat;
   language: string;
   overlay_style: OverlayStyle;
@@ -62,6 +63,14 @@ export interface PublicSettings {
   confirm_sensitive_actions: boolean;
   voice_reply_enabled: boolean;
   hands_free_steering: boolean;
+}
+
+export interface SynthesizedSpeech {
+  audio_base64: string;
+  mime_type: string;
+  provider: string;
+  model: string;
+  voice: string;
 }
 
 export interface OverlayPublicSettings {

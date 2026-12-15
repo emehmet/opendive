@@ -29,7 +29,7 @@ use crate::agent::{
 };
 use crate::capture::primary_monitor_bounds;
 use crate::coords::MouseSpeed;
-use crate::providers::validate_provider_url;
+use crate::providers::{validate_provider_url, SynthesizedSpeech};
 use crate::schema::{Annotation, AnnotationType, OverlayStyle};
 use crate::settings::{
     fallback_settings_path, load_settings, save_settings, AgentMode, AppSettings, ModelSpeed,
@@ -294,6 +294,7 @@ async fn apply_mode_change(
             .coordinator
             .set_mode(AgentMode::Autonomous)
             .await;
+        let _ = app.emit("overlay:clear", ());
     }
     sync_tray_checks(
         &state.tray,
@@ -422,6 +423,22 @@ async fn transcribe_audio(
             &mime_type,
             engine.as_deref(),
         )
+        .await
+        .map_err(|e| e.user_safe_message())
+}
+
+#[tauri::command]
+async fn synthesize_speech(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<Option<SynthesizedSpeech>, String> {
+    require_window(&window, &["command-bar"])?;
+    let settings = state.settings.read().await.clone();
+    state
+        .runtime
+        .llm_client()
+        .synthesize_speech(&text, &settings, state.secrets.as_ref())
         .await
         .map_err(|e| e.user_safe_message())
 }
@@ -928,6 +945,7 @@ pub fn run() {
             clear_overlay,
             preview_overlay_style,
             transcribe_audio,
+            synthesize_speech,
             get_bridge_status,
             get_agent_snapshot,
             resize_command_bar,

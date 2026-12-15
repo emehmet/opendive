@@ -32,6 +32,7 @@ const DEFAULT_SETTINGS: PublicSettings = {
   model_speed: "balanced",
   custom_instructions: "",
   voice_engine: "auto",
+  tts_voice: "auto",
   capture_format: "jpeg",
   language: "tr",
   overlay_style: {
