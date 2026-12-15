@@ -2,7 +2,7 @@ export type ProviderKind = "gemini" | "openai" | "anthropic" | "ollama";
 export type AgentMode = "guide" | "autonomous";
 export type MouseSpeed = "slow" | "normal" | "fast" | "ultra";
 export type ModelSpeed = "fastest" | "balanced";
-export type VoiceEngine = "auto" | "webspeech" | "whisper" | "gemini";
+export type VoiceEngine = "text" | "auto" | "webspeech" | "whisper" | "gemini";
 export type CaptureFormat = "jpeg" | "webp";
 export type UiLanguage = "tr" | "en";
 
@@ -61,6 +61,7 @@ export interface PublicSettings {
   overlay_style: OverlayStyle;
   max_steps: number;
   confirm_sensitive_actions: boolean;
+  learning_enabled: boolean;
   voice_reply_enabled: boolean;
   hands_free_steering: boolean;
 }
@@ -98,6 +99,14 @@ export interface Annotation {
 }
 
 export type AgentAction =
+  | {
+      type: "draw_clock";
+      x: number;
+      y: number;
+      radius: number;
+      hour: number;
+      minute: number;
+    }
   | { type: "move"; x: number; y: number }
   | { type: "click"; x: number; y: number; button?: string; label?: string }
   | { type: "double_click"; x: number; y: number; label?: string }

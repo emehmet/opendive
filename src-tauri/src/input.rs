@@ -69,7 +69,7 @@ fn check_human_takeover(
     };
     chebyshev_dist(actual, expected) > 55
         && chebyshev_dist(actual, start) > 35
-        && prev_injected.map_or(true, |prev| chebyshev_dist(actual, prev) > 35)
+        && prev_injected.is_none_or(|prev| chebyshev_dist(actual, prev) > 35)
 }
 
 pub trait InputDriver {
@@ -78,9 +78,6 @@ pub trait InputDriver {
     fn mouse_button(&mut self, button: MouseBtn, dir: PressDir) -> Result<(), String>;
     fn scroll(&mut self, dx: i32, dy: i32) -> Result<(), String>;
     fn type_text(&mut self, text: &str) -> Result<(), String>;
-    fn paste_text_fast(&mut self, _text: &str) -> Result<bool, String> {
-        Ok(false)
-    }
     fn press_hotkey(&mut self, keys: &[String]) -> Result<(), String>;
     fn open_url(&mut self, url: &str) -> Result<(), String>;
     fn launch_app(&mut self, app: &str) -> Result<(), String>;
@@ -88,13 +85,26 @@ pub trait InputDriver {
 
 pub struct EnigoInputDriver {
     enigo: Enigo,
+    #[cfg(target_os = "windows")]
+    target: isize,
 }
 
 impl EnigoInputDriver {
-    pub fn new() -> Result<Self, String> {
+    pub fn new(_hwnd: Option<isize>) -> Result<Self, String> {
         let enigo = Enigo::new(&Settings::default())
             .map_err(|e| format!("Failed to initialize OS input driver: {e}"))?;
-        Ok(Self { enigo })
+        Ok(Self {
+            enigo,
+            #[cfg(target_os = "windows")]
+            target: _hwnd.ok_or("Missing foreground window")?,
+        })
+    }
+    fn verify_focus(&self) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        if !crate::platform_win::has_foreground(self.target) {
+            return Err("Lost input focus".into());
+        }
+        Ok(())
     }
 }
 
@@ -116,6 +126,7 @@ fn to_enigo_dir(dir: PressDir) -> Direction {
 
 impl InputDriver for EnigoInputDriver {
     fn move_mouse_abs(&mut self, x: i32, y: i32) -> Result<(), String> {
+        self.verify_focus()?;
         #[cfg(target_os = "windows")]
         {
             return crate::platform_win::set_cursor_pos_virtual(x, y);
@@ -136,12 +147,16 @@ impl InputDriver for EnigoInputDriver {
     }
 
     fn mouse_button(&mut self, button: MouseBtn, dir: PressDir) -> Result<(), String> {
+        if dir != PressDir::Release {
+            self.verify_focus()?;
+        }
         self.enigo
             .button(to_enigo_btn(button), to_enigo_dir(dir))
             .map_err(|e| e.to_string())
     }
 
     fn scroll(&mut self, dx: i32, dy: i32) -> Result<(), String> {
+        self.verify_focus()?;
         if dy != 0 {
             self.enigo
                 .scroll(dy, Axis::Vertical)
@@ -156,22 +171,12 @@ impl InputDriver for EnigoInputDriver {
     }
 
     fn type_text(&mut self, text: &str) -> Result<(), String> {
+        self.verify_focus()?;
         self.enigo.text(text).map_err(|e| e.to_string())
     }
 
-    fn paste_text_fast(&mut self, text: &str) -> Result<bool, String> {
-        if crate::system_tools::clipboard_write_sync(text).is_err() {
-            return Ok(false);
-        }
-        #[cfg(target_os = "macos")]
-        let paste_keys = ["meta".to_string(), "v".to_string()];
-        #[cfg(not(target_os = "macos"))]
-        let paste_keys = ["ctrl".to_string(), "v".to_string()];
-        self.press_hotkey(&paste_keys)?;
-        Ok(true)
-    }
-
     fn press_hotkey(&mut self, keys: &[String]) -> Result<(), String> {
+        self.verify_focus()?;
         let canonical: Vec<_> = keys
             .iter()
             .map(|k| parse_canonical_key(k))
@@ -323,9 +328,7 @@ pub fn execute_batch(
                 )? {
                     MoveStatus::Reached => {}
                     MoveStatus::Cancelled => return Ok(BatchOutcome::Cancelled { executed }),
-                    MoveStatus::UserTakeover => {
-                        return Ok(BatchOutcome::UserTakeover { executed })
-                    }
+                    MoveStatus::UserTakeover => return Ok(BatchOutcome::UserTakeover { executed }),
                 }
             }
             AgentAction::Click { x, y, button, .. } => {
@@ -342,9 +345,7 @@ pub fn execute_batch(
                 )? {
                     MoveStatus::Reached => {}
                     MoveStatus::Cancelled => return Ok(BatchOutcome::Cancelled { executed }),
-                    MoveStatus::UserTakeover => {
-                        return Ok(BatchOutcome::UserTakeover { executed })
-                    }
+                    MoveStatus::UserTakeover => return Ok(BatchOutcome::UserTakeover { executed }),
                 }
                 if should_abort(cancel, is_autonomous) {
                     return Ok(BatchOutcome::Cancelled { executed });
@@ -375,9 +376,7 @@ pub fn execute_batch(
                 )? {
                     MoveStatus::Reached => {}
                     MoveStatus::Cancelled => return Ok(BatchOutcome::Cancelled { executed }),
-                    MoveStatus::UserTakeover => {
-                        return Ok(BatchOutcome::UserTakeover { executed })
-                    }
+                    MoveStatus::UserTakeover => return Ok(BatchOutcome::UserTakeover { executed }),
                 }
                 if should_abort(cancel, is_autonomous) {
                     return Ok(BatchOutcome::Cancelled { executed });
@@ -415,9 +414,7 @@ pub fn execute_batch(
                 )? {
                     MoveStatus::Reached => {}
                     MoveStatus::Cancelled => return Ok(BatchOutcome::Cancelled { executed }),
-                    MoveStatus::UserTakeover => {
-                        return Ok(BatchOutcome::UserTakeover { executed })
-                    }
+                    MoveStatus::UserTakeover => return Ok(BatchOutcome::UserTakeover { executed }),
                 }
                 if should_abort(cancel, is_autonomous) {
                     return Ok(BatchOutcome::Cancelled { executed });
@@ -449,9 +446,7 @@ pub fn execute_batch(
                 )? {
                     MoveStatus::Reached => {}
                     MoveStatus::Cancelled => return Ok(BatchOutcome::Cancelled { executed }),
-                    MoveStatus::UserTakeover => {
-                        return Ok(BatchOutcome::UserTakeover { executed })
-                    }
+                    MoveStatus::UserTakeover => return Ok(BatchOutcome::UserTakeover { executed }),
                 }
                 if should_abort(cancel, is_autonomous) {
                     return Ok(BatchOutcome::Cancelled { executed });
@@ -516,9 +511,9 @@ pub fn execute_batch(
                     let mut early_outcome: Option<BatchOutcome> = None;
 
                     if points.len() > 4 {
-                        let drag_start = driver
-                            .cursor_location()
-                            .unwrap_or_else(|_| normalized_to_screen(points[0].x, points[0].y, bounds));
+                        let drag_start = driver.cursor_location().unwrap_or_else(|_| {
+                            normalized_to_screen(points[0].x, points[0].y, bounds)
+                        });
                         let mut prev_pt = drag_start;
                         let mut prev_injected: Option<(i32, i32)> = None;
                         let mut last_injected: Option<(i32, i32)> = None;
@@ -527,9 +522,7 @@ pub fn execute_batch(
                         'curve: for pt in &points[1..] {
                             let target = normalized_to_screen(pt.x, pt.y, bounds);
                             let mid = ((prev_pt.0 + target.0) / 2, (prev_pt.1 + target.1) / 2);
-                            let substeps: Vec<(i32, i32)> = if prev_pt == target {
-                                vec![target]
-                            } else if mid == prev_pt || mid == target {
+                            let substeps: Vec<(i32, i32)> = if mid == prev_pt || mid == target {
                                 vec![target]
                             } else {
                                 vec![mid, target]
@@ -619,14 +612,10 @@ pub fn execute_batch(
                     if should_abort(cancel, is_autonomous) {
                         return Ok(BatchOutcome::Cancelled { executed });
                     }
-                    let used_fast_paste = if text.contains('\n') || text.chars().count() > 48 {
-                        driver.paste_text_fast(text)?
-                    } else {
-                        false
-                    };
-                    if !used_fast_paste {
+                    // Typing must never overwrite the user's clipboard.
+                    {
                         let chars: Vec<char> = text.chars().collect();
-                        for chunk in chars.chunks(4) {
+                        for chunk in chars.chunks(16) {
                             if should_abort(cancel, is_autonomous) {
                                 return Ok(BatchOutcome::Cancelled { executed });
                             }
@@ -696,6 +685,9 @@ pub fn execute_batch(
                 on_event(BatchEvent::OverlayStyleChanged {
                     style: style.clone(),
                 });
+            }
+            AgentAction::DrawClock { .. } => {
+                return Err("Clock must be validated before drawing".into())
             }
             AgentAction::ClickElement { .. }
             | AgentAction::SwitchMonitor { .. }
@@ -955,7 +947,10 @@ mod tests {
 
         assert_eq!(outcome, BatchOutcome::Cancelled { executed: 0 });
         assert!(
-            !driver.calls.iter().any(|c| matches!(c, MockCall::Hotkey(_))),
+            !driver
+                .calls
+                .iter()
+                .any(|c| matches!(c, MockCall::Hotkey(_))),
             "Enter must NEVER be sent after cancellation during typing"
         );
     }
@@ -968,7 +963,10 @@ mod tests {
         let autonomous = AtomicBool::new(true);
         let mut driver = MockInputDriver::new((0, 0));
         // Trigger cancel on the very last move step of Ultra (step 5)
-        driver.cancel_on_move_step = Some((MouseSpeed::Ultra.step_count(), std::sync::Arc::clone(&cancel)));
+        driver.cancel_on_move_step = Some((
+            MouseSpeed::Ultra.step_count(),
+            std::sync::Arc::clone(&cancel),
+        ));
 
         let actions = vec![AgentAction::Click {
             x: 500,
@@ -990,7 +988,10 @@ mod tests {
 
         assert_eq!(outcome, BatchOutcome::Cancelled { executed: 0 });
         assert!(
-            !driver.calls.iter().any(|c| matches!(c, MockCall::Btn(_, _))),
+            !driver
+                .calls
+                .iter()
+                .any(|c| matches!(c, MockCall::Btn(_, _))),
             "click must NEVER fire when cancelled on final move step"
         );
     }
@@ -1060,6 +1061,48 @@ mod tests {
     }
 
     #[test]
+    fn numbered_clock_executes_as_balanced_strokes_without_other_tools() {
+        let actions = crate::clock::paths(500, 500, 155, 10, 10, 16. / 9.).unwrap();
+        let mut driver = MockInputDriver::new((0, 0));
+        let outcome = execute_batch(
+            &actions,
+            &MonitorBounds::default(),
+            MouseSpeed::Ultra,
+            &AtomicBool::new(false),
+            &AtomicBool::new(true),
+            Some(0),
+            &mut driver,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            BatchOutcome::Completed {
+                executed: actions.len()
+            }
+        );
+        let mut pressed = false;
+        let mut count = 0;
+        for call in driver.calls {
+            match call {
+                MockCall::Btn(MouseBtn::Left, PressDir::Press) => {
+                    assert!(!pressed);
+                    pressed = true;
+                    count += 1;
+                }
+                MockCall::Btn(MouseBtn::Left, PressDir::Release) => {
+                    assert!(pressed);
+                    pressed = false;
+                }
+                MockCall::Move(..) => {}
+                other => panic!("Unexpected input {other:?}"),
+            }
+        }
+        assert!(!pressed);
+        assert_eq!(count, actions.len());
+    }
+
+    #[test]
     fn test_drag_path_continuous_hold_and_guaranteed_release_on_error() {
         use crate::schema::AnnotationPoint;
 
@@ -1100,7 +1143,10 @@ mod tests {
             .iter()
             .filter(|c| **c == MockCall::Btn(MouseBtn::Left, PressDir::Release))
             .count();
-        assert_eq!(presses, 1, "drag_path must hold left mouse once continuously");
+        assert_eq!(
+            presses, 1,
+            "drag_path must hold left mouse once continuously"
+        );
         assert_eq!(releases, 1, "drag_path must release left mouse once at end");
 
         // Error during 2nd segment must still release left button
@@ -1153,7 +1199,10 @@ mod tests {
 
         assert_eq!(outcome, BatchOutcome::UserTakeover { executed: 0 });
         assert!(
-            !driver.calls.iter().any(|c| matches!(c, MockCall::Btn(_, _))),
+            !driver
+                .calls
+                .iter()
+                .any(|c| matches!(c, MockCall::Btn(_, _))),
             "Click must NEVER fire after user mouse takeover"
         );
     }

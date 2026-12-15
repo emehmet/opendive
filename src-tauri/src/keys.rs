@@ -73,9 +73,7 @@ pub fn parse_canonical_key(raw: &str) -> Result<CanonicalKey, String> {
             Ok(CanonicalKey::Control)
         }
         "shift" | "lshift" | "rshift" | "leftshift" | "rightshift" => Ok(CanonicalKey::Shift),
-        "alt" | "lalt" | "ralt" | "option" | "opt" | "loption" | "roption" => {
-            Ok(CanonicalKey::Alt)
-        }
+        "alt" | "lalt" | "ralt" | "option" | "opt" | "loption" | "roption" => Ok(CanonicalKey::Alt),
         "cmd" | "command" | "lcmd" | "rcmd" | "meta" | "lmeta" | "rmeta" | "super" | "lsuper"
         | "rsuper" | "win" | "windows" | "lwin" | "rwin" => Ok(CanonicalKey::Meta),
         "mod" => {

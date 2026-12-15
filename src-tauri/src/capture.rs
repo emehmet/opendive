@@ -130,13 +130,15 @@ pub fn stamp_som_badges(img: &mut DynamicImage, elements: &[UiElementSummary]) {
         let label = el.id.to_string();
         let digits: Vec<usize> = label
             .bytes()
-            .filter_map(|b| b.is_ascii_digit().then(|| (b - b'0') as usize))
+            .filter(|&b| b.is_ascii_digit())
+            .map(|b| (b - b'0') as usize)
             .collect();
         if digits.is_empty() {
             continue;
         }
 
-        let text_w = digits.len() as u32 * digit_w + (digits.len().saturating_sub(1) as u32) * digit_gap;
+        let text_w =
+            digits.len() as u32 * digit_w + (digits.len().saturating_sub(1) as u32) * digit_gap;
         let badge_w = text_w + pad_x * 2;
         let badge_h = digit_h + pad_y * 2;
         if badge_w >= img_w || badge_h >= img_h {
@@ -448,8 +450,10 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>, CaptureError> {
         return Err(CaptureError::NoMonitor);
     }
 
-    let mut pairs: Vec<(MonitorBounds, xcap::Monitor)> =
-        raw.into_iter().map(|m| (monitor_to_bounds(&m), m)).collect();
+    let mut pairs: Vec<(MonitorBounds, xcap::Monitor)> = raw
+        .into_iter()
+        .map(|m| (monitor_to_bounds(&m), m))
+        .collect();
     pairs.sort_by_key(|(b, _)| (b.origin_x, b.origin_y, b.width, b.height));
 
     Ok(pairs
@@ -479,7 +483,11 @@ pub fn format_monitors_for_llm(monitors: &[MonitorInfo], active_index: usize) ->
     }
     let mut out = format!("Monitors ({} total):", monitors.len());
     for m in monitors {
-        let active_tag = if m.index == active_index { "[ACTIVE]" } else { "" };
+        let active_tag = if m.index == active_index {
+            "[ACTIVE]"
+        } else {
+            ""
+        };
         let primary_tag = if m.is_primary { "[PRIMARY]" } else { "" };
         let aspect = (m.bounds.width.max(1) as f32) / (m.bounds.height.max(1) as f32);
         out.push_str(&format!(
@@ -509,8 +517,10 @@ pub fn capture_monitor_raw(
         return Err(CaptureError::NoMonitor);
     }
 
-    let mut pairs: Vec<(MonitorBounds, xcap::Monitor)> =
-        raw.into_iter().map(|m| (monitor_to_bounds(&m), m)).collect();
+    let mut pairs: Vec<(MonitorBounds, xcap::Monitor)> = raw
+        .into_iter()
+        .map(|m| (monitor_to_bounds(&m), m))
+        .collect();
     pairs.sort_by_key(|(b, _)| (b.origin_x, b.origin_y, b.width, b.height));
 
     let infos: Vec<MonitorInfo> = pairs
@@ -553,10 +563,7 @@ pub fn capture_monitor_raw(
             .or_else(|| infos.iter().position(|info| info.is_primary))
             .unwrap_or(0)
     } else {
-        infos
-            .iter()
-            .position(|info| info.is_primary)
-            .unwrap_or(0)
+        infos.iter().position(|info| info.is_primary).unwrap_or(0)
     };
 
     let (bounds, ref monitor) = pairs[chosen_index];
@@ -585,7 +592,7 @@ mod tests {
     fn make_synthetic_frame(w: u32, h: u32, accent_x: u32) -> RgbaImage {
         let mut img = RgbaImage::new(w, h);
         for (x, y, px) in img.enumerate_pixels_mut() {
-            let in_block = x >= accent_x && x < accent_x + 220 && y >= 200 && y < 420;
+            let in_block = x >= accent_x && x < accent_x + 220 && (200..420).contains(&y);
             if in_block {
                 *px = Rgba([96, 165, 250, 255]);
             } else {
@@ -602,13 +609,23 @@ mod tests {
 
         let img1 = make_synthetic_frame(1920, 1080, 100);
         let f1 = dedup
-            .process_rgba_image(img1.clone(), bounds, CaptureFormat::Jpeg, DEFAULT_TARGET_WIDTH, 12)
+            .process_rgba_image(
+                img1.clone(),
+                bounds,
+                CaptureFormat::Jpeg,
+                DEFAULT_TARGET_WIDTH,
+                12,
+            )
             .expect("jpeg encode");
 
         assert_eq!(f1.width, 1280);
         assert_eq!(f1.height, 720);
         assert_eq!(f1.mime_type, "image/jpeg");
-        assert!(f1.payload_bytes <= MAX_JPEG_BYTES, "payload {} > 150KB", f1.payload_bytes);
+        assert!(
+            f1.payload_bytes <= MAX_JPEG_BYTES,
+            "payload {} > 150KB",
+            f1.payload_bytes
+        );
         assert!(f1.changed);
 
         let decoded1 = BASE64.decode(&f1.base64_data).unwrap();
@@ -636,7 +653,13 @@ mod tests {
 
         let base = RgbaImage::from_pixel(1920, 1080, Rgba([22, 22, 24, 255]));
         let f1 = dedup
-            .process_rgba_image(base.clone(), bounds, CaptureFormat::Jpeg, DEFAULT_TARGET_WIDTH, 8)
+            .process_rgba_image(
+                base.clone(),
+                bounds,
+                CaptureFormat::Jpeg,
+                DEFAULT_TARGET_WIDTH,
+                8,
+            )
             .unwrap();
         assert!(f1.changed);
 
@@ -647,9 +670,18 @@ mod tests {
             }
         }
         let f2 = dedup
-            .process_rgba_image(small_edit, bounds, CaptureFormat::Jpeg, DEFAULT_TARGET_WIDTH, 8)
+            .process_rgba_image(
+                small_edit,
+                bounds,
+                CaptureFormat::Jpeg,
+                DEFAULT_TARGET_WIDTH,
+                8,
+            )
             .unwrap();
-        assert!(f2.changed, "small 28x28 UI change must invalidate deduplication");
+        assert!(
+            f2.changed,
+            "small 28x28 UI change must invalidate deduplication"
+        );
         assert_ne!(f2.base64_data, f1.base64_data);
     }
 
@@ -672,7 +704,14 @@ mod tests {
         }];
 
         let f1 = dedup
-            .process_rgba_with_som(base.clone(), bounds, CaptureFormat::Jpeg, DEFAULT_TARGET_WIDTH, 6, &elements)
+            .process_rgba_with_som(
+                base.clone(),
+                bounds,
+                CaptureFormat::Jpeg,
+                DEFAULT_TARGET_WIDTH,
+                6,
+                &elements,
+            )
             .unwrap();
         assert!(f1.changed);
         let decoded = image::load_from_memory(&BASE64.decode(&f1.base64_data).unwrap()).unwrap();
@@ -684,7 +723,14 @@ mod tests {
 
         // Same underlying screen + same SoM hits cache and reports changed == false
         let f2 = dedup
-            .process_rgba_with_som(base.clone(), bounds, CaptureFormat::Jpeg, DEFAULT_TARGET_WIDTH, 4, &elements)
+            .process_rgba_with_som(
+                base.clone(),
+                bounds,
+                CaptureFormat::Jpeg,
+                DEFAULT_TARGET_WIDTH,
+                4,
+                &elements,
+            )
             .unwrap();
         assert!(!f2.changed);
         assert_eq!(f2.base64_data, f1.base64_data);
@@ -702,7 +748,14 @@ mod tests {
             focused: false,
         }];
         let f3 = dedup
-            .process_rgba_with_som(base, bounds, CaptureFormat::Jpeg, DEFAULT_TARGET_WIDTH, 5, &elements_moved)
+            .process_rgba_with_som(
+                base,
+                bounds,
+                CaptureFormat::Jpeg,
+                DEFAULT_TARGET_WIDTH,
+                5,
+                &elements_moved,
+            )
             .unwrap();
         assert!(!f3.changed);
         assert_ne!(f3.base64_data, f1.base64_data);

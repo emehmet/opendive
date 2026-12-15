@@ -6,7 +6,8 @@ const dict = {
     autonomousMode: "Otonom Mod",
     guideTooltip: "Fareye dokunmaz; ekranda nereye tıklanacağını çizer.",
     autonomousTooltip: "Verdiğiniz sesli komutları doğrudan uygular.",
-    orbTooltip: "Konuşmak için tıkla · Sürükle · Sağ tık: Ayarlar",
+    orbTooltip:
+      "Konuşmak için tıkla · Sürükle · Sağ tık: Ayarlar · Shift+tık: Yaz",
     stop: "Durdur",
     speed: "Fare Hızı",
     speedSlow: "Yavaş",
@@ -36,7 +37,8 @@ const dict = {
     handsFreeBargeLabel: "Çalışırken Sesle Araya Girme",
     handsFreeBargeHint: "İşlem sırasında konuşarak akışı anında yönlendirin.",
     confirmActionsLabel: "Hassas İşlem Onayı",
-    confirmActionsHint: "Silme / gönderme / ödeme öncesinde onay ister.",
+    confirmActionsHint:
+      "Metin gönderirken ayrıca onay ister. Riskli işlemler her zaman onay gerektirir.",
     approve: "Onayla",
     cancel: "İptal",
     confirmTitle: "Onay Gerekli",
@@ -77,9 +79,11 @@ const dict = {
   en: {
     guideMode: "Guide Mode",
     autonomousMode: "Autonomous Mode",
-    guideTooltip: "Does not touch mouse; draws visual highlights on the screen.",
+    guideTooltip:
+      "Does not touch mouse; draws visual highlights on the screen.",
     autonomousTooltip: "Executes voice commands directly.",
-    orbTooltip: "Click to talk · Drag to move · Right-click: Settings",
+    orbTooltip:
+      "Click to talk · Drag to move · Right-click: Settings · Shift+click: Type",
     stop: "Stop",
     speed: "Mouse Speed",
     speedSlow: "Slow",
@@ -109,7 +113,8 @@ const dict = {
     handsFreeBargeLabel: "Hands-Free Barge-In",
     handsFreeBargeHint: "Speak mid-task without clicking to steer live.",
     confirmActionsLabel: "Confirm Sensitive Actions",
-    confirmActionsHint: "Ask confirmation before delete/send/payment steps.",
+    confirmActionsHint:
+      "Also confirm text submissions. Flagged actions always require approval.",
     approve: "Approve",
     cancel: "Cancel",
     confirmTitle: "Confirmation Required",

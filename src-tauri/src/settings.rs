@@ -54,6 +54,7 @@ pub enum VoiceEngine {
     #[default]
     Auto,
     WebSpeech,
+    Text,
     Whisper,
     Gemini,
 }
@@ -181,8 +182,10 @@ pub struct AppSettings {
     pub language: String,
     pub overlay_style: OverlayStyle,
     pub max_steps: usize,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub confirm_sensitive_actions: bool,
+    #[serde(default = "default_true")]
+    pub learning_enabled: bool,
     #[serde(default = "default_true")]
     pub voice_reply_enabled: bool,
     #[serde(default = "default_true")]
@@ -208,7 +211,7 @@ impl Default for AppSettings {
             models,
             ollama_base_url: "http://127.0.0.1:11434/v1".to_string(),
             openai_base_url: "https://api.openai.com/v1".to_string(),
-            mode: AgentMode::Autonomous,
+            mode: AgentMode::Guide,
             mouse_speed: MouseSpeed::Normal,
             model_speed: ModelSpeed::Balanced,
             custom_instructions: String::new(),
@@ -218,7 +221,8 @@ impl Default for AppSettings {
             language: "tr".to_string(),
             overlay_style: OverlayStyle::default_dark(),
             max_steps: 25,
-            confirm_sensitive_actions: false,
+            confirm_sensitive_actions: true,
+            learning_enabled: true,
             voice_reply_enabled: true,
             hands_free_steering: true,
             legacy_api_keys: HashMap::new(),
@@ -271,6 +275,7 @@ impl AppSettings {
             overlay_style: self.overlay_style.clone(),
             max_steps: self.max_steps,
             confirm_sensitive_actions: self.confirm_sensitive_actions,
+            learning_enabled: self.learning_enabled,
             voice_reply_enabled: self.voice_reply_enabled,
             hands_free_steering: self.hands_free_steering,
             tts_voice: self.tts_voice.clone(),
@@ -306,6 +311,8 @@ pub struct PublicSettings {
     pub overlay_style: OverlayStyle,
     pub max_steps: usize,
     pub confirm_sensitive_actions: bool,
+    #[serde(default = "default_true")]
+    pub learning_enabled: bool,
     pub voice_reply_enabled: bool,
     pub hands_free_steering: bool,
 }
@@ -337,8 +344,10 @@ pub struct PublicSettingsPatch {
     pub language: String,
     pub overlay_style: OverlayStyle,
     pub max_steps: usize,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub confirm_sensitive_actions: bool,
+    #[serde(default = "default_true")]
+    pub learning_enabled: bool,
     #[serde(default = "default_true")]
     pub voice_reply_enabled: bool,
     #[serde(default = "default_true")]
@@ -355,17 +364,13 @@ impl PublicSettingsPatch {
         target.mode = self.mode;
         target.mouse_speed = self.mouse_speed;
         target.model_speed = self.model_speed;
-        target.custom_instructions = self
-            .custom_instructions
-            .trim()
-            .chars()
-            .take(1500)
-            .collect();
+        target.custom_instructions = self.custom_instructions.trim().chars().take(1500).collect();
         target.voice_engine = self.voice_engine;
         target.capture_format = self.capture_format;
         target.language = self.language;
         target.overlay_style = self.overlay_style;
         target.max_steps = self.max_steps.clamp(1, 50);
+        target.learning_enabled = self.learning_enabled;
         target.confirm_sensitive_actions = self.confirm_sensitive_actions;
         target.voice_reply_enabled = self.voice_reply_enabled;
         target.hands_free_steering = self.hands_free_steering;
@@ -397,27 +402,34 @@ pub fn load_settings(path: &Path, secrets: &dyn SecretStore) -> AppSettings {
     let mut dirty = false;
 
     if settings.schema_version < 2 {
-        if settings.voice_engine == VoiceEngine::WebSpeech {
-            settings.voice_engine = VoiceEngine::Auto;
-        }
-        if settings.mode == AgentMode::Guide {
-            settings.mode = AgentMode::Autonomous;
-        }
-        if settings.max_steps < 25 {
-            settings.max_steps = 25;
-        }
         settings.schema_version = 2;
         dirty = true;
     }
 
     if !settings.legacy_api_keys.is_empty() {
-        for prov in ProviderKind::all() {
-            if let Some(val) = settings.legacy_api_keys.get(prov.key()) {
-                if !val.trim().is_empty() && secrets.set_key(prov, val).is_ok() {
-                    dirty = true;
-                }
+        for (name, value) in &settings.legacy_api_keys {
+            if value.trim().is_empty() {
+                continue;
+            }
+            let migrated = ProviderKind::all()
+                .into_iter()
+                .find(|p| p.key() == name)
+                .is_some_and(|p| match secrets.get_key(p) {
+                    Ok(Some(existing)) => existing == value.trim(),
+                    Ok(None) => {
+                        secrets.set_key(p, value).is_ok()
+                            && secrets.get_key(p).ok().flatten().as_deref() == Some(value.trim())
+                    }
+                    Err(_) => false,
+                });
+            if !migrated {
+                settings.mode = AgentMode::Guide;
+                settings.confirm_sensitive_actions = true;
+                tracing::error!("Key migration incomplete. Original settings preserved");
+                return settings;
             }
         }
+        dirty = true;
         settings.legacy_api_keys.clear();
     }
 
@@ -429,32 +441,43 @@ pub fn load_settings(path: &Path, secrets: &dyn SecretStore) -> AppSettings {
 }
 
 pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed to create settings dir: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("Failed to secure settings dir permissions: {e}"))?;
-        }
+    if !settings.legacy_api_keys.is_empty() {
+        return Err("Key migration incomplete. Check OS keyring before saving".into());
     }
-    let json = serde_json::to_string_pretty(settings)
-        .map_err(|e| format!("Failed to serialize settings: {e}"))?;
-    fs::write(path, json).map_err(|e| format!("Failed to write settings: {e}"))?;
+    let bytes = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
+    write_private(path, &bytes)
+}
 
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let temp = path.with_extension(format!("{}.tmp", rand::random::<u64>()));
+    let mut options = fs::OpenOptions::new();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("Failed to secure settings file permissions: {e}"))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-
-    Ok(())
+    let mut f = options
+        .create_new(true)
+        .write(true)
+        .open(&temp)
+        .map_err(|e| e.to_string())?;
+    let result = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    result.and_then(|_| fs::rename(&temp, path)).map_err(|e| {
+        let _ = fs::remove_file(temp);
+        e.to_string()
+    })
 }
 
 pub fn fallback_settings_path() -> PathBuf {
     if let Some(appdata) = std::env::var_os("APPDATA") {
-        return PathBuf::from(appdata).join("opendive").join("settings.json");
+        return PathBuf::from(appdata)
+            .join("opendive")
+            .join("settings.json");
     }
     if let Some(home) = std::env::var_os("HOME") {
         return PathBuf::from(home)
@@ -470,6 +493,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn migration_conflict_keeps_original_file_and_fails_closed() {
+        let store = MemorySecretStore::default();
+        store.set_key(ProviderKind::Gemini, "current").unwrap();
+        let file = std::env::temp_dir().join(format!("od-conflict-{}.json", std::process::id()));
+        let raw = r#"{"mode":"autonomous","api_keys":{"gemini":"old"}}"#;
+        fs::write(&file, raw).unwrap();
+        let s = load_settings(&file, &store);
+        assert_eq!(s.mode, AgentMode::Guide);
+        assert!(s.confirm_sensitive_actions);
+        assert!(save_settings(&file, &s).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), raw);
+        fs::remove_file(file).unwrap();
+    }
+    #[test]
     fn test_public_settings_never_expose_raw_keys() {
         let store = MemorySecretStore::default();
         store
@@ -481,7 +518,10 @@ mod tests {
         let serialized = serde_json::to_string(&pub_dto).unwrap();
         assert!(!serialized.contains("AIzaSySecretKey99999999"));
         assert_eq!(pub_dto.configured_providers.get("gemini"), Some(&true));
-        assert_eq!(pub_dto.masked_keys.get("gemini").map(String::as_str), Some("AIza••••9999"));
+        assert_eq!(
+            pub_dto.masked_keys.get("gemini").map(String::as_str),
+            Some("AIza••••9999")
+        );
     }
 
     #[test]
@@ -509,7 +549,7 @@ mod tests {
     }
 
     #[test]
-    fn test_legacy_settings_auto_migrates_webspeech_and_guide() {
+    fn test_migration_preserves_user_limits_and_mode() {
         let dir = std::env::temp_dir().join("opendive_test_settings_v2_mig");
         let _ = fs::create_dir_all(&dir);
         let file = dir.join("settings.json");
@@ -522,14 +562,14 @@ mod tests {
         let store = MemorySecretStore::default();
         let loaded = load_settings(&file, &store);
         assert_eq!(loaded.schema_version, 2);
-        assert_eq!(loaded.mode, AgentMode::Autonomous);
-        assert_eq!(loaded.voice_engine, VoiceEngine::Auto);
-        assert_eq!(loaded.max_steps, 25);
+        assert_eq!(loaded.mode, AgentMode::Guide);
+        assert_eq!(loaded.voice_engine, VoiceEngine::WebSpeech);
+        assert_eq!(loaded.max_steps, 20);
         assert!(loaded.hands_free_steering);
 
         let reloaded = load_settings(&file, &store);
         assert_eq!(reloaded.schema_version, 2);
-        assert_eq!(reloaded.mode, AgentMode::Autonomous);
+        assert_eq!(reloaded.mode, AgentMode::Guide);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -562,6 +602,7 @@ mod tests {
             overlay_style: loaded.overlay_style.clone(),
             max_steps: loaded.max_steps,
             confirm_sensitive_actions: loaded.confirm_sensitive_actions,
+            learning_enabled: loaded.learning_enabled,
             voice_reply_enabled: loaded.voice_reply_enabled,
             hands_free_steering: loaded.hands_free_steering,
             tts_voice: "  Aoede  ".to_string(),

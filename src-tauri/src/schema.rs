@@ -183,6 +183,13 @@ pub enum AgentAction {
         #[serde(default)]
         label: Option<String>,
     },
+    DrawClock {
+        x: u16,
+        y: u16,
+        radius: u16,
+        hour: u8,
+        minute: u8,
+    },
     ClickElement {
         id: usize,
         #[serde(default)]
@@ -263,6 +270,7 @@ pub enum AgentAction {
 impl AgentAction {
     pub fn action_type_name(&self) -> &'static str {
         match self {
+            AgentAction::DrawClock { .. } => "draw_clock",
             AgentAction::Move { .. } => "move",
             AgentAction::Click { .. } => "click",
             AgentAction::DoubleClick { .. } => "double_click",
@@ -319,6 +327,8 @@ pub struct AgentTurnResponse {
 
 #[derive(Debug, Error)]
 pub enum ParseError {
+    #[error("Empty, invalid or oversized action plan")]
+    InvalidPlan,
     #[error("No JSON object found in model output")]
     NoJsonFound,
     #[error("Invalid agent response JSON: {0}")]
@@ -370,13 +380,11 @@ fn extract_balanced_json_object(stripped: &str) -> Option<&str> {
                 }
                 depth += 1;
             }
-            '}' => {
-                if depth > 0 {
-                    depth -= 1;
-                    if depth == 0 {
-                        if let Some(start) = start_idx {
-                            return Some(&stripped[start..=idx]);
-                        }
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(start) = start_idx {
+                        return Some(&stripped[start..=idx]);
                     }
                 }
             }
@@ -387,72 +395,10 @@ fn extract_balanced_json_object(stripped: &str) -> Option<&str> {
     None
 }
 
-/// Attempts to salvage a JSON object truncated mid-stream (e.g. maxOutputTokens hit
-/// during long Paint drawing batches) by closing open brackets/braces back from the
-/// last complete element boundary.
-fn recover_truncated_json(stripped: &str) -> Option<String> {
-    let start = stripped.find('{')?;
-    let slice = &stripped[start..];
-
-    let mut stack: Vec<char> = Vec::new();
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut candidates: Vec<(usize, Vec<char>)> = Vec::new();
-
-    for (idx, ch) in slice.char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-
-        match ch {
-            '"' => in_string = true,
-            '{' | '[' => stack.push(ch),
-            '}' | ']' => {
-                stack.pop();
-                candidates.push((idx + ch.len_utf8(), stack.clone()));
-            }
-            ',' => {
-                // Cutting immediately BEFORE a comma leaves a valid prefix once open containers close.
-                candidates.push((idx, stack.clone()));
-            }
-            _ => {}
-        }
-    }
-
-    // Also try closing directly at EOF before walking backward to earlier element boundaries.
-    if !in_string && !stack.is_empty() {
-        candidates.push((slice.len(), stack));
-    }
-
-    for (cut_end, open_stack) in candidates.into_iter().rev() {
-        let prefix = slice[..cut_end].trim_end();
-        let prefix = prefix.strip_suffix(',').unwrap_or(prefix).trim_end();
-        if prefix.is_empty() {
-            continue;
-        }
-        let mut candidate = String::with_capacity(prefix.len() + open_stack.len());
-        candidate.push_str(prefix);
-        for &opener in open_stack.iter().rev() {
-            candidate.push(if opener == '{' { '}' } else { ']' });
-        }
-        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&candidate) {
-            if !map.is_empty() {
-                return Some(candidate);
-            }
-        }
-    }
-
-    None
-}
-
-fn get_any<'a>(map: &'a serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> Option<&'a serde_json::Value> {
+fn get_any<'a>(
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Option<&'a serde_json::Value> {
     for &k in keys {
         if let Some(v) = map.get(k) {
             if !v.is_null() {
@@ -477,10 +423,13 @@ fn as_norm_coord(v: &serde_json::Value) -> Option<u16> {
 
 fn as_i32_rounded(v: &serde_json::Value) -> Option<i32> {
     match v {
-        serde_json::Value::Number(n) => n
-            .as_i64()
-            .and_then(|x| i32::try_from(x).ok())
-            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i32)),
+        serde_json::Value::Number(n) => {
+            n.as_i64().and_then(|x| i32::try_from(x).ok()).or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.is_finite())
+                    .map(|f| f.round() as i32)
+            })
+        }
         serde_json::Value::String(s) => s
             .trim()
             .parse::<f64>()
@@ -618,6 +567,11 @@ fn parse_action_value(v: &serde_json::Value, out: &mut Vec<AgentAction>) {
     let kind = raw_type.trim().to_ascii_lowercase();
 
     match kind.as_str() {
+        "draw_clock" => {
+            if let Ok(clock @ AgentAction::DrawClock { .. }) = serde_json::from_value(v.clone()) {
+                out.push(clock)
+            }
+        }
         "move" | "mouse_move" | "hover" => {
             if let (Some(x), Some(y)) = (
                 get_any(obj, &["x"]).and_then(as_norm_coord),
@@ -703,7 +657,8 @@ fn parse_action_value(v: &serde_json::Value, out: &mut Vec<AgentAction>) {
             }
         }
         "type_text" | "type" | "write" | "input_text" => {
-            if let Some(text) = get_any(obj, &["text", "value", "content"]).and_then(|s| s.as_str()) {
+            if let Some(text) = get_any(obj, &["text", "value", "content"]).and_then(|s| s.as_str())
+            {
                 let submit = get_any(obj, &["submit", "press_enter", "enter"])
                     .and_then(|b| b.as_bool())
                     .unwrap_or(false);
@@ -787,8 +742,7 @@ fn parse_action_value(v: &serde_json::Value, out: &mut Vec<AgentAction>) {
             }
         }
         "click_element" | "click_id" | "tap_element" => {
-            if let Some(id) =
-                get_any(obj, &["id", "element_id", "index"]).and_then(as_u64_rounded)
+            if let Some(id) = get_any(obj, &["id", "element_id", "index"]).and_then(as_u64_rounded)
             {
                 let button = get_any(obj, &["button"])
                     .and_then(|s| s.as_str())
@@ -813,8 +767,8 @@ fn parse_action_value(v: &serde_json::Value, out: &mut Vec<AgentAction>) {
             }
         }
         "focus_window" | "switch_window" | "activate_window" => {
-            if let Some(title) = get_any(obj, &["title", "window", "app", "name", "query"])
-                .and_then(|s| s.as_str())
+            if let Some(title) =
+                get_any(obj, &["title", "window", "app", "name", "query"]).and_then(|s| s.as_str())
             {
                 let trimmed = title.trim();
                 if !trimmed.is_empty() {
@@ -825,8 +779,7 @@ fn parse_action_value(v: &serde_json::Value, out: &mut Vec<AgentAction>) {
             }
         }
         "manage_window" | "window_control" => {
-            if let Some(op) =
-                get_any(obj, &["op", "operation", "command"]).and_then(|s| s.as_str())
+            if let Some(op) = get_any(obj, &["op", "operation", "command"]).and_then(|s| s.as_str())
             {
                 let trimmed_op = op.trim();
                 if !trimmed_op.is_empty() {
@@ -861,8 +814,7 @@ fn parse_action_value(v: &serde_json::Value, out: &mut Vec<AgentAction>) {
             }
         }
         "system_query" | "query_system" | "os_query" => {
-            if let Some(kind) =
-                get_any(obj, &["kind", "query", "target"]).and_then(|s| s.as_str())
+            if let Some(kind) = get_any(obj, &["kind", "query", "target"]).and_then(|s| s.as_str())
             {
                 let trimmed = kind.trim();
                 if !trimmed.is_empty() {
@@ -878,9 +830,7 @@ fn parse_action_value(v: &serde_json::Value, out: &mut Vec<AgentAction>) {
             }
         }
         "system_control" | "media_control" => {
-            if let Some(command) =
-                get_any(obj, &["command", "op"]).and_then(|s| s.as_str())
-            {
+            if let Some(command) = get_any(obj, &["command", "op"]).and_then(|s| s.as_str()) {
                 let trimmed = command.trim();
                 if !trimmed.is_empty() {
                     let value = get_any(obj, &["value", "level"]).and_then(as_i32_rounded);
@@ -895,8 +845,7 @@ fn parse_action_value(v: &serde_json::Value, out: &mut Vec<AgentAction>) {
             out.push(AgentAction::ClipboardRead);
         }
         "clipboard_write" | "set_clipboard" | "copy_text" => {
-            if let Some(text) =
-                get_any(obj, &["text", "value", "content"]).and_then(|s| s.as_str())
+            if let Some(text) = get_any(obj, &["text", "value", "content"]).and_then(|s| s.as_str())
             {
                 out.push(AgentAction::ClipboardWrite {
                     text: text.to_string(),
@@ -928,21 +877,10 @@ fn parse_action_value(v: &serde_json::Value, out: &mut Vec<AgentAction>) {
     }
 }
 
-/// Parses and sanitizes the model JSON turn payload defensively, tolerating Paint/drag
-/// aliases, nullable fields, numeric strings, and truncated multi-stroke responses.
+/// Never dispatch a partial action plan.
 pub fn parse_agent_response(raw: &str) -> Result<AgentTurnResponse, ParseError> {
-    let stripped = strip_markdown_fences(raw);
-    let owned_json: String;
-    let json_slice = if let Some(balanced) = extract_balanced_json_object(stripped) {
-        balanced
-    } else if let Some(recovered) = recover_truncated_json(stripped) {
-        tracing::warn!("Recovered truncated model JSON response before parsing");
-        owned_json = recovered;
-        owned_json.as_str()
-    } else {
-        return Err(ParseError::NoJsonFound);
-    };
-
+    let json_slice =
+        extract_balanced_json_object(strip_markdown_fences(raw)).ok_or(ParseError::NoJsonFound)?;
     let val: serde_json::Value = serde_json::from_str(json_slice)?;
     let Some(obj) = val.as_object() else {
         // Trigger standard JsonError via serde_json when top-level JSON is not an object.
@@ -975,7 +913,11 @@ pub fn parse_agent_response(raw: &str) -> Result<AgentTurnResponse, ParseError> 
     let mut actions = Vec::new();
     if let Some(arr) = obj.get("actions").and_then(|v| v.as_array()) {
         for item in arr {
+            let len = actions.len();
             parse_action_value(item, &mut actions);
+            if actions.len() == len || actions.len() > 8 {
+                return Err(ParseError::InvalidPlan);
+            }
         }
     }
     let requires_confirmation = obj
@@ -989,6 +931,19 @@ pub fn parse_agent_response(raw: &str) -> Result<AgentTurnResponse, ParseError> 
         .map(|s| s.to_string());
     let done = obj.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
 
+    if obj
+        .get("actions")
+        .is_some_and(|v| !v.is_array() && !v.is_null())
+        || (actions.is_empty()
+            && annotations.is_empty()
+            && overlay_style.is_none()
+            && overlay_text.trim().is_empty())
+        || obj
+            .get("requires_confirmation")
+            .is_some_and(|v| !v.is_boolean() && !v.is_null())
+    {
+        return Err(ParseError::InvalidPlan);
+    }
     Ok(AgentTurnResponse {
         thought,
         overlay_text,
@@ -1004,6 +959,19 @@ pub fn parse_agent_response(raw: &str) -> Result<AgentTurnResponse, ParseError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_a_single_clock_and_rejects_an_incomplete_batch() {
+        let plan=parse_agent_response(r#"{"actions":[{"type":"draw_clock","x":500,"y":500,"radius":150,"hour":10,"minute":10}]}"#).unwrap();
+        assert!(matches!(
+            plan.actions.as_slice(),
+            [AgentAction::DrawClock { hour: 10, .. }]
+        ));
+        assert!(parse_agent_response(
+            r#"{"actions":[{"type":"click_element"},{"type":"type_text","text":"oops"}]}"#
+        )
+        .is_err());
+    }
 
     #[test]
     fn test_parse_full_strict_schema() {
@@ -1034,7 +1002,17 @@ mod tests {
             "done": false
         }"##;
 
-        let res = parse_agent_response(raw).expect("should parse full schema");
+        assert!(matches!(
+            parse_agent_response(raw),
+            Err(ParseError::InvalidPlan)
+        ));
+        let mut v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let tail = v["actions"].as_array_mut().unwrap().split_off(8);
+        let mut res = parse_agent_response(&v.to_string()).unwrap();
+        v["actions"] = serde_json::Value::Array(tail);
+        res.actions
+            .extend(parse_agent_response(&v.to_string()).unwrap().actions);
+
         assert_eq!(res.annotations.len(), 4);
         assert_eq!(res.actions.len(), 11);
         assert!(res.requires_confirmation);
@@ -1198,11 +1176,14 @@ Let me know if you need anything else."#;
             AgentAction::Hotkey { keys } if keys == &vec!["ctrl".to_string(), "z".to_string()]
         ));
         assert!(matches!(res.actions[5], AgentAction::Wait { ms: 151 }));
-        assert!(matches!(res.actions[6], AgentAction::Scroll { dx: 0, dy: -3, .. }));
+        assert!(matches!(
+            res.actions[6],
+            AgentAction::Scroll { dx: 0, dy: -3, .. }
+        ));
     }
 
     #[test]
-    fn test_parse_recovers_truncated_paint_json() {
+    fn test_rejects_truncated_paint_json() {
         let truncated = r#"```json
 {
   "thought": "Draw house in Paint",
@@ -1213,19 +1194,14 @@ Let me know if you need anything else."#;
     { "type": "drag_drop", "from_x": 600, "from_y": 400, "to_x": 600, "to_y": 700 },
     { "type": "drag_drop", "from_x": 600, "from_y": 7"#;
 
-        let res = parse_agent_response(truncated).expect("must recover completed actions from truncated JSON");
-        assert_eq!(res.overlay_text, "Ev çiziliyor...");
-        assert_eq!(res.actions.len(), 2);
-        assert!(matches!(
-            res.actions[1],
-            AgentAction::DragDrop {
-                from_x: 600,
-                from_y: 400,
-                to_x: 600,
-                to_y: 700,
-                ..
-            }
-        ));
+        assert!(parse_agent_response(truncated).is_err());
+        assert!(parse_agent_response(
+            r#"{"actions":[{"type":"click"},{"type":"type_text","text":"example"}]}"#
+        )
+        .is_err());
+        assert!(parse_agent_response("{}").is_err());
+        let nine = [r#"{"type":"wait","ms":1}"#; 9].join(",");
+        assert!(parse_agent_response(&format!(r#"{{"actions":[{nine}]}}"#)).is_err());
     }
 
     #[test]
@@ -1248,11 +1224,25 @@ Let me know if you need anything else."#;
             "done": false
         }"#;
 
-        let res = parse_agent_response(raw).expect("all new v0.2.0 actions must parse");
+        assert!(matches!(
+            parse_agent_response(raw),
+            Err(ParseError::InvalidPlan)
+        ));
+        let mut v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let tail = v["actions"].as_array_mut().unwrap().split_off(8);
+        let mut res = parse_agent_response(&v.to_string()).unwrap();
+        v["actions"] = serde_json::Value::Array(tail);
+        res.actions
+            .extend(parse_agent_response(&v.to_string()).unwrap().actions);
+
         assert_eq!(res.actions.len(), 10);
         assert!(matches!(
             res.actions[0],
-            AgentAction::ClickElement { id: 14, double: true, .. }
+            AgentAction::ClickElement {
+                id: 14,
+                double: true,
+                ..
+            }
         ));
         assert!(matches!(
             &res.actions[1],
@@ -1272,7 +1262,10 @@ Let me know if you need anything else."#;
         ));
         assert!(matches!(
             &res.actions[5],
-            AgentAction::RunShell { timeout_ms: Some(5000), .. }
+            AgentAction::RunShell {
+                timeout_ms: Some(5000),
+                ..
+            }
         ));
         assert!(matches!(
             &res.actions[6],

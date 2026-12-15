@@ -225,6 +225,9 @@ mod tests {
         assert_eq!(*normal.last().unwrap(), end);
         assert_eq!(*fast.last().unwrap(), end);
         assert_eq!(*ultra.last().unwrap(), end);
-        assert_eq!(interpolate_mouse_path(end, end, MouseSpeed::Normal), vec![end]);
+        assert_eq!(
+            interpolate_mouse_path(end, end, MouseSpeed::Normal),
+            vec![end]
+        );
     }
 }

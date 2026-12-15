@@ -1,141 +1,100 @@
-# OpenDive 🌊
+![OpenDive — a floating voice control and an analog clock on a drawing canvas](docs/opendive.svg)
 
-**An open-source, MIT-licensed desktop voice assistant for Windows and macOS — built in Rust + Tauri v2 with full Bring-Your-Own-Key (BYOK) freedom and a minimal floating voice orb inspired by OpenAI Skydive.**
+<p align="center">
+  <a href="README.tr.md"><strong>🇹🇷 Türkçe</strong></a> ·
+  <a href="https://github.com/hasanyahsitr/opendive/releases/latest"><strong>Download</strong></a> ·
+  <a href="docs/release.md">Next release</a> ·
+  <a href="CONTRIBUTING.md">Contribute</a>
+</p>
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-informational)](#download--installation)
-[![Version](https://img.shields.io/badge/Release-v0.4.0-emerald)](#whats-new-in-v040)
-[![Built With](https://img.shields.io/badge/Stack-Rust%20%2B%20Tauri%20v2%20%2B%20React-orange)](#architecture)
+**OpenDive is a voice and text assistant for Windows and macOS.** Ask it to point out the next click, or give it control of the mouse and keyboard. Choose a vision model and bring your own API key, or connect to Ollama.
 
-OpenDive listens to your voice through an always-on-top floating orb, sees your screen cleanly via native OS accessibility + vision models, executes tasks autonomously or guides you step by step, speaks back in human-like neural voices when supported by your API keys, and lets you steer it mid-task just by speaking.
+| 🧭 Guide · default | 🖱️ Autonomous · opt in | ⏹ Stop |
+| --- | --- | --- |
+| Follow hints on your screen. You make the clicks. | OpenDive acts on your request. Review sensitive actions before approving. | Press **Ctrl + Shift + X** on Windows or **⌘ + Shift + X** on Mac. |
 
-No subscriptions. No vendor lock-in. 100% open source — **looking for contributors to help take it further!**
+## Try it in a minute
 
----
+1. **Install** the latest [Windows installer or macOS disk image](https://github.com/hasanyahsitr/opendive/releases). Check the published SHA-256 sum. Community builds may be unsigned. On Mac, allow Screen Recording and Accessibility for desktop control.
+2. **Right-click the floating dots** to open Settings. Choose Gemini, OpenAI, Anthropic or Ollama. Save your key or configure a running local vision model.
+3. **Click the dots** to talk, or **Shift-click** to type in 0.5.0. Grant microphone access only if you want voice input.
 
-## What's New in v0.4.0
+> [!TIP]
+> Start in Guide mode with “Show me where to change the font size.” When you want OpenDive to act, switch to Autonomous in the tray menu.
 
-- **Human-Like Neural TTS (BYOK Smart Routing):** Replaces robotic browser/OS `speechSynthesis` with **Gemini 3.8 Neural TTS** (`gemini-3.8-flash-lite-tts` -> `gemini-3.8-flash-tts` -> `gemini-2.5-flash-preview-tts`) or **OpenAI Neural TTS** (`gpt-4o-mini-tts` -> `tts-1`) using your saved API keys.
-- **Silent Text-Only Fallback When Provider Has No TTS:** If you run **Anthropic Claude** or local **Ollama** without a Gemini or OpenAI key, OpenDive automatically operates in clean text-only mode beneath the orb — zero robotic speech and zero error popups.
-- **Clean Autonomous Desktop (No Blue Overlay Boxes):** Visual overlay boxes, arrows, and highlights render strictly in **Guide Mode**. **Autonomous Mode** keeps your screen completely clear while OpenDive works.
-- **Selectable Neural Voices:** Choose `Auto (Natural)` or pick specific Gemini (`Aoede`, `Kore`, `Puck`, `Zephyr`, `Charon`, `Sulafat`) or OpenAI (`coral`, `nova`, `sage`, `alloy`, `ash`) voices right from System Tray Settings.
-- **Open-Source Community Ready:** Added [CONTRIBUTING.md](CONTRIBUTING.md), issue/PR templates, and an open roadmap for macOS testing, the Phase 2 browser extension, local VLM tuning, and installer signing.
+<details>
+<summary><strong>📷 See the floating dots and Settings · Turkish UI</strong></summary>
 
----
+![📷 See the floating dots and Settings · Turkish UI](docs/settings-tr.png)
 
-## Core Capabilities
+</details>
 
-### 1. Minimal Floating Voice Orb + Adaptive VAD & Live Steering
-- **Pure Voice Orb UI:** Compact draggable pill on screen (`Ctrl+Shift+Space` / `Cmd+Shift+Space`, or `Alt+Shift+Space` fallback) with organic 3-dot morph and voice-reactive waveform halo.
-- **Live Mid-Flight Steering (Barge-In):** Speak while OpenDive is working to interrupt and redirect the active plan immediately without touching the mouse.
-- **System Tray Control:** Switch Autonomous/Guide mode, Fastest/Balanced model latency, Voice Replies, Hands-Free Steering, Custom Instructions, and BYOK keys from the tray menu.
+## 🌊 What’s new in 0.5.0
 
-### 2. High-Speed Rust Perception & Action Engine
-- **Fast Screen Scaling + Set-of-Mark (SoM):** Scales screenshots cleanly in Rust (JPEG/WebP), annotates clickable UI elements internally on the vision frame for higher precision, and detects subtle UI state changes across steps.
-- **Hybrid UI Tree:** Windows UI Automation (bounded with a `400ms` hard timeout so apps never stall OpenDive) and macOS `AXUIElement` Accessibility Tree.
-- **Native OS Tools + GUI Actions:** Combines pixel/element control (`click_element`, `click`, `drag_path`, `type_text`, `hotkey`, `scroll`) with fast native actions (`open_url`, `launch_app`, `run_shell`, `system_query`, `focus_window`, `switch_monitor`, `manage_window`, `system_control`, `clipboard_read`, `clipboard_write`).
+| Try saying | What happens |
+| --- | --- |
+| **“Open YouTube”** | Checks visible window titles first. Repeated requests for the same target share a launch record. |
+| **“Open Paint”** | Reuses a matching window. A known app can learn how long it usually takes to appear on your device. |
+| **“Draw a numbered clock showing 10:10”** | In Windows Paint, start with a blank canvas and the pencil selected. Review the drawing action. OpenDive calculates the face, numbers and hands locally. Experimental. |
 
-### 3. Security, Privacy & Emergency Stop
-- **OS Keyring Storage:** Raw API keys live strictly inside Windows Credential Manager / macOS Keychain via Rust (`SecretStore`) — frontend windows receive only masked hints (`AIza••••9999`).
-- **Default-Deny Safety Policy:** Blocks unapproved dangerous commands/hotkeys, validates remote provider URLs for HTTPS, restricts WebSocket bridge origin + uses constant-time token auth (`ws://127.0.0.1:47821`), and enforces strict Tauri CSP + per-window capabilities.
-- **Triple Emergency Abort:** Double-tap `Esc`, press `Ctrl+Shift+X` / `Cmd+Shift+X`, or click the crimson Stop button on the orb to halt instantly and release all held keys/mouse buttons.
+🎬 **[Share one Short with Chrome or Edge](extension/README.md)** · Optional extension. Send the current clip link, player time and visible captions for up to two minutes. Switch tabs or click **Stop sharing** to end the session.
 
----
+**What counts as an open page?** A browser title can identify a visible YouTube page. Hidden tabs and the identity of a specific Short need additional evidence. Supply the video link when several clips could match. Screen observations alone cannot establish what the full video sounds like.
 
-## BYOK Provider & Voice Matrix
+[Read the release notes and test scope →](docs/release.md)
 
-| Provider | Vision Agent | Speech-to-Text (STT) | Neural Voice Reply (TTS) | Storage |
-| :--- | :--- | :--- | :--- | :--- |
-| **Gemini** (`gemini-2.5-flash`, `gemini-3.8-flash`, `gemini-2.5-pro`) | Supported | Built-in Gemini Audio | **Gemini 3.8 Flash-Lite TTS** (`Aoede`, `Kore`, `Puck`, `Zephyr`, `Charon`, `Sulafat`) | OS Keychain / Credential Manager |
-| **OpenAI** (`gpt-4.1-mini`, `gpt-4o`, `gpt-4.1`) | Supported | Whisper API | **OpenAI Neural TTS** (`gpt-4o-mini-tts` / `coral`, `nova`, `sage`, `alloy`, `ash`) | OS Keychain / Credential Manager |
-| **Anthropic** (`claude-sonnet-4-5`, `claude-3-7-sonnet-latest`) | Supported | Web Speech (or uses saved Gemini/OpenAI key) | **Clean Text-Only Mode** *(or Gemini/OpenAI TTS if saved)* | OS Keychain / Credential Manager |
-| **Ollama** (`qwen2.5vl:7b`, `llama3.2-vision:11b`) | Local VLM | Web Speech (or uses saved Gemini/OpenAI key) | **Clean Text-Only Mode** *(or Gemini/OpenAI TTS if saved)* | Local `127.0.0.1` endpoint |
+<details>
+<summary><strong>⌨️ Controls and voice options</strong></summary>
 
----
+| Action | Windows | macOS |
+| --- | --- | --- |
+| Toggle voice | Ctrl + Shift + Space | ⌘ + Shift + Space |
+| Type a command | Shift-click the dots | Shift-click the dots |
+| Emergency stop | Ctrl + Shift + X | ⌘ + Shift + X |
+| Settings | Right-click the dots | Right-click the dots |
 
-## OpenDive vs. OpenAI Skydive
+If the voice shortcut is taken, try Alt + Shift + Space or the tray menu. Text only disables voice input and speech synthesis. Automatic voice may use a saved Gemini or OpenAI key even when another provider handles vision. Web Speech may use a remote service.
 
-| Feature | OpenDive (`v0.4.0`) | Skydive-Style Assistants |
-| :--- | :--- | :--- |
-| **License** | **100% Open Source (MIT)** | Closed / Subscription-bound |
-| **Providers (BYOK)** | Gemini, OpenAI, Claude, Local Ollama | Single ecosystem |
-| **Platforms** | Windows + macOS (Apple Silicon & Intel) | Platform-restricted |
-| **Natural Voice TTS** | BYOK Neural TTS + silent text-only fallback | Hosted service only |
-| **Overlay Privacy** | Zero boxes in Autonomous Mode; visuals only in Guide Mode | Always-on HUD |
-| **Safety Guardrails** | Rust policy engine + OS keyring + double-Esc kill switch | Cloud policy only |
+</details>
 
----
+<details>
+<summary><strong>🔐 What leaves my computer?</strong></summary>
 
-## Download & Installation
+The selected vision service receives screenshots, prompts, recent context and interface text. Approved tool results may also reach the model. Partial text masking cannot hide sensitive pixels. Close private windows first. Cloud providers may charge for usage.
 
-Grab the latest installers directly from [GitHub Releases](https://github.com/hasanyahsitr/opendive/releases):
+For local inference, use a local Ollama endpoint (default `http://127.0.0.1:11434/v1`), a downloaded vision model and **Text only**. Opening websites or running approved tools may still access the network.
 
-- **Windows:** `OpenDive_x.y.z_x64-setup.exe` or `OpenDive_x.y.z_x64_en-US.msi`
-- **macOS (Universal — Apple Silicon + Intel):** `OpenDive_x.y.z_universal.dmg`
+Keys use the OS keyring. Launch learning is enabled by default. It saves built-in app/site categories, timing estimates and counts in `learning-v1.json`. Turn it off in Settings or clear the data with **Reset memory**. It cannot grant permissions or change model weights. Settings also shows timings for the last 20 steps in memory.
 
-> [!NOTE]
-> Community releases are currently unsigned. On Windows SmartScreen, choose **More info -> Run anyway**. On macOS, open via **Right-click -> Open** (or `xattr -cr /Applications/OpenDive.app`) and grant **Screen Recording**, **Accessibility**, and **Microphone** permissions in System Settings.
+</details>
 
-### Quick Start
-1. Launch **OpenDive**. An icon appears in your system tray / menu bar and the minimal orb floats on screen.
-2. Right-click the tray icon -> **Settings** (or right-click the orb).
-3. Select your LLM provider and save your local API key (or configure local Ollama).
-4. Click the orb or press `Ctrl+Shift+Space` / `Cmd+Shift+Space` and speak!
+<details>
+<summary><strong>🛠 Build, test and explore the code</strong></summary>
+<a id="development"></a>
 
----
+Install [Tauri v2 prerequisites](https://v2.tauri.app/start/prerequisites/), Node.js 22+ and stable Rust.
 
-## Architecture
-
-```text
-src-tauri/src/
-├── lib.rs            # Tray menu, global hotkeys, window permissions, IPC commands
-├── agent.rs          # Vision + OS tool agent loop, barge-in coordinator, SoM hints
-├── providers.rs      # Gemini 3.8/2.5, OpenAI, Anthropic, Ollama + Neural TTS/STT
-├── capture.rs        # High-speed screen capture, scaling, Set-of-Mark badges
-├── ui_tree/          # Windows UI Automation (400ms timeout) & macOS AXUIElement
-├── system_tools.rs   # Cross-platform queries, launch_app, window & clipboard ops
-├── input.rs          # Safe enigo wrapper with cancellable typing & release guards
-├── safety.rs         # Default-deny policy engine + confirmation triggers
-├── settings.rs       # Keyring SecretStore + masked PublicSettings DTO
-└── ws_bridge.rs      # Hardened localhost WS server (127.0.0.1:47821) for Phase 2
+```sh
+npm ci
+npm run tauri dev
 ```
 
----
-
-## Local Development & Testing
-
-```bash
-# Install frontend dependencies
-npm ci
-
-# Run desktop app in development mode (Windows / macOS)
-npm run tauri dev
-
-# Verify TypeScript & Vite bundle
-npx tsc --noEmit && npm run build
-
-# Verify Rust backend & unit tests (zero warnings)
+```sh
+node --test tests/shorts.test.mjs
+npm run typecheck
+npm run build
 cd src-tauri
-cargo check
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
----
+For browser UI checks, run `npm run dev`, then `python tests/ui_smoke.py` in another terminal with Python Playwright and Chromium installed.
 
-## Community Roadmap & Help Wanted
+[Task loop](src-tauri/src/agent.rs) · [Window reuse](src-tauri/src/launch.rs) · [Clock geometry](src-tauri/src/clock.rs) · [Action policy](src-tauri/src/safety.rs) · [Providers](src-tauri/src/providers.rs)
 
-OpenDive is built in public so developers can extend what comes next. Contributions and PRs are especially welcome for:
+Linux is useful for development and automated checks. Desktop automation coverage varies by OS. See [open validation work](docs/release.md) before testing on a real desktop.
 
-- [ ] **macOS Live QA:** Real-device testing on Apple Silicon & Intel for `AXUIElement`, Retina HiDPI multi-monitor coordinates, and audio capture.
-- [ ] **Phase 2 Chrome/Edge Turbo Extension:** Companion MV3 browser extension connecting to `ws://127.0.0.1:47821` with `x-opendive-token` for direct DOM reading & ultra-fast browser actions.
-- [ ] **Local VLM Calibration:** Tighter JSON prompt templates and vision benchmarks for Ollama (`Qwen2.5-VL`, `Qwen3-VL`, `Llama 3.2 Vision`).
-- [ ] **Multi-Monitor Edge Cases:** Mixed Windows DPI scaling validation across 3+ screens.
-- [ ] **Signed Releases:** Windows Authenticode & Apple Developer ID / notarization automation in [release.yml](.github/workflows/release.yml).
+</details>
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) to get started!
-
----
-
-## License
-
-Released under the [MIT License](LICENSE).
+[MIT license](LICENSE) · [Report an issue](https://github.com/hasanyahsitr/opendive/issues) · [Contributing](CONTRIBUTING.md)

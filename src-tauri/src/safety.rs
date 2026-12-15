@@ -110,15 +110,7 @@ const SENSITIVE_WINDOW_TITLES: &[&str] = &[
 ];
 
 const SAFE_SEARCH_HINTS: &[&str] = &[
-    "search",
-    "find",
-    "filter",
-    "address",
-    "url",
-    "ara",
-    "arama",
-    "filtre",
-    "adres",
+    "search", "find", "filter", "address", "url", "ara", "arama", "filtre", "adres",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -408,14 +400,14 @@ pub fn evaluate_safety(
             AgentAction::TypeText { text, submit } => {
                 scan_text_for_risks(text, &mut matched);
                 scan_for_shell_commands(text, &mut reasons, &mut matched);
-                if *submit && focus_changed_in_batch {
-                    if !is_safe_search_context(last_click_label, last_click_coords, ui_elements) {
-                        matched.insert("unverified_submit".to_string());
-                        reasons.push(
-                            "Submitting text after UI state change requires confirmation"
-                                .to_string(),
-                        );
-                    }
+                if *submit
+                    && focus_changed_in_batch
+                    && !is_safe_search_context(last_click_label, last_click_coords, ui_elements)
+                {
+                    matched.insert("unverified_submit".to_string());
+                    reasons.push(
+                        "Submitting text after UI state change requires confirmation".to_string(),
+                    );
                 }
             }
             AgentAction::Hotkey { keys } => {
@@ -424,17 +416,15 @@ pub fn evaluate_safety(
                     matched.insert(tag);
                 }
                 if focus_changed_in_batch
-                    && keys.iter().any(|k| {
-                        matches!(parse_canonical_key(k), Ok(CanonicalKey::Return))
-                    })
+                    && keys
+                        .iter()
+                        .any(|k| matches!(parse_canonical_key(k), Ok(CanonicalKey::Return)))
+                    && !is_safe_search_context(last_click_label, last_click_coords, ui_elements)
                 {
-                    if !is_safe_search_context(last_click_label, last_click_coords, ui_elements) {
-                        matched.insert("unverified_submit".to_string());
-                        reasons.push(
-                            "Pressing Enter after UI state change requires confirmation"
-                                .to_string(),
-                        );
-                    }
+                    matched.insert("unverified_submit".to_string());
+                    reasons.push(
+                        "Pressing Enter after UI state change requires confirmation".to_string(),
+                    );
                 }
                 focus_changed_in_batch = true;
             }
@@ -477,6 +467,10 @@ pub fn evaluate_safety(
                     scan_text_for_risks(&el.name, &mut matched);
                 }
             }
+            AgentAction::DrawClock { .. } => reasons.push(
+                "Paint · 1–12 · Confirm blank canvas and pencil / Boş tuval ve kalemi doğrulayın"
+                    .into(),
+            ),
             AgentAction::RunShell { command, .. } => {
                 let _ = command;
                 matched.insert("run_shell".to_string());
@@ -489,15 +483,20 @@ pub fn evaluate_safety(
                     reasons.push(format!("Closing window \"{label}\" requires confirmation"));
                 }
             }
+            AgentAction::SystemQuery { .. }
+            | AgentAction::SystemControl { .. }
+            | AgentAction::ClipboardRead
+            | AgentAction::ClipboardWrite { .. } => {
+                reasons.push(format!(
+                    "Permission required: {}",
+                    action.action_type_name()
+                ));
+            }
             AgentAction::Move { .. }
             | AgentAction::Scroll { .. }
             | AgentAction::Wait { .. }
             | AgentAction::SwitchMonitor { .. }
             | AgentAction::FocusWindow { .. }
-            | AgentAction::SystemQuery { .. }
-            | AgentAction::SystemControl { .. }
-            | AgentAction::ClipboardRead
-            | AgentAction::ClipboardWrite { .. }
             | AgentAction::SetOverlayStyle { .. } => {}
         }
     }
@@ -546,8 +545,24 @@ mod tests {
     }
 
     #[test]
+    fn file_and_clipboard_access_require_explicit_permission() {
+        for action in [
+            AgentAction::ClipboardRead,
+            AgentAction::SystemQuery {
+                kind: "read_file".into(),
+                arg: Some("demo".into()),
+            },
+        ] {
+            let mut r = base_response();
+            r.actions.push(action);
+            assert!(evaluate_safety(&r, &[], "Desktop").blocked);
+        }
+    }
+    #[test]
     fn test_triggers_on_risky_keywords_and_ask_confirm() {
-        for kw in ["send", "delete", "remove", "pay", "purchase", "submit", "format"] {
+        for kw in [
+            "send", "delete", "remove", "pay", "purchase", "submit", "format",
+        ] {
             let mut resp = base_response();
             resp.actions.push(AgentAction::Click {
                 x: 500,
@@ -784,7 +799,12 @@ mod tests {
             );
         }
 
-        for unsafe_app in ["cmd.exe /c whoami", "powershell", "paint && calc", "../cmd.exe"] {
+        for unsafe_app in [
+            "cmd.exe /c whoami",
+            "powershell",
+            "paint && calc",
+            "../cmd.exe",
+        ] {
             let mut bad_resp = base_response();
             bad_resp.actions.push(AgentAction::LaunchApp {
                 app: unsafe_app.to_string(),

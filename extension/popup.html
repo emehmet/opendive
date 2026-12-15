@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <title>OpenDive</title>
+  <style>
+    body {
+      width: 278px;
+      margin: 18px;
+      background: #09172a;
+      color: #d9e6fc;
+      font: 14px/1.5 system-ui;
+    }
+    h1 {
+      font-size: 18px;
+      color: #82efdf;
+    }
+    input,
+    button {
+      font: inherit;
+      box-sizing: border-box;
+      width: 100%;
+      padding: 7px;
+      border: none;
+      border-radius: 7px;
+      margin: 5px 0;
+    }
+    button {
+      background: #82efdf;
+      color: #09172a;
+      cursor: pointer;
+    }
+    #stop {
+      background: #243553;
+      color: white;
+    }
+  </style>
+  <h1>OpenDive · YouTube Shorts</h1>
+  <p>
+    Share this Short’s link, title, player time and visible captions with
+    OpenDive for up to 2 minutes. Your selected model can receive these details.
+  </p>
+  <label
+    >Session token from Settings<input
+      id="token"
+      autocomplete="off"
+      type="password"
+      maxlength="64"
+  /></label>
+  <label
+    >Local port from Settings<input
+      id="port"
+      type="number"
+      min="1024"
+      max="65535"
+      value="47821"
+  /></label>
+  <button id="share">Share this Short</button>
+  <button id="stop">Stop sharing</button>
+  <output id="status" role="status"></output>
+  <script src="popup.js"></script>
+</html>

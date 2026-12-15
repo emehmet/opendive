@@ -1,0 +1,602 @@
+//! One launch per target and task, including requests arriving through voice shortcuts.
+//! Only timing samples for built-in application categories are persisted.
+use crate::{
+    platform_win::{self, WindowInfo},
+    schema::AgentAction,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Target {
+    key: String,
+    value: String,
+    web: bool,
+    shared: Option<crate::ws_bridge::DomSnapshot>,
+    labels: &'static [&'static str],
+}
+
+impl Target {
+    pub fn from_action(action: &AgentAction) -> Result<Option<Self>, String> {
+        match action {
+            AgentAction::LaunchApp { app } => {
+                let value = platform_win::validate_safe_app_name(app)?;
+                let name = value.trim().to_lowercase();
+                if matches!(name.as_str(), "youtube" | "youtube.com" | "www.youtube.com") {
+                    return Self::from_action(&AgentAction::OpenUrl {
+                        url: "https://www.youtube.com/".into(),
+                    });
+                }
+                let (alias, labels): (&str, &[&str]) = match name.trim_end_matches(".exe") {
+                    "paint" | "painti" | "mspaint" | "boya" => ("paint", &["paint", "mspaint"]),
+                    "chrome" | "google chrome" | "krom" | "chrom" => {
+                        ("chrome", &["google chrome", "chrome"])
+                    }
+                    "msedge" | "microsoft edge" | "edge" => ("edge", &["microsoft edge"]),
+                    "notepad" | "not defteri" => ("notepad", &["notepad", "not defteri"]),
+                    "calc" | "calculator" | "hesap makinesi" => {
+                        ("calc", &["calculator", "hesap makinesi"])
+                    }
+                    "vscode" | "code" | "visual studio code" | "vs code" => {
+                        ("vscode", &["visual studio code"])
+                    }
+                    "firefox" | "mozilla firefox" => ("firefox", &["mozilla firefox", "firefox"]),
+                    "winword" | "word" | "microsoft word" => ("word", &["word", "microsoft word"]),
+                    "excel" | "microsoft excel" => ("excel", &["excel", "microsoft excel"]),
+                    "powerpoint" | "powerpnt" | "microsoft powerpoint" => {
+                        ("powerpoint", &["powerpoint", "microsoft powerpoint"])
+                    }
+                    "explorer" | "file explorer" | "dosya gezgini" | "finder" => {
+                        ("explorer", &["file explorer", "dosya gezgini", "finder"])
+                    }
+                    "teams" | "microsoft teams" => ("teams", &["microsoft teams"]),
+                    "settings" | "ayarlar" => ("settings", &["settings", "ayarlar"]),
+                    "control panel" | "control" | "denetim masası" => {
+                        ("control", &["control panel", "denetim masası"])
+                    }
+                    "spotify" => ("spotify", &["spotify"]),
+                    other => (other, &[]),
+                };
+                Ok(Some(Self {
+                    key: format!("app:{alias}"),
+                    web: false,
+                    shared: None,
+                    value,
+                    labels,
+                }))
+            }
+            AgentAction::OpenUrl { url } => {
+                let value = platform_win::validate_safe_open_url(url)?;
+                let u = url::Url::parse(&value).map_err(|e| e.to_string())?;
+                let raw_host = u.host_str().unwrap_or_default();
+                let host = raw_host.strip_prefix("www.").unwrap_or(raw_host);
+                let home = u.path() == "/"
+                    && u.query().is_none()
+                    && u.fragment().is_none()
+                    && u.port().is_none();
+                let (key, labels): (String, &[&str]) = match (host, home) {
+                    ("youtube.com" | "m.youtube.com", true) => {
+                        ("site:youtube".into(), &["youtube"])
+                    }
+                    ("mail.google.com", true) => ("site:gmail".into(), &["gmail"]),
+                    ("github.com", true) => ("site:github".into(), &["github"]),
+                    ("youtube.com" | "m.youtube.com", false)
+                        if u.port().is_none() && u.path().starts_with("/shorts/") =>
+                    {
+                        let id = u.path().trim_end_matches('/');
+                        (format!("short:{id}"), &[])
+                    }
+                    _ => (value.clone(), &[]),
+                };
+                Ok(Some(Self {
+                    key,
+                    web: true,
+                    shared: None,
+                    value,
+                    labels,
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+    pub fn bind(&mut self, snapshot: Option<crate::ws_bridge::DomSnapshot>) {
+        if !self.key.starts_with("short:") {
+            return;
+        }
+        self.shared = snapshot.filter(|snap| {
+            Self::from_action(&AgentAction::OpenUrl {
+                url: snap.url.clone(),
+            })
+            .ok()
+            .flatten()
+            .is_some_and(|other| other.key == self.key)
+        });
+    }
+    fn matches(&self, title: &str) -> bool {
+        if let Some(page) = &self.shared {
+            return page.matches(title);
+        }
+
+        let title = title.trim().to_lowercase();
+        let mut parts = title.rsplit(" - ");
+        let app = parts.next().unwrap_or_default();
+        if self.web {
+            if ![
+                "google chrome",
+                "microsoft edge",
+                "mozilla firefox",
+                "brave",
+                "chrome",
+            ]
+            .iter()
+            .any(|browser| {
+                app == *browser
+                    || title.ends_with(&format!("— {browser}"))
+                    || title.ends_with(&format!("– {browser}"))
+                    || title.ends_with(&format!("and {browser}"))
+            }) {
+                return false;
+            }
+            let mut site = title.split(" — ").next().unwrap_or("").split(" - ");
+            return site.any(|v| {
+                let v = v
+                    .split_once(") ")
+                    .filter(|(n, _)| {
+                        n.strip_prefix('(')
+                            .is_some_and(|p| p.bytes().all(|c| c.is_ascii_digit()))
+                    })
+                    .map_or(v, |(_, title)| title);
+                self.labels.contains(&v)
+            });
+        }
+        self.labels.contains(&app) || (self.labels.is_empty() && title == self.value.to_lowercase())
+    }
+}
+#[derive(Default, Serialize, Deserialize, Debug)]
+struct Sample {
+    successes: u32,
+    latency_ms: u64,
+    misses: u8,
+}
+impl Sample {
+    fn observe(&mut self, ms: Option<u64>) {
+        if let Some(ms) = ms {
+            let ms = ms.clamp(1, 5000);
+            self.latency_ms = if self.successes == 0 {
+                ms
+            } else {
+                (self.latency_ms.min(5000) * 3 + ms) / 4
+            };
+            self.successes = self.successes.saturating_add(1);
+            self.misses = 0;
+        } else {
+            self.misses = self.misses.saturating_add(1);
+            if self.misses >= 2 {
+                *self = Self::default();
+            }
+        }
+    }
+    fn budget(&self) -> u64 {
+        if self.successes >= 3 && self.misses == 0 {
+            self.latency_ms.saturating_mul(2).clamp(600, 5000)
+        } else {
+            2500
+        }
+    }
+}
+
+pub struct Launches {
+    path: PathBuf,
+    samples: HashMap<String, Sample>,
+    recent: HashMap<String, Instant>,
+    task: u64,
+    seen: HashSet<String>,
+}
+impl Launches {
+    pub fn new(path: PathBuf) -> Self {
+        let samples = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        Self {
+            path,
+            samples,
+            recent: HashMap::new(),
+            task: 0,
+            seen: HashSet::new(),
+        }
+    }
+    pub fn reset(&mut self) -> Result<(), String> {
+        if let Err(e) = std::fs::remove_file(&self.path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e.to_string());
+            }
+        }
+        self.samples.clear();
+        self.recent.clear();
+        Ok(())
+    }
+    pub fn summary(&self) -> Vec<String> {
+        let mut v = self
+            .samples
+            .iter()
+            .map(|(k, s)| {
+                format!(
+                    "{k} · {} ✓ · {} ms · {} ms",
+                    s.successes,
+                    s.latency_ms,
+                    s.budget()
+                )
+            })
+            .collect::<Vec<_>>();
+        v.sort();
+        v
+    }
+    fn begin(&mut self, run: u64) {
+        if self.task != run {
+            self.task = run;
+            self.seen.clear();
+        }
+    }
+    fn reserve(&mut self, run: u64, target: &Target) -> bool {
+        self.begin(run);
+        self.recent
+            .retain(|_, t| t.elapsed() < Duration::from_secs(15));
+        if !self.seen.insert(target.key.clone()) || self.recent.contains_key(&target.key) {
+            return false;
+        }
+        self.recent.insert(target.key.clone(), Instant::now());
+        true
+    }
+    fn observe(&mut self, target: &Target, ms: Option<u64>) {
+        if target.labels.is_empty() {
+            return;
+        }
+        self.samples
+            .entry(target.key.clone())
+            .or_default()
+            .observe(ms);
+        if let Ok(bytes) = serde_json::to_vec(&self.samples) {
+            if let Err(err) = crate::settings::write_private(&self.path, &bytes) {
+                tracing::warn!("Learning save failed: {err}");
+            }
+        }
+    }
+    pub async fn ensure(
+        &mut self,
+        run: u64,
+        t: Target,
+        cancel: &CancellationToken,
+        learn: bool,
+    ) -> Result<Outcome, String> {
+        let desktop = Native {
+            monitors: tokio::task::spawn_blocking(crate::capture::list_monitors)
+                .await
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default()
+                .into(),
+        };
+        self.ensure_with(run, t, cancel, learn, &desktop).await
+    }
+
+    async fn ensure_with(
+        &mut self,
+        run: u64,
+        t: Target,
+        cancel: &CancellationToken,
+        learn: bool,
+        desktop: &impl Desktop,
+    ) -> Result<Outcome, String> {
+        if cancel.is_cancelled() {
+            return Err("Cancelled".into());
+        }
+        let visible = desktop.windows().await?;
+        if cancel.is_cancelled() {
+            return Err("Cancelled".into());
+        }
+        self.begin(run);
+        if let Some(found) = select(&t, &visible) {
+            self.seen.insert(t.key.clone());
+            return ready(desktop, &t, found, cancel).await;
+        }
+        if !self.reserve(run, &t) {
+            return Ok(Outcome::Duplicate);
+        }
+        let start = Instant::now();
+        if let Err(e) = desktop.launch(&t, cancel).await {
+            self.recent.remove(&t.key);
+            return Err(e);
+        }
+        let limit = if learn {
+            self.samples.get(&t.key).map(Sample::budget).unwrap_or(2500)
+        } else {
+            2500
+        };
+        if desktop.can_observe() && !t.labels.is_empty() {
+            while start.elapsed() < Duration::from_millis(limit) {
+                tokio::select! {_=cancel.cancelled()=>return Err("Cancelled".into()),_=tokio::time::sleep(Duration::from_millis(60))=>{}}
+                let visible = desktop.windows().await?;
+                if let Some(win) = select(&t, &visible).filter(|w| !w.minimized) {
+                    let result = ready(desktop, &t, win, cancel).await?;
+                    if learn {
+                        self.observe(&t, Some(start.elapsed().as_millis() as u64));
+                    }
+                    return Ok(result);
+                }
+            }
+            if learn {
+                self.observe(&t, None);
+            }
+        }
+        Ok(Outcome::Requested)
+    }
+}
+fn select<'a>(t: &Target, windows: &'a [WindowInfo]) -> Option<&'a WindowInfo> {
+    windows
+        .iter()
+        .filter(|w| t.matches(&w.title))
+        .min_by_key(|w| (!w.is_foreground, w.minimized))
+}
+
+async fn ready(
+    desktop: &impl Desktop,
+    t: &Target,
+    win: &WindowInfo,
+    cancel: &CancellationToken,
+) -> Result<Outcome, String> {
+    if cancel.is_cancelled() {
+        return Err("Cancelled".into());
+    }
+    if win.is_foreground && !win.minimized {
+        return Ok(Outcome::Ready(win.monitor_index));
+    }
+    let focused = desktop.focus(win, cancel).await?;
+    if !focused.is_foreground
+        || !t.matches(&focused.title)
+        || (win.process_id != 0
+            && (win.hwnd != focused.hwnd || win.process_id != focused.process_id))
+    {
+        return Err("Target changed".into());
+    }
+    Ok(Outcome::Ready(focused.monitor_index))
+}
+
+trait Desktop {
+    fn can_observe(&self) -> bool;
+    async fn windows(&self) -> Result<Vec<WindowInfo>, String>;
+    async fn focus(
+        &self,
+        win: &WindowInfo,
+        cancel: &CancellationToken,
+    ) -> Result<WindowInfo, String>;
+    async fn launch(&self, t: &Target, cancel: &CancellationToken) -> Result<(), String>;
+}
+struct Native {
+    monitors: std::sync::Arc<[crate::capture::MonitorInfo]>,
+}
+impl Desktop for Native {
+    fn can_observe(&self) -> bool {
+        cfg!(any(target_os = "windows", target_os = "macos"))
+    }
+    async fn windows(&self) -> Result<Vec<WindowInfo>, String> {
+        let monitors = self.monitors.clone();
+        tokio::task::spawn_blocking(move || platform_win::list_visible_windows(&monitors))
+            .await
+            .map_err(|e| e.to_string())
+    }
+    async fn focus(
+        &self,
+        win: &WindowInfo,
+        cancel: &CancellationToken,
+    ) -> Result<WindowInfo, String> {
+        let title = win.title.clone();
+        let token = cancel.clone();
+        let monitors = self.monitors.clone();
+        tokio::task::spawn_blocking(move || {
+            if token.is_cancelled() {
+                return Err("Cancelled".into());
+            }
+            platform_win::focus_window_by_title(&title, &monitors)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    async fn launch(&self, t: &Target, cancel: &CancellationToken) -> Result<(), String> {
+        let token = cancel.clone();
+        let value = t.value.clone();
+        let web = t.web;
+        tokio::task::spawn_blocking(move || {
+            if token.is_cancelled() {
+                return Err("Cancelled".into());
+            }
+            if web {
+                platform_win::open_url_native(&value)
+            } else {
+                platform_win::launch_app_native(&value)
+            }
+            .map(|_| ())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+}
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    Ready(Option<usize>),
+    Requested,
+    Duplicate,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn app(name: &str) -> Target {
+        Target::from_action(&AgentAction::LaunchApp { app: name.into() })
+            .unwrap()
+            .unwrap()
+    }
+    fn site(url: &str) -> Target {
+        Target::from_action(&AgentAction::OpenUrl { url: url.into() })
+            .unwrap()
+            .unwrap()
+    }
+    #[test]
+    fn seven_youtube_and_three_paint_requests_only_reserve_once_each() {
+        let mut l = Launches::new(PathBuf::new());
+        let mut dispatched = 0;
+        for url in [
+            "https://www.youtube.com",
+            "https://youtube.com/",
+            "https://m.youtube.com",
+            "https://youtube.com",
+            "https://www.youtube.com/",
+            "https://youtube.com",
+            "https://youtube.com",
+        ] {
+            dispatched += usize::from(l.reserve(1, &site(url)));
+        }
+        assert_eq!(dispatched, 1);
+        assert!(!l.reserve(1, &app("YouTube")));
+        for name in ["Paint", "mspaint.exe", "boya"] {
+            dispatched += usize::from(l.reserve(1, &app(name)));
+        }
+        assert_eq!(dispatched, 2);
+        l.recent.clear();
+        assert!(!l.reserve(1, &app("paint")));
+        assert!(l.reserve(2, &app("paint")));
+        assert!(!l.reserve(3, &app("mspaint")));
+        assert!(l.reserve(3, &site("https://youtube.com/shorts/AbC")));
+        assert!(l.reserve(3, &site("https://youtube.com/shorts/abc")));
+    }
+    #[derive(Default)]
+    struct Simulated {
+        opened: std::cell::Cell<usize>,
+        polls: std::cell::Cell<usize>,
+        delay: usize,
+        title: &'static str,
+    }
+    impl Desktop for Simulated {
+        fn can_observe(&self) -> bool {
+            true
+        }
+        async fn windows(&self) -> Result<Vec<WindowInfo>, String> {
+            self.polls.set(self.polls.get() + 1);
+            let found = self.polls.get() > self.delay;
+            Ok(vec![WindowInfo {
+                hwnd: 1,
+                process_id: 2,
+                title: if found {
+                    self.title
+                } else {
+                    "Unrelated window"
+                }
+                .to_owned(),
+                left: 0,
+                top: 0,
+                width: 800,
+                height: 600,
+                monitor_index: Some(1),
+                is_foreground: !found,
+                minimized: false,
+            }])
+        }
+        async fn focus(&self, w: &WindowInfo, _: &CancellationToken) -> Result<WindowInfo, String> {
+            assert_eq!(w.title, self.title);
+            Ok(WindowInfo {
+                is_foreground: true,
+                ..w.clone()
+            })
+        }
+        async fn launch(&self, _: &Target, _: &CancellationToken) -> Result<(), String> {
+            self.opened.set(self.opened.get() + 1);
+            Ok(())
+        }
+    }
+    #[tokio::test]
+    async fn existing_or_slow_window_is_reused_across_tool_invocations() {
+        for delay in [0, 2] {
+            for (target, title, n) in [
+                (app("mspaint"), "Adsız - Paint", 3),
+                (
+                    site("https://www.youtube.com"),
+                    "(2) YouTube - Google Chrome",
+                    7,
+                ),
+            ] {
+                let mut launches = Launches::new(PathBuf::new());
+                let desktop = Simulated {
+                    title,
+                    delay,
+                    ..Default::default()
+                };
+                let token = CancellationToken::new();
+                for _ in 0..n {
+                    assert_eq!(
+                        launches
+                            .ensure_with(7, target.clone(), &token, false, &desktop)
+                            .await
+                            .unwrap(),
+                        Outcome::Ready(Some(1))
+                    );
+                }
+                assert_eq!(desktop.opened.get(), usize::from(delay != 0));
+                assert!(launches.samples.is_empty());
+                launches.recent.clear();
+                assert!(!launches.reserve(7, &target));
+                token.cancel();
+                assert!(launches
+                    .ensure_with(8, target, &token, false, &desktop)
+                    .await
+                    .is_err());
+            }
+        }
+    }
+    #[test]
+    fn titles_are_target_specific() {
+        let mut short = site("https://youtube.com/shorts/AbC12345678");
+        let snap = crate::ws_bridge::DomSnapshot {
+            title: "Same title - YouTube".into(),
+            url: "https://www.youtube.com/shorts/AbC12345678".into(),
+            elements: vec![],
+        };
+        let title = "Same title - YouTube - Google Chrome";
+        let mut other = site("https://youtube.com/shorts/DifferentID");
+        other.bind(Some(snap.clone()));
+        assert!(!other.matches(title));
+        short.bind(Some(snap));
+        assert!(short.matches(title));
+        assert!(!short.matches("Another title - YouTube - Google Chrome"));
+        assert_eq!(
+            site("https://www.youtube.com/shorts/AbC?si=123").key,
+            site("https://youtube.com/shorts/AbC").key
+        );
+        assert!(app("paint").matches("Adsız - Paint"));
+        assert!(!app("paint").matches("Paint tutorial - YouTube - Google Chrome"));
+        assert!(site("https://youtube.com").matches("Short - YouTube - Google Chrome"));
+        assert!(!site("https://youtube.com/shorts/ab").matches("Short - YouTube - Google Chrome"));
+    }
+    #[test]
+    fn learning_survives_restart_and_forgets_after_misses() {
+        let dir = std::env::temp_dir().join(format!("od-learn-{}", std::process::id()));
+        let path = dir.join("learning.json");
+        let mut l = Launches::new(path.clone());
+        for _ in 0..3 {
+            l.observe(&app("paint"), Some(210));
+        }
+        l.observe(&site("https://example.org/private"), Some(10));
+        let mut l = Launches::new(path.clone());
+        assert_eq!(l.samples.len(), 1);
+        assert_eq!(l.samples["app:paint"].budget(), 600);
+        for _ in 0..2 {
+            l.observe(&app("paint"), None);
+        }
+        assert_eq!(l.samples["app:paint"].budget(), 2500);
+        l.reset().unwrap();
+        assert!(!path.exists());
+    }
+}

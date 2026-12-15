@@ -41,23 +41,43 @@ pub fn point_in_bounds(cx: i32, cy: i32, bounds: &MonitorBounds) -> bool {
 /// before UI strings are included in model prompts.
 pub fn redact_sensitive_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len().min(96));
-    for word in input.split_whitespace() {
+    let mut words = input.split_whitespace().peekable();
+    while let Some(word) = words.next() {
         if !out.is_empty() {
             out.push(' ');
         }
         let lower = word.to_ascii_lowercase();
+        if matches!(lower.as_str(), "bearer" | "bearer:") {
+            words.next();
+        }
         let looks_like_secret = lower.starts_with("sk-")
             || lower.starts_with("aiza")
             || lower.starts_with("ghp_")
             || lower.starts_with("gho_")
             || lower.starts_with("xoxb-")
             || lower.starts_with("bearer");
-        let digit_count = word.chars().filter(|c| c.is_ascii_digit()).count();
-        let looks_like_card = (13..=19).contains(&digit_count)
-            && word
+        let is_digits = |v: &str| {
+            v.trim_matches([',', '.', '(', ')'])
                 .chars()
-                .all(|c| c.is_ascii_digit() || c == '-' || c == ' ');
-
+                .all(|c| c.is_ascii_digit() || c == '-')
+        };
+        let mut digit_count = 0;
+        let mut groups = 0;
+        if is_digits(word) {
+            for v in std::iter::once(word)
+                .chain(words.clone())
+                .take_while(|v| is_digits(v))
+            {
+                digit_count += v.bytes().filter(u8::is_ascii_digit).count();
+                groups += 1;
+            }
+        }
+        let looks_like_card = digit_count >= 13;
+        if looks_like_card {
+            for _ in 1..groups {
+                words.next();
+            }
+        }
         if looks_like_secret || looks_like_card {
             out.push_str("[REDACTED]");
         } else {
@@ -71,7 +91,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
 
     let chars: Vec<char> = out.chars().collect();
     if chars.len() > 80 {
-        let mut s: String = chars[..79].into_iter().collect();
+        let mut s: String = chars[..79].iter().collect();
         s.push('…');
         s
     } else {
@@ -148,6 +168,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn redacts_multiword_secrets() {
+        assert_eq!(
+            redact_sensitive_text("Authorization: Bearer abc123 end"),
+            "Authorization: [REDACTED] end"
+        );
+        assert_eq!(
+            redact_sensitive_text("card 4111 1111 1111 1111 ok"),
+            "card [REDACTED] ok"
+        );
+        assert_eq!(redact_sensitive_text("1 2 3"), "1 2 3");
+    }
+    #[test]
     fn test_format_for_llm_includes_elements_and_caps_at_60() {
         let elements: Vec<UiElementSummary> = (0..75)
             .map(|i| UiElementSummary {
@@ -195,8 +227,14 @@ mod tests {
 
     #[test]
     fn test_redact_sensitive_text_masks_keys_and_cards() {
-        assert_eq!(redact_sensitive_text("Key sk-proj-1234567890"), "Key [REDACTED]");
-        assert_eq!(redact_sensitive_text("Card 4111-1111-1111-1234"), "Card [REDACTED]");
+        assert_eq!(
+            redact_sensitive_text("Key sk-proj-1234567890"),
+            "Key [REDACTED]"
+        );
+        assert_eq!(
+            redact_sensitive_text("Card 4111-1111-1111-1234"),
+            "Card [REDACTED]"
+        );
         assert_eq!(redact_sensitive_text("Settings Button"), "Settings Button");
     }
 }

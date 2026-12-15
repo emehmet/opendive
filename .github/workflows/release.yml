@@ -1,7 +1,9 @@
 name: OpenDive Cross-Platform Release
 
 on:
+  pull_request:
   push:
+    branches: [main]
     tags:
       - "v*"
   workflow_dispatch:
@@ -47,7 +49,7 @@ jobs:
             libdbus-1-dev \
             libpipewire-0.3-dev \
             libgbm-dev \
-            libclang-dev
+            libxdo-dev libclang-dev
 
       - name: Install npm dependencies
         run: npm ci
@@ -57,6 +59,27 @@ jobs:
 
       - name: Vite frontend build
         run: npm run build
+
+      - name: Shorts sharing tests
+        run: node --test tests/shorts.test.mjs
+
+      - name: Browser UI smoke tests
+        run: |
+          python3 -m venv "$RUNNER_TEMP/od-tests"
+          source "$RUNNER_TEMP/od-tests/bin/activate"
+          pip install playwright==1.56.0
+          python -m playwright install --with-deps chromium
+          npm run dev &
+          trap 'kill $!' EXIT
+          curl --retry 15 --retry-connrefused --retry-delay 1 -fsS http://localhost:1420/ >/dev/null
+          python tests/ui_smoke.py
+
+      - name: Rust formatting and lints
+        working-directory: src-tauri
+        run: |
+          rustup component add rustfmt clippy
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
 
       - name: Rust unit tests (locked)
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
@@ -105,6 +128,9 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
+      - name: Native unit tests
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
       - name: Build Tauri installers
         shell: bash
         run: |
@@ -136,6 +162,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Download built installers
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -155,5 +184,5 @@ jobs:
           gh release view "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || \
             gh release create "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" \
               --title "OpenDive ${GITHUB_REF_NAME}" \
-              --notes "OpenDive ${GITHUB_REF_NAME}: 1-to-1 Skydive UI, OS Keychain BYOK storage, hardened autonomous safety policy, and Universal macOS + Windows installers."
+              --notes-file docs/release.md
           gh release upload "${GITHUB_REF_NAME}" release-assets/* -R "${GITHUB_REPOSITORY}" --clobber

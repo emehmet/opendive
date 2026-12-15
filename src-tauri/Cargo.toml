@@ -1,6 +1,6 @@
 [package]
 name = "opendive"
-version = "0.4.0"
+version = "0.5.0"
 description = "Open-source high-speed AI desktop assistant with transparent overlay guidance, autonomous input control, and BYOK multi-provider support."
 authors = ["OpenDive Contributors"]
 license = "MIT"

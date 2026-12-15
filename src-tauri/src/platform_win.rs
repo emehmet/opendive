@@ -46,14 +46,18 @@ pub fn format_windows_for_llm(windows: &[WindowInfo]) -> String {
     out
 }
 
-#[cfg_attr(not(any(target_os = "windows", target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
 fn normalize_match_text(raw: &str) -> String {
-    raw.replace('İ', "i")
-        .to_lowercase()
-        .replace('\u{307}', "")
+    raw.replace('İ', "i").to_lowercase().replace('\u{307}', "")
 }
 
-#[cfg_attr(not(any(target_os = "windows", target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
 fn find_matching_window_index(windows: &[WindowInfo], query: &str) -> Option<usize> {
     let norm_q = normalize_match_text(query).trim().to_string();
     if norm_q.is_empty() {
@@ -130,6 +134,9 @@ pub fn validate_safe_open_url(raw: &str) -> Result<String, String> {
     if parsed.host_str().map(str::trim).unwrap_or("").is_empty() {
         return Err("URL must include a valid host".to_string());
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Embedded credentials are not allowed".into());
+    }
     Ok(parsed.to_string())
 }
 
@@ -145,6 +152,9 @@ pub fn validate_safe_app_name(raw: &str) -> Result<String, String> {
     }
     if trimmed.chars().any(|c| c.is_control()) {
         return Err("App name contains invalid control characters".to_string());
+    }
+    if trimmed.contains(['/', '\\', ':']) || trimmed.starts_with('-') {
+        return Err("Expected an application name".into());
     }
     if trimmed.contains("..") {
         return Err("App name cannot contain path traversal".to_string());
@@ -166,13 +176,12 @@ mod imp {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetCursorPos,
-        GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-        MoveWindow, PostMessageW, SetCursorPos, SetForegroundWindow, SetWindowDisplayAffinity,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOZORDER,
-        SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE,
-        WS_EX_NOACTIVATE,
+        AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetCursorPos, GetForegroundWindow,
+        GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, MoveWindow, PostMessageW,
+        SetCursorPos, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE,
+        SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WS_EX_NOACTIVATE,
     };
 
     use super::{find_matching_window_index, point_in_bounds, MonitorInfo, WindowInfo};
@@ -271,9 +280,7 @@ mod imp {
         if code > 32 {
             Ok(())
         } else {
-            Err(format!(
-                "Uygulama açılamadı ({safe_app} -> code {code})"
-            ))
+            Err(format!("Uygulama açılamadı ({safe_app} -> code {code})"))
         }
     }
 
@@ -286,9 +293,6 @@ mod imp {
 
     unsafe extern "system" fn enum_window_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam as *mut EnumWindowsCtx<'_>);
-        if ctx.out.len() >= 30 {
-            return 0;
-        }
         if IsWindowVisible(hwnd) == 0 {
             return 1;
         }
@@ -405,6 +409,9 @@ mod imp {
             AllowSetForegroundWindow(win.process_id);
             BringWindowToTop(hwnd);
             SetForegroundWindow(hwnd);
+            if GetForegroundWindow() != hwnd {
+                return Err("Window focus was denied".into());
+            }
             LAST_EXTERNAL_HWND.store(win.hwnd, Ordering::SeqCst);
         }
         // Recompute monitor if it was previously minimized
@@ -505,8 +512,12 @@ mod imp {
                         usable_h,
                     ),
                     _ => {
-                        let w = matched.width.clamp(600, (b.width as i32).saturating_sub(80).max(600));
-                        let h = matched.height.clamp(400, (b.height as i32).saturating_sub(90).max(400));
+                        let w = matched
+                            .width
+                            .clamp(600, (b.width as i32).saturating_sub(80).max(600));
+                        let h = matched
+                            .height
+                            .clamp(400, (b.height as i32).saturating_sub(90).max(400));
                         (b.origin_x + 40, b.origin_y + 40, w, h)
                     }
                 };
@@ -590,12 +601,19 @@ mod imp {
         }
     }
 
+    pub fn has_foreground(hwnd: isize) -> bool {
+        unsafe { GetForegroundWindow() as isize == hwnd }
+    }
+
     pub fn restore_external_foreground() -> bool {
         let Some(val) = last_external_hwnd() else {
             return false;
         };
         let hwnd = val as HWND;
-        unsafe { SetForegroundWindow(hwnd) != 0 }
+        unsafe {
+            SetForegroundWindow(hwnd);
+            GetForegroundWindow() == hwnd
+        }
     }
 
     pub fn external_window_center() -> Option<(i32, i32)> {
@@ -767,13 +785,13 @@ mod imp {
                 hwnd: (i + 1) as isize,
                 title,
                 process_id: 0,
-                monitor_index: Some(0),
+                monitor_index: None,
                 left: 0,
                 top: 0,
-                width: 1280,
-                height: 720,
+                width: 0,
+                height: 0,
                 minimized: false,
-                is_foreground: i == 0,
+                is_foreground: false,
             })
             .collect()
     }
@@ -784,11 +802,8 @@ mod imp {
     ) -> Result<WindowInfo, String> {
         let windows = list_visible_windows(monitors);
         let matched = find_matching_window_index(&windows, query).map(|i| windows[i].clone());
-        let app_name = matched
-            .as_ref()
-            .map(|w| w.title.clone())
-            .unwrap_or_else(|| query.trim().to_string());
-
+        let mut win = matched.ok_or_else(|| "No matching visible application".to_string())?;
+        let app_name = &win.title;
         let status = Command::new("osascript")
             .arg("-e")
             .arg("on run argv")
@@ -805,18 +820,8 @@ mod imp {
             return Err(format!("Uygulama odaklanamadı: \"{app_name}\""));
         }
 
-        Ok(matched.unwrap_or(WindowInfo {
-            hwnd: 1,
-            title: app_name,
-            process_id: 0,
-            monitor_index: Some(0),
-            left: 0,
-            top: 0,
-            width: 1280,
-            height: 720,
-            minimized: false,
-            is_foreground: true,
-        }))
+        win.is_foreground = true;
+        Ok(win)
     }
 
     pub fn manage_window(
@@ -825,34 +830,8 @@ mod imp {
         _target_monitor: Option<usize>,
         _monitors: &[MonitorInfo],
     ) -> Result<(String, Option<usize>), String> {
-        let op_norm = op.trim().to_ascii_lowercase();
-        let target = title_query.map(str::trim).filter(|s| !s.is_empty());
-        if let Some(app_name) = target {
-            if op_norm == "close" {
-                let _ = Command::new("osascript")
-                    .arg("-e")
-                    .arg("on run argv")
-                    .arg("-e")
-                    .arg("tell application (item 1 of argv) to quit")
-                    .arg("-e")
-                    .arg("end run")
-                    .arg("--")
-                    .arg(app_name)
-                    .status();
-            } else {
-                let _ = Command::new("osascript")
-                    .arg("-e")
-                    .arg("on run argv")
-                    .arg("-e")
-                    .arg("tell application (item 1 of argv) to activate")
-                    .arg("-e")
-                    .arg("end run")
-                    .arg("--")
-                    .arg(app_name)
-                    .status();
-            }
-        }
-        Ok((format!("macOS manage_window -> {op_norm}"), None))
+        let _ = title_query;
+        Err(format!("macOS window operation not supported: {op}"))
     }
 
     pub fn set_cursor_pos_virtual(_x: i32, _y: i32) -> Result<(), String> {
@@ -1027,6 +1006,9 @@ pub fn last_external_hwnd() -> Option<isize> {
     imp::last_external_hwnd()
 }
 
+#[cfg(target_os = "windows")]
+pub use imp::has_foreground;
+
 pub fn restore_external_foreground() -> bool {
     imp::restore_external_foreground()
 }
@@ -1089,7 +1071,10 @@ mod tests {
     #[test]
     fn test_validate_safe_app_name_blocks_shell_metachars() {
         assert_eq!(validate_safe_app_name("  paint ").unwrap(), "paint");
-        assert_eq!(validate_safe_app_name("Google Chrome").unwrap(), "Google Chrome");
+        assert_eq!(
+            validate_safe_app_name("Google Chrome").unwrap(),
+            "Google Chrome"
+        );
         for bad in [
             "",
             "   ",
@@ -1138,7 +1123,10 @@ mod tests {
         ];
 
         assert_eq!(find_matching_window_index(&windows, "paint"), Some(0));
-        assert_eq!(find_matching_window_index(&windows, "Denetim Masası"), Some(1));
+        assert_eq!(
+            find_matching_window_index(&windows, "Denetim Masası"),
+            Some(1)
+        );
         assert_eq!(find_matching_window_index(&windows, "nonexistent"), None);
 
         let text = format_windows_for_llm(&windows);

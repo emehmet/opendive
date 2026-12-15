@@ -1,8 +1,10 @@
 pub mod agent;
 pub mod capture;
+mod clock;
 pub mod coords;
 pub mod input;
 pub mod keys;
+mod launch;
 pub mod platform_win;
 pub mod providers;
 pub mod safety;
@@ -24,9 +26,7 @@ use tauri::{
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tokio::sync::RwLock;
 
-use crate::agent::{
-    align_overlay_to_bounds, AgentRuntime, AgentSnapshot, OverlayRenderEvent,
-};
+use crate::agent::{align_overlay_to_bounds, AgentRuntime, AgentSnapshot, OverlayRenderEvent};
 use crate::capture::primary_monitor_bounds;
 use crate::coords::MouseSpeed;
 use crate::providers::{validate_provider_url, SynthesizedSpeech};
@@ -121,8 +121,20 @@ async fn save_settings_cmd(
 
     let (pub_dto, overlay_pub, style, model_speed, voice_reply, hands_free, confirm_actions) = {
         let mut guard = state.settings.write().await;
-        settings.apply_into(&mut guard);
-        save_settings(&state.settings_path, &guard)?;
+        let mut updated = guard.clone();
+        settings.apply_into(&mut updated);
+        if updated.openai_base_url != guard.openai_base_url
+            && state.secrets.get_key(ProviderKind::OpenAi)?.is_some()
+        {
+            return Err("Remove the existing OpenAI key before changing its endpoint".into());
+        }
+        if updated.ollama_base_url != guard.ollama_base_url
+            && state.secrets.get_key(ProviderKind::Ollama)?.is_some()
+        {
+            return Err("Remove the existing Ollama key before changing its endpoint".into());
+        }
+        save_settings(&state.settings_path, &updated)?;
+        *guard = updated;
         (
             guard.to_public(state.secrets.as_ref()),
             guard.to_overlay_public(),
@@ -169,7 +181,11 @@ async fn set_api_key(
 ) -> Result<PublicSettings, String> {
     require_window(&window, &["settings"])?;
     state.secrets.set_key(provider, &api_key)?;
-    let pub_dto = state.settings.read().await.to_public(state.secrets.as_ref());
+    let pub_dto = state
+        .settings
+        .read()
+        .await
+        .to_public(state.secrets.as_ref());
     let _ = app.emit_to("command-bar", "settings:updated", pub_dto.clone());
     let _ = app.emit_to("settings", "settings:updated", pub_dto.clone());
     Ok(pub_dto)
@@ -184,7 +200,11 @@ async fn delete_api_key(
 ) -> Result<PublicSettings, String> {
     require_window(&window, &["settings"])?;
     state.secrets.delete_key(provider)?;
-    let pub_dto = state.settings.read().await.to_public(state.secrets.as_ref());
+    let pub_dto = state
+        .settings
+        .read()
+        .await
+        .to_public(state.secrets.as_ref());
     let _ = app.emit_to("command-bar", "settings:updated", pub_dto.clone());
     let _ = app.emit_to("settings", "settings:updated", pub_dto.clone());
     Ok(pub_dto)
@@ -246,6 +266,21 @@ async fn resolve_confirmation(
 }
 
 #[tauri::command]
+fn diagnostics(window: WebviewWindow, state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    require_window(&window, &["settings"])?;
+    Ok(state.runtime.diagnostics())
+}
+
+#[tauri::command]
+async fn learning_summary(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    require_window(&window, &["settings"])?;
+    Ok(state.runtime.launches.lock().await.summary())
+}
+
+#[tauri::command]
 async fn clear_session(
     app: AppHandle,
     window: WebviewWindow,
@@ -253,6 +288,7 @@ async fn clear_session(
 ) -> Result<(), String> {
     require_window(&window, &["command-bar", "settings"])?;
     state.runtime.clear_history().await;
+    state.runtime.launches.lock().await.reset()?;
     let _ = app.emit("overlay:clear", ());
     Ok(())
 }
@@ -275,8 +311,10 @@ async fn apply_mode_change(
 ) -> Result<PublicSettings, String> {
     let (pub_dto, overlay_pub, model_speed, voice_reply, hands_free, confirm_actions) = {
         let mut guard = state.settings.write().await;
-        guard.mode = mode;
-        save_settings(&state.settings_path, &guard)?;
+        let mut updated = guard.clone();
+        updated.mode = mode;
+        save_settings(&state.settings_path, &updated)?;
+        *guard = updated;
         (
             guard.to_public(state.secrets.as_ref()),
             guard.to_overlay_public(),
@@ -364,9 +402,8 @@ async fn preview_overlay_style(
 ) -> Result<OverlayStyle, String> {
     require_window(&window, &["settings"])?;
     let (merged, mode, lang) = {
-        let mut guard = state.settings.write().await;
+        let mut guard = state.settings.read().await.clone();
         guard.overlay_style.merge(&style);
-        save_settings(&state.settings_path, &guard)?;
         (
             guard.overlay_style.clone(),
             guard.mode,
@@ -413,6 +450,9 @@ async fn transcribe_audio(
 ) -> Result<String, String> {
     require_window(&window, &["command-bar"])?;
     let settings = state.settings.read().await.clone();
+    if settings.voice_engine == crate::settings::VoiceEngine::Text {
+        return Err("Voice is disabled".into());
+    }
     state
         .runtime
         .llm_client()
@@ -637,17 +677,22 @@ pub fn run() {
             ));
 
             // Build System Tray icon & menu
-            let voice_item = MenuItem::with_id(
+            let voice_item =
+                MenuItem::with_id(app, "tray_voice", "Konuş (Sesli Komut)", true, None::<&str>)?;
+            let toggle_item = MenuItem::with_id(
                 app,
-                "tray_voice",
-                "Konuş (Sesli Komut)",
+                "tray_toggle",
+                "Kapsülü Göster / Gizle",
                 true,
                 None::<&str>,
             )?;
-            let toggle_item =
-                MenuItem::with_id(app, "tray_toggle", "Kapsülü Göster / Gizle", true, None::<&str>)?;
-            let settings_item =
-                MenuItem::with_id(app, "tray_settings", "Ayarlar (API & Model)", true, None::<&str>)?;
+            let settings_item = MenuItem::with_id(
+                app,
+                "tray_settings",
+                "Ayarlar (API & Model)",
+                true,
+                None::<&str>,
+            )?;
             let sep1 = PredefinedMenuItem::separator(app)?;
             let auto_item = CheckMenuItem::with_id(
                 app,
@@ -799,7 +844,11 @@ pub fn run() {
                                     hands_free,
                                     confirm_actions,
                                 );
-                                let _ = handle.emit_to("command-bar", "settings:updated", pub_dto.clone());
+                                let _ = handle.emit_to(
+                                    "command-bar",
+                                    "settings:updated",
+                                    pub_dto.clone(),
+                                );
                                 let _ = handle.emit_to("settings", "settings:updated", pub_dto);
                             });
                         }
@@ -888,11 +937,13 @@ pub fn run() {
                 "CommandOrControl+Alt+Space",
             ] {
                 let app_toggle = app.handle().clone();
-                match app.global_shortcut().on_shortcut(combo, move |_app, _sc, event| {
-                    if event.state == ShortcutState::Pressed {
-                        trigger_voice_orb(&app_toggle);
-                    }
-                }) {
+                match app
+                    .global_shortcut()
+                    .on_shortcut(combo, move |_app, _sc, event| {
+                        if event.state == ShortcutState::Pressed {
+                            trigger_voice_orb(&app_toggle);
+                        }
+                    }) {
                     Ok(()) => {
                         tracing::info!("Registered toggle shortcut: {combo}");
                         registered_toggle = true;
@@ -939,6 +990,8 @@ pub fn run() {
             emergency_stop,
             resolve_confirmation,
             clear_session,
+            learning_summary,
+            diagnostics,
             set_mode,
             set_mouse_speed,
             update_overlay_style,

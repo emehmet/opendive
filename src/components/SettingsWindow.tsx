@@ -1,7 +1,18 @@
 import { useCallback, useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Check, Copy, KeyRound, RotateCcw, ShieldCheck, Trash2 } from "lucide-react";
-import { invokeCmd, isTauriRuntime, useTauriEvent } from "../hooks/useTauriEvents";
+import {
+  Check,
+  Copy,
+  KeyRound,
+  RotateCcw,
+  ShieldCheck,
+  Trash2,
+} from "lucide-react";
+import {
+  invokeCmd,
+  isTauriRuntime,
+  useTauriEvent,
+} from "../hooks/useTauriEvents";
 import { getCopy } from "../i18n";
 import type {
   AgentMode,
@@ -26,7 +37,7 @@ const DEFAULT_SETTINGS: PublicSettings = {
   masked_keys: {},
   ollama_base_url: "http://127.0.0.1:11434/v1",
   openai_base_url: "https://api.openai.com/v1",
-  mode: "autonomous",
+  mode: "guide",
   mouse_speed: "normal",
   model_speed: "balanced",
   custom_instructions: "",
@@ -45,7 +56,8 @@ const DEFAULT_SETTINGS: PublicSettings = {
     max_width: 580,
   },
   max_steps: 25,
-  confirm_sensitive_actions: false,
+  confirm_sensitive_actions: true,
+  learning_enabled: true,
   voice_reply_enabled: true,
   hands_free_steering: true,
 };
@@ -84,6 +96,8 @@ export function SettingsWindow() {
   const [keyBusy, setKeyBusy] = useState(false);
   const [keyError, setKeyError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [diagnostics, setDiagnostics] = useState<string[]>([]);
+  const [learning, setLearning] = useState<string[]>([]);
   const [memoryReset, setMemoryReset] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -96,26 +110,58 @@ export function SettingsWindow() {
         setDraft(structuredClone(loaded));
       })
       .catch(() => {});
+    const refresh = () => {
+      void invokeCmd<string[]>("learning_summary")
+        .then(setLearning)
+        .catch(() => {});
+      void invokeCmd<string[]>("diagnostics")
+        .then(setDiagnostics)
+        .catch(() => {});
+    };
+    refresh();
+    window.addEventListener("focus", refresh);
     invokeCmd<BridgeStatus>("get_bridge_status")
       .then(setBridgeStatus)
       .catch(() => {});
+    return () => window.removeEventListener("focus", refresh);
   }, []);
 
-  const onSettingsUpdated = useCallback((updated: PublicSettings) => {
-    setSettings(updated);
-    setDraft((prev) => ({
-      ...prev,
-      mode: updated.mode,
-      mouse_speed: updated.mouse_speed,
-      model_speed: updated.model_speed,
-      voice_reply_enabled: updated.voice_reply_enabled,
-      hands_free_steering: updated.hands_free_steering,
-      tts_voice: updated.tts_voice,
-      confirm_sensitive_actions: updated.confirm_sensitive_actions,
-      configured_providers: updated.configured_providers,
-      masked_keys: updated.masked_keys,
-    }));
-  }, []);
+  const onSettingsUpdated = useCallback(
+    (updated: PublicSettings) => {
+      setSettings(updated);
+      setDraft((prev) => ({
+        ...prev,
+        mode: prev.mode === settings.mode ? updated.mode : prev.mode,
+        mouse_speed:
+          prev.mouse_speed === settings.mouse_speed
+            ? updated.mouse_speed
+            : prev.mouse_speed,
+        model_speed:
+          prev.model_speed === settings.model_speed
+            ? updated.model_speed
+            : prev.model_speed,
+        voice_reply_enabled:
+          prev.voice_reply_enabled === settings.voice_reply_enabled
+            ? updated.voice_reply_enabled
+            : prev.voice_reply_enabled,
+        hands_free_steering:
+          prev.hands_free_steering === settings.hands_free_steering
+            ? updated.hands_free_steering
+            : prev.hands_free_steering,
+        tts_voice:
+          prev.tts_voice === settings.tts_voice
+            ? updated.tts_voice
+            : prev.tts_voice,
+        confirm_sensitive_actions:
+          prev.confirm_sensitive_actions === settings.confirm_sensitive_actions
+            ? updated.confirm_sensitive_actions
+            : prev.confirm_sensitive_actions,
+        configured_providers: updated.configured_providers,
+        masked_keys: updated.masked_keys,
+      }));
+    },
+    [settings]
+  );
 
   useTauriEvent<PublicSettings>("settings:updated", onSettingsUpdated);
 
@@ -135,7 +181,9 @@ export function SettingsWindow() {
 
   const hideWindow = async () => {
     if (!isTauriRuntime()) return;
-    await getCurrentWindow().hide().catch(() => {});
+    await getCurrentWindow()
+      .hide()
+      .catch(() => {});
   };
 
   const handleSaveKey = async () => {
@@ -188,7 +236,14 @@ export function SettingsWindow() {
 
   const handleResetMemory = async () => {
     if (!isTauriRuntime()) return;
-    await invokeCmd("clear_session").catch(() => {});
+    try {
+      await invokeCmd("clear_session");
+      setLearning([]);
+      setDiagnostics([]);
+    } catch (err) {
+      setSaveError(String(err));
+      return;
+    }
     setMemoryReset(true);
     setTimeout(() => setMemoryReset(false), 2000);
   };
@@ -212,6 +267,7 @@ export function SettingsWindow() {
         language: draft.language,
         overlay_style: draft.overlay_style,
         max_steps: draft.max_steps,
+        learning_enabled: draft.learning_enabled,
         confirm_sensitive_actions: draft.confirm_sensitive_actions,
         voice_reply_enabled: draft.voice_reply_enabled,
         hands_free_steering: draft.hands_free_steering,
@@ -230,8 +286,8 @@ export function SettingsWindow() {
   };
 
   return (
-    <div className="min-h-screen w-full bg-[#141417] text-[#f5f5f7] flex flex-col">
-      <div className="flex-1 overflow-y-auto opendive-scroll px-5 py-4 space-y-4">
+    <div className="h-full min-h-0 w-full bg-[#141417] text-[#f5f5f7] flex flex-col">
+      <div className="flex-1 min-h-0 overflow-y-auto opendive-scroll px-5 py-4 space-y-4">
         {/* Top Row: Mode & Language */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div className="space-y-1.5">
@@ -514,6 +570,11 @@ export function SettingsWindow() {
               <option value="gemini">Gemini Audio</option>
               <option value="whisper">OpenAI Whisper</option>
               <option value="webspeech">Web Speech</option>
+              <option value="text">
+                {draft.language === "tr"
+                  ? "Yalnızca metin · ses kapalı"
+                  : "Text only · voice off"}
+              </option>
             </select>
           </div>
 
@@ -645,7 +706,10 @@ export function SettingsWindow() {
               onChange={(e) =>
                 setDraft((prev) => ({
                   ...prev,
-                  overlay_style: { ...prev.overlay_style, theme: e.target.value },
+                  overlay_style: {
+                    ...prev.overlay_style,
+                    theme: e.target.value,
+                  },
                 }))
               }
               className="rounded-lg border border-white/[0.1] bg-[#1e1e22] px-2 py-1.5 text-xs text-white"
@@ -696,6 +760,63 @@ export function SettingsWindow() {
           </div>
         </div>
 
+        <section className="space-y-2 text-xs rounded-xl border border-white/10 p-3">
+          <label className="flex gap-2 items-center">
+            <input
+              type="checkbox"
+              checked={draft.learning_enabled}
+              onChange={(e) =>
+                setDraft({ ...draft, learning_enabled: e.target.checked })
+              }
+            />
+            {draft.language === "tr"
+              ? "Açılış sürelerini bu cihazda öğren"
+              : "Learn launch times on this device"}
+          </label>
+          <p className="text-white/65">
+            {draft.language === "tr"
+              ? "Uygulama · hazır olma sayısı · ortalama süre · bekleme sınırı. Belleği Sıfırla ile silinir."
+              : "App · ready count · average · timeout. Reset memory clears these samples."}
+          </p>
+          <details>
+            <summary className="cursor-pointer">
+              {draft.language === "tr"
+                ? "Son 20 adım · süreler"
+                : "Last 20 steps · timing"}
+            </summary>
+            <p className="text-white/65">
+              {draft.language === "tr"
+                ? "Görev.adım · işlem · ekran / arayüz / model / uygulama (ms). Hızlı açılışta toplam süre gösterilir."
+                : "Task.step · action · screen / UI / model / execution (ms). Shortcuts show total time."}
+            </p>
+            {diagnostics.map((line, i) => (
+              <div key={i} className="break-words font-mono">
+                {line}
+              </div>
+            ))}
+          </details>
+          {learning.map((row) => (
+            <div key={row}>{row}</div>
+          ))}
+          <label>
+            {draft.language === "tr" ? "Adım sınırı" : "Step limit"}{" "}
+            <input
+              className="w-16 bg-black/30 px-1"
+              type="number"
+              min="1"
+              max="50"
+              value={draft.max_steps}
+              onChange={(e) =>
+                setDraft({ ...draft, max_steps: Number(e.target.value) })
+              }
+            />
+          </label>
+          <p className="text-amber-200">
+            {draft.language === "tr"
+              ? "Ekran seçili modele iletilir. Otomatik ses, kayıtlı Gemini veya OpenAI anahtarlarını kullanabilir."
+              : "Screen sent to the selected model. Auto voice may use saved Gemini or OpenAI keys."}
+          </p>
+        </section>
         {/* Phase 2 WebSocket Bridge */}
         {bridgeStatus && (
           <div className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2 text-[11px]">
@@ -729,7 +850,7 @@ export function SettingsWindow() {
       </div>
 
       {/* Footer Actions */}
-      <div className="border-t border-white/[0.08] bg-[#121215] px-5 py-3 flex items-center justify-between gap-2">
+      <div className="shrink-0 border-t border-white/[0.08] bg-[#121215] px-5 py-3 flex items-center justify-between gap-2">
         <button
           type="button"
           onClick={() => void handleResetMemory()}

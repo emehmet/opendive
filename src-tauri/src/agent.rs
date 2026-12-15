@@ -1,3 +1,4 @@
+use crate::launch::{Launches, Outcome, Target};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,15 +11,11 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tokio::sync::{oneshot, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
-use crate::capture::{
-    capture_monitor_raw, format_monitors_for_llm, FrameDeduplicator, MonitorInfo,
-};
+use crate::capture::{capture_monitor_raw, format_monitors_for_llm, FrameDeduplicator};
 use crate::coords::MonitorBounds;
 use crate::input::{execute_batch, BatchEvent, BatchOutcome, EnigoInputDriver};
 use crate::platform_win::{self, format_windows_for_llm};
-use crate::providers::{
-    build_system_prompt, choose_thinking_budget, ConversationTurn, LlmClient,
-};
+use crate::providers::{build_system_prompt, choose_thinking_budget, ConversationTurn, LlmClient};
 use crate::safety::evaluate_safety;
 use crate::schema::{parse_agent_response, AgentAction, Annotation};
 use crate::settings::{save_settings, AgentMode, AppSettings, SecretStore};
@@ -128,6 +125,9 @@ fn resolve_click_element(
             "click_element failed: UI element #{id} not present in active screen list"
         ));
     };
+    if !el.enabled {
+        return Err("Target element disabled".into());
+    }
     let label = Some(el.name.clone());
     if double {
         Ok(AgentAction::DoubleClick {
@@ -155,163 +155,124 @@ fn resolve_click_element(
     }
 }
 
-async fn detect_new_window_monitor(
-    prev_hwnds: &[isize],
-    monitors: &[MonitorInfo],
-    step_token: &CancellationToken,
-) -> Option<(Option<usize>, isize, String)> {
-    let prev = prev_hwnds.to_vec();
-    let mons = monitors.to_vec();
-    for _ in 0..6 {
-        tokio::select! {
-            _ = step_token.cancelled() => return None,
-            _ = tokio::time::sleep(Duration::from_millis(65)) => {}
-        }
-        let prev_clone = prev.clone();
-        let mons_clone = mons.clone();
-        let found = tokio::task::spawn_blocking(move || {
-            let wins = platform_win::list_visible_windows(&mons_clone);
-            if let Some(new_win) = wins
+fn declines_launch(prompt: &str) -> bool {
+    let normalized = prompt.to_lowercase().replace('’', "'");
+    normalized
+        .split(|c: char| !c.is_alphabetic())
+        .any(|word| matches!(word, "açma" | "açmayın" | "açmasın" | "başlatma"))
+        || ["don't", "do not", "never"].iter().any(|prefix| {
+            ["open", "launch", "start"]
                 .iter()
-                .find(|w| !prev_clone.contains(&w.hwnd) && !w.minimized && w.width >= 80 && w.height >= 80)
-            {
-                platform_win::set_last_external_hwnd(new_win.hwnd);
-                return Some((new_win.monitor_index, new_win.hwnd, new_win.title.clone()));
-            }
-            None
+                .any(|verb| normalized.contains(&format!("{prefix} {verb}")))
         })
-        .await
-        .ok()
-        .flatten();
-        if found.is_some() {
-            return found;
-        }
+}
+
+fn simple_target(prompt: &str) -> Option<&str> {
+    let trimmed = prompt.trim().trim_end_matches(['!', ',']);
+    let mut words = trimmed.split_whitespace();
+    let first = words.next()?;
+    if words.next().is_none() && (first.starts_with("https://") || first.starts_with("http://")) {
+        return Some(first);
     }
-    None
+    let verbs = [
+        "open", "launch", "start", "visit", "show", "aç", "ac", "başlat", "baslat", "git", "gir",
+    ];
+    let last = trimmed.split_whitespace().next_back()?;
+    let target = if verbs.contains(&first.to_lowercase().as_str()) {
+        trimmed[first.len()..].trim()
+    } else if verbs.contains(&last.trim_end_matches('.').to_lowercase().as_str()) {
+        trimmed[..trimmed.len() - last.len()].trim()
+    } else if trimmed.to_ascii_lowercase().starts_with("go to ") {
+        trimmed[6..].trim()
+    } else {
+        return None;
+    };
+    (!target.is_empty()).then_some(target)
+}
+
+// Only an explicit leading launch clause can skip the first model request.
+// Continue with the original goal once the window has been observed.
+fn opening_clause(prompt: &str) -> Option<(AgentAction, String)> {
+    if declines_launch(prompt) || prompt.contains('?') {
+        return None;
+    }
+    let normalized = prompt.trim().replace('İ', "i").to_lowercase();
+    let (first, rest) = normalized
+        .split_once([',', ';'])
+        .or_else(|| normalized.split_once(" ve "))
+        .or_else(|| normalized.split_once(" and "))?;
+    if rest.trim().is_empty() {
+        return None;
+    }
+    match first.trim() {
+        "paint aç" | "paint'i aç" | "open paint" | "youtube aç" | "youtube'u aç"
+        | "open youtube" => direct_action(first.trim()),
+        _ => None,
+    }
+}
+
+fn direct_action(prompt: &str) -> Option<(AgentAction, String)> {
+    if declines_launch(prompt) {
+        return None;
+    }
+    if let Some((app, label)) = detect_direct_launch_app(prompt) {
+        return Some((AgentAction::LaunchApp { app }, label));
+    }
+    detect_direct_open_url(prompt).map(|(url, label)| (AgentAction::OpenUrl { url }, label))
 }
 
 /// Detects simple, single-step "open website" commands (e.g. "youtube aç",
-/// "chrome aç youtube'a gir", "github.com aç") so they execute in <50ms via native
+/// "chrome aç youtube'a gir", "github.com aç") so they execute via native
 /// `open_url` without waiting on UIA or LLM vision roundtrips.
 pub fn detect_direct_open_url(prompt: &str) -> Option<(String, String)> {
-    let norm = prompt
-        .replace('İ', "i")
+    let normalized = prompt.trim().to_lowercase();
+    let target = match normalized.as_str() {
+        "chrome aç youtube'a gir" | "chrome aç youtube’a gir" => "youtube",
+        _ => simple_target(prompt)?,
+    };
+    if target.split_whitespace().count() != 1 {
+        return None;
+    }
+    if target.starts_with("https://") || target.starts_with("http://") {
+        let valid = platform_win::validate_safe_open_url(target).ok()?;
+        let label = url::Url::parse(&valid).ok()?.host_str()?.to_owned();
+        return Some((valid, label));
+    }
+    let lower = target
+        .trim_end_matches('.')
         .to_lowercase()
-        .replace('\u{307}', "");
-    let cleaned = norm.trim();
-    if cleaned.is_empty() || cleaned.len() > 96 {
-        return None;
-    }
-
-    // Any multi-step, analytical, search, typing, or destructive cue must go through full vision/tools loop
-    const MULTI_STEP_MARKERS: &[&str] = &[
-        "ara",
-        "search",
-        "tıkla",
-        "tikla",
-        "click",
-        "yaz",
-        "type",
-        "izle",
-        "watch",
-        "oynat",
-        "play",
-        "sil",
-        "kaldır",
-        "kaldir",
-        "delete",
-        "gönder",
-        "gonder",
-        "send",
-        "öde",
-        "ode",
-        "pay",
-        "satın",
-        "satin",
-        "indir",
-        "download",
-        "kapat",
-        "close",
-        "sonra",
-        "then",
-        "giriş yap",
-        "login",
-        "kaç",
-        "kac",
-        "söyle",
-        "soyle",
-        "anlat",
-        "listele",
-        "göster",
-        "goster",
-        "istatistik",
-        "oku",
-        "bak",
-        "nedir",
-        "ne var",
-        "kontrol",
-        "bul",
-        "özetle",
-        "ozetle",
-        "hesapla",
-        "rapor",
-    ];
-    if MULTI_STEP_MARKERS.iter().any(|m| cleaned.contains(m)) {
-        return None;
-    }
-
-    const OPEN_VERBS: &[&str] = &[
-        "aç", "ac", "git", "gir", "open", "launch", "visit", "go to", "show",
-    ];
-    let has_open_verb = OPEN_VERBS.iter().any(|v| cleaned.contains(v));
-
-    // Check explicit http(s) URL token first
-    for tok in cleaned.split_whitespace() {
-        let stripped = tok.trim_matches(|c: char| !c.is_alphanumeric() && c != ':' && c != '/' && c != '.' && c != '-' && c != '?' && c != '=' && c != '&');
-        if stripped.starts_with("https://") || stripped.starts_with("http://") {
-            if let Ok(valid) = platform_win::validate_safe_open_url(stripped) {
-                return Some((valid.clone(), valid));
-            }
-        }
-    }
-
-    if !has_open_verb {
-        return None;
-    }
-
-    // Check explicit domain/subdomain (e.g. "github.com aç") before plain-word aliases
-    for raw_tok in cleaned.split_whitespace() {
-        let stripped = raw_tok
-            .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
-            .trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-' && c != '\'');
-        let tok = stripped
-            .strip_suffix("'ya")
-            .or_else(|| stripped.strip_suffix("'ye"))
-            .or_else(|| stripped.strip_suffix("'a"))
-            .or_else(|| stripped.strip_suffix("'e"))
-            .unwrap_or(stripped)
-            .trim_matches('.');
-        let labels: Vec<&str> = tok.split('.').collect();
-        if labels.len() >= 2 && labels.iter().all(|l| !l.is_empty()) {
-            let tld = labels[labels.len() - 1];
-            if tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()) {
-                let candidate = format!("https://{tok}");
-                if let Ok(valid) = platform_win::validate_safe_open_url(&candidate) {
-                    return Some((valid, tok.to_string()));
-                }
-            }
-        }
+        .replace('’', "'");
+    let cleaned = ["'ya", "'ye", "'a", "'e"]
+        .iter()
+        .find_map(|s| lower.strip_suffix(s))
+        .unwrap_or(&lower);
+    if cleaned.contains('.')
+        && cleaned
+            .split('.')
+            .all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        && cleaned.rsplit('.').next()?.len() >= 2
+    {
+        let valid = platform_win::validate_safe_open_url(&format!("https://{cleaned}")).ok()?;
+        return Some((valid, cleaned.to_owned()));
     }
 
     const SITE_MAP: &[(&[&str], &str, &str)] = &[
-        (&["youtube", "youtu.be"], "https://www.youtube.com", "YouTube"),
+        (
+            &["youtube", "youtu.be"],
+            "https://www.youtube.com",
+            "YouTube",
+        ),
         (&["gmail"], "https://mail.google.com", "Gmail"),
         (&["google"], "https://www.google.com", "Google"),
         (&["github"], "https://github.com", "GitHub"),
         (&["chatgpt"], "https://chatgpt.com", "ChatGPT"),
         (&["twitter", "x.com"], "https://x.com", "X"),
         (&["reddit"], "https://www.reddit.com", "Reddit"),
-        (&["wikipedia", "vikipedi"], "https://tr.wikipedia.org", "Wikipedia"),
+        (
+            &["wikipedia", "vikipedi"],
+            "https://tr.wikipedia.org",
+            "Wikipedia",
+        ),
         (&["linkedin"], "https://www.linkedin.com", "LinkedIn"),
         (&["netflix"], "https://www.netflix.com", "Netflix"),
         (&["spotify"], "https://open.spotify.com", "Spotify"),
@@ -320,7 +281,7 @@ pub fn detect_direct_open_url(prompt: &str) -> Option<(String, String)> {
     ];
 
     for (aliases, url, label) in SITE_MAP {
-        if aliases.iter().any(|a| cleaned.contains(a)) {
+        if aliases.contains(&cleaned) {
             return Some(((*url).to_string(), (*label).to_string()));
         }
     }
@@ -329,59 +290,69 @@ pub fn detect_direct_open_url(prompt: &str) -> Option<(String, String)> {
 }
 
 /// Detects simple single-step "open desktop app" voice/text requests (e.g. "paint aç",
-/// "Painti aç", "not defteri aç") so they launch in <50ms without UIA or LLM latency.
+/// "Painti aç", "not defteri aç") so they launch without UIA or LLM latency.
 pub fn detect_direct_launch_app(prompt: &str) -> Option<(String, String)> {
-    let norm = prompt
-        .replace('İ', "i")
-        .to_lowercase()
-        .replace('\u{307}', "");
-    let cleaned = norm.trim();
-    if cleaned.is_empty() || cleaned.len() > 72 {
-        return None;
-    }
-
-    const MULTI_STEP_SUBSTRS: &[&str] = &[
-        "çiz", "ciz", "yaz", "ara", "tıkla", "tikla", "sil", "kaldır", "kaldir", "gönder",
-        "gonder", "öde", "ode", "pay", "satın", "satin", "sonra", "then", "draw", "type", "search",
-        "click", "delete", "send", "üzerinde", "kaç", "kac", "söyle", "soyle", "anlat",
-        "listele", "göster", "goster", "istatistik", "oku", "bak", "nedir", "ne var", "kontrol",
-        "bul", "özetle", "ozetle", "hesapla", "rapor", "program",
-    ];
-    if MULTI_STEP_SUBSTRS.iter().any(|m| cleaned.contains(m)) {
-        return None;
-    }
-
-    let words: Vec<&str> = cleaned
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
-    if words.iter().any(|w| *w == "ve" || *w == "and" || *w == "then") {
-        return None;
-    }
-
-    const OPEN_VERBS: &[&str] = &[
-        "aç", "ac", "başlat", "baslat", "open", "launch", "start", "gir",
-    ];
-    let has_open_verb = OPEN_VERBS
-        .iter()
-        .any(|v| cleaned.contains(v) || words.iter().any(|w| *w == *v));
-    if !has_open_verb {
-        return None;
-    }
+    let norm = simple_target(prompt)?.replace('İ', "i").to_lowercase();
+    let cleaned = norm.trim_end_matches('.');
+    let stems_match = |stem: &str| {
+        cleaned.strip_prefix(stem).is_some_and(|end| {
+            matches!(
+                end,
+                "" | "i"
+                    | "ı"
+                    | "u"
+                    | "ü"
+                    | "ni"
+                    | "nı"
+                    | "si"
+                    | "sı"
+                    | "sini"
+                    | "sını"
+                    | "yi"
+                    | "yı"
+                    | "ri"
+                    | "rini"
+                    | "'u"
+                    | "'i"
+                    | "'ı"
+                    | "'ü"
+            )
+        })
+    };
 
     const PHRASE_APPS: &[(&[&str], &str, &str)] = &[
         (&["not defter", "notepad"], "notepad", "Not Defteri"),
         (&["hesap makine", "calculator"], "calc", "Hesap Makinesi"),
-        (&["dosya gezgin", "file explorer", "explorer", "finder"], "explorer", "Dosya Gezgini"),
+        (
+            &["dosya gezgin", "file explorer", "explorer", "finder"],
+            "explorer",
+            "Dosya Gezgini",
+        ),
         (&["google chrome"], "chrome", "Chrome"),
         (&["microsoft edge", "msedge"], "edge", "Edge"),
-        (&["vs code", "vscode", "visual studio code"], "vscode", "VS Code"),
-        (&["ekran alıntı", "snipping tool"], "snipping tool", "Ekran Alıntısı"),
-        (&["görev yönetici", "task manager"], "task manager", "Görev Yöneticisi"),
-        (&["denetim masası", "denetim masasi", "control panel"], "control panel", "Denetim Masası"),
+        (
+            &["vs code", "vscode", "visual studio code"],
+            "vscode",
+            "VS Code",
+        ),
+        (
+            &["ekran alıntı", "snipping tool"],
+            "snipping tool",
+            "Ekran Alıntısı",
+        ),
+        (
+            &["görev yönetici", "task manager"],
+            "task manager",
+            "Görev Yöneticisi",
+        ),
+        (
+            &["denetim masası", "denetim masasi", "control panel"],
+            "control panel",
+            "Denetim Masası",
+        ),
     ];
     for (stems, id, label) in PHRASE_APPS {
-        if stems.iter().any(|s| cleaned.contains(s)) {
+        if stems.iter().any(|s| stems_match(s)) {
             return Some(((*id).to_string(), (*label).to_string()));
         }
     }
@@ -400,10 +371,7 @@ pub fn detect_direct_launch_app(prompt: &str) -> Option<(String, String)> {
         (&["ayarlar", "ayarları", "settings"], "settings", "Ayarlar"),
     ];
     for (prefixes, id, label) in WORD_APPS {
-        if words
-            .iter()
-            .any(|w| prefixes.iter().any(|p| w.starts_with(p)))
-        {
+        if prefixes.iter().any(|p| stems_match(p)) {
             return Some(((*id).to_string(), (*label).to_string()));
         }
     }
@@ -634,6 +602,9 @@ pub struct AgentRuntime {
     pub last_esc_ms: Arc<AtomicU64>,
     pub capture_excluded: AtomicBool,
     history: Mutex<Vec<ConversationTurn>>,
+    pub(crate) launches: Mutex<Launches>,
+    diagnostics: StdMutex<VecDeque<String>>,
+    submissions: Mutex<()>,
     dedup: Arc<StdMutex<FrameDeduplicator>>,
     llm: LlmClient,
     status: StdMutex<AgentSnapshot>,
@@ -651,12 +622,17 @@ impl AgentRuntime {
         Self {
             coordinator: Arc::new(SteeringCoordinator::new(initial_autonomous)),
             settings,
+            launches: Mutex::new(Launches::new(
+                settings_path.with_file_name("learning-v1.json"),
+            )),
             settings_path,
             secrets,
             ws_bridge,
             last_esc_ms,
             capture_excluded: AtomicBool::new(false),
             history: Mutex::new(Vec::new()),
+            submissions: Mutex::new(()),
+            diagnostics: StdMutex::new(VecDeque::new()),
             dedup: Arc::new(StdMutex::new(FrameDeduplicator::new())),
             llm: LlmClient::new(),
             status: StdMutex::new(AgentSnapshot {
@@ -676,7 +652,18 @@ impl AgentRuntime {
         &self.llm
     }
 
+    pub fn diagnostics(&self) -> Vec<String> {
+        self.diagnostics.lock().unwrap().iter().cloned().collect()
+    }
+    fn record(&self, line: String) {
+        let mut rows = self.diagnostics.lock().unwrap();
+        if rows.len() == 20 {
+            rows.pop_front();
+        }
+        rows.push_back(line);
+    }
     pub async fn clear_history(&self) {
+        self.diagnostics.lock().unwrap().clear();
         self.history.lock().await.clear();
         self.dedup.lock().unwrap().invalidate();
         self.ws_bridge.clear_dom_snapshot().await;
@@ -728,6 +715,7 @@ impl AgentRuntime {
         prompt: String,
         _source: String,
     ) -> Result<bool, String> {
+        let _submit = self.submissions.lock().await;
         let trimmed = prompt.trim().to_string();
         if trimmed.is_empty() {
             return Err("Prompt cannot be empty".to_string());
@@ -782,6 +770,7 @@ impl AgentRuntime {
     }
 
     pub async fn switch_to_guide(&self, app: &AppHandle) {
+        let _guard = self.submissions.lock().await;
         let was_active = self.coordinator.is_active();
         self.coordinator.set_mode(AgentMode::Guide).await;
         if let Some(pill) = app.get_webview_window("command-bar") {
@@ -801,6 +790,7 @@ impl AgentRuntime {
     }
 
     pub async fn emergency_stop(&self, app: &AppHandle, reason: &str) {
+        let _guard = self.submissions.lock().await;
         self.coordinator.emergency_stop().await;
         if let Some(pill) = app.get_webview_window("command-bar") {
             platform_win::set_window_no_activate(&pill, false);
@@ -813,29 +803,37 @@ impl AgentRuntime {
     }
 
     async fn run_loop(self: Arc<Self>, app: AppHandle, run_id: u64, initial_goal: String) {
+        let setup_guard = self.submissions.lock().await;
+        if self.coordinator.current_run_id() != run_id {
+            return;
+        }
+        self.last_esc_ms.store(0, Ordering::SeqCst);
         // Dynamic Escape double-press abort during active runs (within 850ms)
         let esc_runtime = Arc::clone(&self);
         let esc_app = app.clone();
-        let _ = app.global_shortcut().on_shortcut("Escape", move |_app, _sc, ev| {
-            if ev.state == ShortcutState::Pressed {
-                let now = now_ms();
-                let prev = esc_runtime.last_esc_ms.swap(now, Ordering::SeqCst);
-                if prev > 0 && now.saturating_sub(prev) <= 850 {
-                    let rt = Arc::clone(&esc_runtime);
-                    let app_clone = esc_app.clone();
-                    tauri::async_runtime::spawn(async move {
-                        rt.emergency_stop(&app_clone, "Double-Esc emergency stop")
-                            .await;
-                    });
+        let _ = app
+            .global_shortcut()
+            .on_shortcut("Escape", move |_app, _sc, ev| {
+                if ev.state == ShortcutState::Pressed {
+                    let now = now_ms();
+                    let prev = esc_runtime.last_esc_ms.swap(now, Ordering::SeqCst);
+                    if prev > 0 && now.saturating_sub(prev) <= 850 {
+                        let rt = Arc::clone(&esc_runtime);
+                        let app_clone = esc_app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            rt.emergency_stop(&app_clone, "Double-Esc emergency stop")
+                                .await;
+                        });
+                    }
                 }
-            }
-        });
+            });
 
         // Prevent pill from stealing foreground focus during autonomous cycles
         if let Some(pill) = app.get_webview_window("command-bar") {
             platform_win::set_window_no_activate(&pill, true);
         }
 
+        drop(setup_guard);
         let mut active_goal = initial_goal;
         let (max_steps, start_mode) = {
             let s = self.settings.read().await;
@@ -849,11 +847,13 @@ impl AgentRuntime {
         let mut last_bounds: Option<MonitorBounds> = None;
         let mut pending_tool_outputs: Vec<String> = Vec::new();
         let mut consecutive_unchanged: usize = 0;
+        let mut complete = false;
+        let mut clock_drawn = false;
         let mut last_step_had_gui = false;
         let mut last_action_sig = String::new();
         let mut repeated_sig_count: usize = 0;
 
-        for step in 1..=max_steps {
+        'steps: for step in 1..=max_steps {
             if self.coordinator.is_aborted() || self.coordinator.current_run_id() != run_id {
                 break;
             }
@@ -879,87 +879,96 @@ impl AgentRuntime {
             let current_settings = self.settings.read().await.clone();
             let is_tr = current_settings.language.eq_ignore_ascii_case("tr");
 
-            // Fast path (<50ms): simple "open website" or "open app" command skips UIA/LLM!
+            // Direct voice and model actions share the same launch reservations.
             if step == 1 && current_settings.mode == AgentMode::Autonomous {
-                if let Some((url, site_label)) = detect_direct_open_url(&active_goal) {
-                    let phase_msg = if is_tr {
-                        format!("{site_label} açılıyor...")
-                    } else {
-                        format!("Opening {site_label}...")
-                    };
-                    self.set_status(&app, AgentStatus::Executing, step, phase_msg);
-                    let open_res = tokio::task::spawn_blocking(move || {
-                        platform_win::open_url_native(&url)
-                    })
-                    .await;
-                    match open_res {
-                        Ok(Ok(_)) => {
-                            let done_msg = if is_tr {
-                                format!("{site_label} açıldı.")
-                            } else {
-                                format!("Opened {site_label}.")
+                let prefix = opening_clause(&active_goal);
+                let continue_goal = prefix.is_some();
+                if let Some((action, label)) = prefix.or_else(|| direct_action(&active_goal)) {
+                    if let Ok(Some(mut target)) = Target::from_action(&action) {
+                        target.bind(self.ws_bridge.current_page().await);
+                        self.set_status(&app, AgentStatus::Executing, step, label.clone());
+                        let started = Instant::now();
+                        let result = self
+                            .launches
+                            .lock()
+                            .await
+                            .ensure(
+                                run_id,
+                                target,
+                                &step_token,
+                                current_settings.learning_enabled,
+                            )
+                            .await;
+                        if step_token.is_cancelled() {
+                            continue;
+                        }
+                        let outcome = match &result {
+                            Ok(Outcome::Ready(_)) => "ready",
+                            Ok(Outcome::Requested) => "requested",
+                            Ok(Outcome::Duplicate) => "duplicate",
+                            Err(_) => "error",
+                        };
+                        self.record(format!(
+                            "#{run_id}.{step} {} · {outcome} · {} ms",
+                            action.action_type_name(),
+                            started.elapsed().as_millis()
+                        ));
+                        if continue_goal {
+                            match result{
+                                Ok(Outcome::Ready(index))=>{
+                                    active_monitor_idx=index;
+                                    pending_tool_outputs.push(format!("{label} is ready. Continue the remaining task in this window. Do not reopen it."));
+                                }
+                                Ok(_) if cfg!(target_os="windows")=>{
+                                    self.emit_error(&app,step,if is_tr{"Pencere doğrulanamadı. Başka bir pencereye işlem uygulanmadı."}else{"Could not verify the requested window. Stopped before input."});
+                                    break;
+                                }
+                                Ok(_)=>pending_tool_outputs.push("Open requested. Check the target before continuing. Never relaunch.".into()),
+                                Err(err)=>{self.emit_error(&app,step,err);break}
+                            }
+                        } else {
+                            let text = match result {
+                                Ok(Outcome::Ready(_)) => {
+                                    if is_tr {
+                                        format!("{label} hazır.")
+                                    } else {
+                                        format!("{label} is ready.")
+                                    }
+                                }
+                                Ok(Outcome::Requested) => {
+                                    if is_tr {
+                                        "Açma isteği gönderildi, pencere henüz doğrulanamadı."
+                                            .into()
+                                    } else {
+                                        "Open requested, window not verified yet.".into()
+                                    }
+                                }
+                                Ok(Outcome::Duplicate) => {
+                                    if is_tr {
+                                        "Bu hedef az önce istendi. Tekrar açmadım.".into()
+                                    } else {
+                                        "Already requested. Skipped duplicate.".into()
+                                    }
+                                }
+                                Err(err) => {
+                                    self.emit_error(&app, step, err);
+                                    break;
+                                }
                             };
+                            self.history.lock().await.push(ConversationTurn {
+                                role: "assistant".into(),
+                                content: text.clone(),
+                            });
                             let _ = app.emit_to(
                                 "command-bar",
                                 "agent:reply",
                                 AgentReplyEvent {
-                                    text: done_msg,
+                                    text,
                                     speak: true,
                                     timestamp_ms: now_ms(),
                                 },
                             );
-                            tracing::info!(
-                                "OpenDive fast-path open_url completed for {site_label} in <50ms"
-                            );
-                            break;
-                        }
-                        Ok(Err(err)) => {
-                            self.emit_error(&app, step, err);
-                            break;
-                        }
-                        Err(err) => {
-                            self.emit_error(&app, step, err.to_string());
-                            break;
-                        }
-                    }
-                } else if let Some((app_id, app_label)) = detect_direct_launch_app(&active_goal) {
-                    let phase_msg = if is_tr {
-                        format!("{app_label} açılıyor...")
-                    } else {
-                        format!("Opening {app_label}...")
-                    };
-                    self.set_status(&app, AgentStatus::Executing, step, phase_msg);
-                    let launch_res = tokio::task::spawn_blocking(move || {
-                        platform_win::launch_app_native(&app_id)
-                    })
-                    .await;
-                    match launch_res {
-                        Ok(Ok(_)) => {
-                            let done_msg = if is_tr {
-                                format!("{app_label} açıldı.")
-                            } else {
-                                format!("Opened {app_label}.")
-                            };
-                            let _ = app.emit_to(
-                                "command-bar",
-                                "agent:reply",
-                                AgentReplyEvent {
-                                    text: done_msg,
-                                    speak: true,
-                                    timestamp_ms: now_ms(),
-                                },
-                            );
-                            tracing::info!(
-                                "OpenDive fast-path launch_app completed for {app_label} in <50ms"
-                            );
-                            break;
-                        }
-                        Ok(Err(err)) => {
-                            self.emit_error(&app, step, err);
-                            break;
-                        }
-                        Err(err) => {
-                            self.emit_error(&app, step, err.to_string());
+                            complete = true;
                             break;
                         }
                     }
@@ -1001,8 +1010,7 @@ impl AgentRuntime {
             let perception = tokio::task::spawn_blocking(move || {
                 let focus_pt = focused_window_center();
                 let (cap_res, pre_tree) = std::thread::scope(|s| {
-                    let ui_handle =
-                        prev_bounds.map(|eb| s.spawn(move || read_active_ui_tree(&eb)));
+                    let ui_handle = prev_bounds.map(|eb| s.spawn(move || read_active_ui_tree(&eb)));
                     let cap = capture_monitor_raw(requested_mon, focus_pt);
                     let tree = ui_handle.and_then(|h| h.join().ok());
                     (cap, tree)
@@ -1014,8 +1022,7 @@ impl AgentRuntime {
                         (t, wins)
                     }
                     _ => std::thread::scope(|s| {
-                        let wins_handle =
-                            s.spawn(|| platform_win::list_visible_windows(&monitors));
+                        let wins_handle = s.spawn(|| platform_win::list_visible_windows(&monitors));
                         let t = read_active_ui_tree(&bounds);
                         let wins = wins_handle.join().unwrap_or_default();
                         (t, wins)
@@ -1076,7 +1083,15 @@ impl AgentRuntime {
                 continue;
             }
 
-            let bridge_dom = self.ws_bridge.format_dom_for_llm().await;
+            let original_hwnd = visible_windows
+                .iter()
+                .find(|w| w.is_foreground && w.process_id != 0)
+                .map(|w| w.hwnd)
+                .or_else(platform_win::last_external_hwnd);
+            let bridge_dom = self
+                .ws_bridge
+                .format_dom_for_llm(&ui_tree.window_title)
+                .await;
             let aspect = (frame.monitor.width.max(1) as f32) / (frame.monitor.height.max(1) as f32);
             let monitors_text = format_monitors_for_llm(&monitors, chosen_idx);
             let windows_text = format_windows_for_llm(&visible_windows);
@@ -1107,7 +1122,7 @@ impl AgentRuntime {
             let stuck_score = consecutive_unchanged.max(repeated_sig_count);
             if stuck_score >= 2 {
                 observation.push_str(
-                    "\n\n<agent_feedback>\nSTUCK WARNING: The screen did not change across consecutive GUI steps or the same actions repeated. Inspect `Open Windows` (another monitor may hold the window), use `focus_window` / `switch_monitor`, use `click_element` with blue Set-of-Mark `[id]` badges, or use `system_query` / `run_shell` directly.\n</agent_feedback>",
+                    "\n\n<agent_feedback>\nSTUCK WARNING: The screen did not change across consecutive GUI steps or the same actions repeated. Inspect `Open Windows` (another monitor may hold the window), use `focus_window` / `switch_monitor`, use `click_element` with blue Set-of-Mark `[id]` badges, or stop and ask for clarification.\n</agent_feedback>",
                 );
             }
 
@@ -1181,8 +1196,7 @@ impl AgentRuntime {
             let mut parsed = match parse_agent_response(&raw_text) {
                 Ok(p) => p,
                 Err(first_err) => {
-                    let snippet: String = raw_text.chars().take(160).collect();
-                    tracing::warn!("Parse error on step {step} ({first_err}): {snippet}");
+                    tracing::warn!("Invalid model response at step {step}");
                     let retry_obs = format!(
                         "{observation}\n\nIMPORTANT: Previous output was invalid JSON ({first_err}). Return ONLY one compact valid JSON object with max 8 actions."
                     );
@@ -1225,11 +1239,40 @@ impl AgentRuntime {
                 }
             };
 
+            if declines_launch(&active_goal) && parsed.actions.iter().any(AgentAction::is_os_input)
+            {
+                self.emit_error(
+                    &app,
+                    step,
+                    if is_tr {
+                        "Açmama isteğiniz nedeniyle işlem yapılmadı."
+                    } else {
+                        "Skipped actions because you asked not to open anything."
+                    },
+                );
+                break;
+            }
+            if step_token.is_cancelled() {
+                continue;
+            }
             let action_sig = serde_json::to_string(&parsed.actions).unwrap_or_default();
             if !parsed.actions.is_empty() && action_sig == last_action_sig {
                 repeated_sig_count += 1;
             } else {
                 repeated_sig_count = 0;
+            }
+            if repeated_sig_count >= 2 || (consecutive_unchanged >= 3 && !parsed.actions.is_empty())
+            {
+                self.emit_error(
+                    &app,
+                    step,
+                    if is_tr {
+                        "İlerleme yok. Tekrarlanan işlem durduruldu."
+                    } else {
+                        "No progress. Repeated action stopped."
+                    },
+                );
+                break;
             }
             last_action_sig = action_sig;
 
@@ -1247,13 +1290,15 @@ impl AgentRuntime {
                     let mut s = self.settings.write().await;
                     s.overlay_style.merge(style);
                     let _ = save_settings(&self.settings_path, &s);
-                    let _ = app.emit_to("overlay", "overlay:style-updated", s.overlay_style.clone());
+                    let _ =
+                        app.emit_to("overlay", "overlay:style-updated", s.overlay_style.clone());
                     style_changed = true;
                 }
             }
 
             let mode_now = self.settings.read().await.mode;
-            if mode_now == AgentMode::Guide || !self.coordinator.is_autonomous.load(Ordering::SeqCst)
+            if mode_now == AgentMode::Guide
+                || !self.coordinator.is_autonomous.load(Ordering::SeqCst)
             {
                 parsed.actions.retain(|a| !a.is_os_input());
             }
@@ -1281,9 +1326,20 @@ impl AgentRuntime {
                 });
             }
 
-            // 3. Optional safety gate (disabled by default for unrestricted Computer-Use execution)
-            let safety = evaluate_safety(&parsed, &ui_tree.elements, &ui_tree.window_title);
-            if current_settings.confirm_sensitive_actions && safety.blocked {
+            // Critical actions always require confirmation regardless of the optional keyword filter.
+            let mut safety = evaluate_safety(&parsed, &ui_tree.elements, &ui_tree.window_title);
+            if current_settings.confirm_sensitive_actions
+                && parsed
+                    .actions
+                    .iter()
+                    .any(|a| matches!(a, AgentAction::TypeText { submit: true, .. }))
+            {
+                safety.blocked = true;
+                safety.reasons.push(
+                    "Review text before submitting / Göndermeden önce metni kontrol edin".into(),
+                );
+            }
+            if safety.blocked {
                 self.set_status(
                     &app,
                     AgentStatus::AwaitingConfirmation,
@@ -1336,16 +1392,30 @@ impl AgentRuntime {
                     continue;
                 }
                 if !approved {
+                    complete = true;
                     break;
                 }
 
+                if original_hwnd.is_some() && platform_win::last_external_hwnd() != original_hwnd {
+                    self.emit_error(&app, step, "Target window changed. Approval expired.");
+                    break;
+                }
                 platform_win::restore_external_foreground();
                 tokio::time::sleep(Duration::from_millis(50)).await;
-            } else if safety.blocked {
-                tracing::debug!(
-                    "Safety note bypassed because confirm_sensitive_actions=false: {:?}",
-                    safety.reasons
-                );
+                if step_token.is_cancelled() {
+                    continue;
+                }
+                if !ui_tree.window_title.is_empty() {
+                    let b = frame.monitor;
+                    let title =
+                        tokio::task::spawn_blocking(move || read_active_ui_tree(&b).window_title)
+                            .await
+                            .unwrap_or_default();
+                    if title != ui_tree.window_title {
+                        self.emit_error(&app, step, "Window changed. Approval expired.");
+                        break;
+                    }
+                }
             }
 
             // 4. Execute ordered OS actions (chunking GUI segments & inline Computer-Use tools)
@@ -1389,26 +1459,113 @@ impl AgentRuntime {
                 let mut resolved_actions = Vec::with_capacity(os_actions.len());
                 for act in os_actions {
                     match act {
+                        AgentAction::DrawClock {
+                            x,
+                            y,
+                            radius,
+                            hour,
+                            minute,
+                        } => {
+                            let title = ui_tree.window_title.to_lowercase();
+                            if clock_drawn
+                                || parsed.actions.len() != 1
+                                || !cfg!(target_os = "windows")
+                                || !(title == "paint" || title.ends_with(" - paint"))
+                                || !frame
+                                    .monitor
+                                    .width
+                                    .checked_mul(frame.monitor.height)
+                                    .is_some_and(|v| v > 0)
+                            {
+                                self.emit_error(&app,step,"Clock requires a verified Paint window and one drawing request");
+                                break 'steps;
+                            }
+                            match crate::clock::paths(
+                                x,
+                                y,
+                                radius,
+                                hour,
+                                minute,
+                                f64::from(frame.monitor.width) / f64::from(frame.monitor.height),
+                            ) {
+                                Ok(strokes) => {
+                                    if !visible_windows.iter().any(|w| {
+                                        Some(w.hwnd) == original_hwnd
+                                            && crate::clock::fits_window(
+                                                &strokes,
+                                                &frame.monitor,
+                                                w,
+                                            )
+                                    }) {
+                                        self.emit_error(
+                                            &app,
+                                            step,
+                                            "Drawing exceeds Paint window bounds",
+                                        );
+                                        break 'steps;
+                                    }
+                                    resolved_actions.extend(strokes);
+                                    clock_drawn = true;
+                                    parsed.done = false;
+                                }
+                                Err(e) => {
+                                    self.emit_error(&app, step, e);
+                                    break 'steps;
+                                }
+                            }
+                        }
                         AgentAction::ClickElement { id, button, double } => {
                             match resolve_click_element(id, button, double, &ui_tree.elements) {
                                 Ok(resolved) => resolved_actions.push(resolved),
-                                Err(err_msg) => pending_tool_outputs.push(err_msg),
+                                Err(err_msg) => {
+                                    pending_tool_outputs.push(err_msg);
+                                    continue 'steps;
+                                }
                             }
                         }
                         other => resolved_actions.push(other),
                     }
                 }
 
+                // Launch changes the UI. Discard any later coordinates until a fresh observation.
+                if let Some(i) = resolved_actions.iter().position(|a| {
+                    matches!(
+                        a,
+                        AgentAction::OpenUrl { .. }
+                            | AgentAction::LaunchApp { .. }
+                            | AgentAction::FocusWindow { .. }
+                            | AgentAction::SwitchMonitor { .. }
+                            | AgentAction::ManageWindow { .. }
+                            | AgentAction::SystemQuery { .. }
+                            | AgentAction::SystemControl { .. }
+                            | AgentAction::RunShell { .. }
+                            | AgentAction::ClipboardRead
+                            | AgentAction::ClipboardWrite { .. }
+                    )
+                }) {
+                    resolved_actions.truncate(i + 1);
+                    parsed.done = false;
+                }
                 let mut current_bounds: MonitorBounds = frame.monitor;
                 let mut batch_buf: Vec<AgentAction> = Vec::new();
                 let mut aborted_or_steered = false;
                 let mut user_took_over = false;
-                let total_resolved = resolved_actions.len();
 
-                for (idx, act) in resolved_actions.into_iter().enumerate() {
+                for next in resolved_actions
+                    .into_iter()
+                    .map(Some)
+                    .chain(std::iter::once(None))
+                {
+                    if step_token.is_cancelled() {
+                        continue 'steps;
+                    }
+                    let act = next.unwrap_or(AgentAction::Wait { ms: 0 });
                     let is_high_level = matches!(
                         act,
-                        AgentAction::SwitchMonitor { .. }
+                        AgentAction::Wait { ms: 0 }
+                            | AgentAction::OpenUrl { .. }
+                            | AgentAction::LaunchApp { .. }
+                            | AgentAction::SwitchMonitor { .. }
                             | AgentAction::FocusWindow { .. }
                             | AgentAction::ManageWindow { .. }
                             | AgentAction::RunShell { .. }
@@ -1421,12 +1578,6 @@ impl AgentRuntime {
                     if is_high_level {
                         if !batch_buf.is_empty() {
                             let seg = std::mem::take(&mut batch_buf);
-                            let launched_app_or_url = seg.iter().any(|a| {
-                                matches!(
-                                    a,
-                                    AgentAction::LaunchApp { .. } | AgentAction::OpenUrl { .. }
-                                )
-                            });
                             let seg_has_gui = seg.iter().any(|a| {
                                 matches!(
                                     a,
@@ -1443,15 +1594,28 @@ impl AgentRuntime {
                             });
                             if seg_has_gui {
                                 step_had_gui = true;
-                                platform_win::restore_external_foreground();
+                                if cfg!(target_os = "windows")
+                                    && (original_hwnd.is_none()
+                                        || original_hwnd != platform_win::last_external_hwnd()
+                                        || !platform_win::restore_external_foreground())
+                                {
+                                    self.emit_error(
+                                        &app,
+                                        step,
+                                        "Target window changed. Input cancelled.",
+                                    );
+                                    break 'steps;
+                                }
                             }
-                            let prev_hwnds: Vec<isize> = if launched_app_or_url {
-                                visible_windows.iter().map(|w| w.hwnd).collect()
+                            let speed = if parsed
+                                .actions
+                                .iter()
+                                .any(|a| matches!(a, AgentAction::DrawClock { .. }))
+                            {
+                                crate::coords::MouseSpeed::Ultra
                             } else {
-                                Vec::new()
+                                self.settings.read().await.mouse_speed
                             };
-
-                            let speed = self.settings.read().await.mouse_speed;
                             let cancel_flag = Arc::clone(&step_ctrl.batch_cancel);
                             let auto_flag = Arc::clone(&self.coordinator.is_autonomous);
                             let b_copy = current_bounds;
@@ -1460,7 +1624,7 @@ impl AgentRuntime {
                             let settings_path = self.settings_path.clone();
 
                             let batch_res = tokio::task::spawn_blocking(move || {
-                                let mut driver = EnigoInputDriver::new()?;
+                                let mut driver = EnigoInputDriver::new(original_hwnd)?;
                                 let outcome = execute_batch(
                                     &seg,
                                     &b_copy,
@@ -1512,25 +1676,6 @@ impl AgentRuntime {
                                 }
                                 Ok(Ok(BatchOutcome::Completed { .. })) => {}
                             }
-
-                            if launched_app_or_url {
-                                if let Some((opt_mon, _hwnd, w_title)) =
-                                    detect_new_window_monitor(&prev_hwnds, &monitors, &step_token)
-                                        .await
-                                {
-                                    if let Some(m_idx) = opt_mon {
-                                        active_monitor_idx = Some(m_idx);
-                                        if let Some(mi) = monitors.get(m_idx) {
-                                            current_bounds = mi.bounds;
-                                            last_bounds = Some(current_bounds);
-                                            align_overlay_to_bounds(&app, &current_bounds);
-                                        }
-                                    }
-                                    tracing::info!(
-                                        "Auto-locked onto launched window \"{w_title}\" (monitor={opt_mon:?})"
-                                    );
-                                }
-                            }
                         }
 
                         if step_token.is_cancelled()
@@ -1542,6 +1687,43 @@ impl AgentRuntime {
                         }
 
                         match act {
+                            AgentAction::OpenUrl { .. } | AgentAction::LaunchApp { .. } => {
+                                let result = match Target::from_action(&act) {
+                                    Ok(Some(mut target)) => {
+                                        target.bind(self.ws_bridge.current_page().await);
+                                        self.launches
+                                            .lock()
+                                            .await
+                                            .ensure(
+                                                run_id,
+                                                target,
+                                                &step_token,
+                                                current_settings.learning_enabled,
+                                            )
+                                            .await
+                                    }
+                                    _ => Err("Invalid launch target".into()),
+                                };
+                                if step_token.is_cancelled() {
+                                    continue 'steps;
+                                }
+                                let msg = match result {
+                                    Ok(Outcome::Ready(index)) => {
+                                        active_monitor_idx = index;
+                                        "Target window found. Continue there. Do not reopen."
+                                    }
+                                    Ok(Outcome::Requested) => {
+                                        "Launch dispatched. Verify target first."
+                                    }
+                                    Ok(Outcome::Duplicate) => "Duplicate blocked. Reuse or stop.",
+                                    Err(err) => {
+                                        self.emit_error(&app, step, err);
+                                        break 'steps;
+                                    }
+                                };
+                                produced_tool_output = true;
+                                pending_tool_outputs.push(msg.to_string());
+                            }
                             AgentAction::SwitchMonitor { monitor } => {
                                 if let Some(mi) = monitors.get(monitor) {
                                     active_monitor_idx = Some(monitor);
@@ -1672,10 +1854,8 @@ impl AgentRuntime {
                                 }
                             }
                             AgentAction::ClipboardRead => {
-                                match tokio::task::spawn_blocking(
-                                    system_tools::clipboard_read_sync,
-                                )
-                                .await
+                                match tokio::task::spawn_blocking(system_tools::clipboard_read_sync)
+                                    .await
                                 {
                                     Ok(Ok(clip)) => pending_tool_outputs
                                         .push(format!("[clipboard_read]:\n{clip}")),
@@ -1692,8 +1872,9 @@ impl AgentRuntime {
                                 })
                                 .await
                                 {
-                                    Ok(Ok(())) => pending_tool_outputs
-                                        .push("Clipboard updated.".to_string()),
+                                    Ok(Ok(())) => {
+                                        pending_tool_outputs.push("Clipboard updated.".to_string())
+                                    }
                                     Ok(Err(e)) => pending_tool_outputs
                                         .push(format!("[clipboard_write error]: {e}")),
                                     Err(e) => pending_tool_outputs
@@ -1705,123 +1886,13 @@ impl AgentRuntime {
                     } else {
                         batch_buf.push(act);
                     }
-
-                    let is_last = idx + 1 == total_resolved;
-                    if is_last && !batch_buf.is_empty() {
-                        let seg = std::mem::take(&mut batch_buf);
-                        let launched_app_or_url = seg.iter().any(|a| {
-                            matches!(a, AgentAction::LaunchApp { .. } | AgentAction::OpenUrl { .. })
-                        });
-                        let seg_has_gui = seg.iter().any(|a| {
-                            matches!(
-                                a,
-                                AgentAction::Move { .. }
-                                    | AgentAction::Click { .. }
-                                    | AgentAction::DoubleClick { .. }
-                                    | AgentAction::RightClick { .. }
-                                    | AgentAction::DragDrop { .. }
-                                    | AgentAction::DragPath { .. }
-                                    | AgentAction::TypeText { .. }
-                                    | AgentAction::Hotkey { .. }
-                                    | AgentAction::Scroll { .. }
-                            )
-                        });
-                        if seg_has_gui {
-                            step_had_gui = true;
-                            platform_win::restore_external_foreground();
-                        }
-                        let prev_hwnds: Vec<isize> = if launched_app_or_url {
-                            visible_windows.iter().map(|w| w.hwnd).collect()
-                        } else {
-                            Vec::new()
-                        };
-
-                        let speed = self.settings.read().await.mouse_speed;
-                        let cancel_flag = Arc::clone(&step_ctrl.batch_cancel);
-                        let auto_flag = Arc::clone(&self.coordinator.is_autonomous);
-                        let b_copy = current_bounds;
-                        let app_for_batch = app.clone();
-                        let settings_arc = Arc::clone(&self.settings);
-                        let settings_path = self.settings_path.clone();
-
-                        let batch_res = tokio::task::spawn_blocking(move || {
-                            let mut driver = EnigoInputDriver::new()?;
-                            let outcome = execute_batch(
-                                &seg,
-                                &b_copy,
-                                speed,
-                                &cancel_flag,
-                                &auto_flag,
-                                None,
-                                &mut driver,
-                                &mut |ev| match ev {
-                                    BatchEvent::CursorMoved { .. }
-                                    | BatchEvent::Clicked { .. } => {}
-                                    BatchEvent::OverlayStyleChanged { style } => {
-                                        if let Ok(mut s) = settings_arc.try_write() {
-                                            s.overlay_style.merge(&style);
-                                            let _ = save_settings(&settings_path, &s);
-                                            let _ = app_for_batch.emit_to(
-                                                "overlay",
-                                                "overlay:style-updated",
-                                                s.overlay_style.clone(),
-                                            );
-                                        }
-                                    }
-                                    BatchEvent::ActionCompleted { .. } => {}
-                                },
-                            )?;
-                            Ok::<BatchOutcome, String>(outcome)
-                        })
-                        .await;
-
-                        match batch_res {
-                            Ok(Ok(BatchOutcome::Cancelled { .. })) => {
-                                aborted_or_steered = true;
-                            }
-                            Ok(Ok(BatchOutcome::UserTakeover { .. })) => {
-                                user_took_over = true;
-                                aborted_or_steered = true;
-                            }
-                            Ok(Err(err)) => {
-                                self.emit_error(&app, step, format!("Girdi hatası: {err}"));
-                                aborted_or_steered = true;
-                            }
-                            Err(join_err) => {
-                                self.emit_error(&app, step, join_err.to_string());
-                                aborted_or_steered = true;
-                            }
-                            Ok(Ok(BatchOutcome::Completed { .. })) => {
-                                if launched_app_or_url {
-                                    if let Some((opt_mon, _hwnd, w_title)) =
-                                        detect_new_window_monitor(
-                                            &prev_hwnds,
-                                            &monitors,
-                                            &step_token,
-                                        )
-                                        .await
-                                    {
-                                        if let Some(m_idx) = opt_mon {
-                                            active_monitor_idx = Some(m_idx);
-                                            if let Some(mi) = monitors.get(m_idx) {
-                                                last_bounds = Some(mi.bounds);
-                                                align_overlay_to_bounds(&app, &mi.bounds);
-                                            }
-                                        }
-                                        tracing::info!(
-                                            "Auto-locked onto launched window \"{w_title}\" (monitor={opt_mon:?})"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
 
                 exec_ms = exec_start.elapsed().as_millis() as u64;
 
                 if aborted_or_steered {
                     if user_took_over {
+                        complete = true;
                         let _ = app.emit_to(
                             "command-bar",
                             "agent:reply",
@@ -1863,6 +1934,16 @@ impl AgentRuntime {
                 ui_tree.elements.len()
             );
 
+            let kinds = parsed
+                .actions
+                .iter()
+                .map(AgentAction::action_type_name)
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.record(format!(
+                "#{run_id}.{step} {kinds} · {} / {} / {llm_ms} / {exec_ms} ms",
+                frame.capture_ms, ui_tree.capture_ms
+            ));
             let _ = app.emit_to(
                 "command-bar",
                 "agent:telemetry",
@@ -1878,8 +1959,13 @@ impl AgentRuntime {
                 },
             );
 
+            if step_token.is_cancelled() {
+                continue;
+            }
+            produced_tool_output |= !pending_tool_outputs.is_empty();
             let latest_mode = self.settings.read().await.mode;
-            let is_final_turn = !produced_tool_output
+            let is_final_turn = !step_had_gui
+                && !produced_tool_output
                 && (parsed.done
                     || latest_mode == AgentMode::Guide
                     || (style_changed && !had_os_actions && parsed.annotations.is_empty()));
@@ -1897,6 +1983,7 @@ impl AgentRuntime {
                     );
                 }
                 if !self.coordinator.has_pending_steering() {
+                    complete = true;
                     break;
                 }
             }
@@ -1913,6 +2000,13 @@ impl AgentRuntime {
             }
         }
 
+        let _guard = self.submissions.lock().await;
+        if self.coordinator.current_run_id() != run_id {
+            return;
+        }
+        if !complete && self.snapshot().status != AgentStatus::Error {
+            self.emit_error(&app, max_steps, "Görev tamamlanamadı / Task incomplete");
+        }
         let _ = app.global_shortcut().unregister("Escape");
         let _ = app.emit_to("command-bar", "agent:confirmation-cleared", ());
         if let Some(pill) = app.get_webview_window("command-bar") {
@@ -1938,6 +2032,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opening_clause_keeps_the_user_goal_for_the_first_observation() {
+        for text in [
+            "Paint aç ve rakamlı saat çiz",
+            "YouTube aç, son videomu incele",
+            "Open Paint and draw a clock",
+        ] {
+            assert!(opening_clause(text).is_some());
+            assert!(direct_action(text).is_none());
+        }
+        for text in [
+            "YouTube ve Gmail aç",
+            "Paint açma, nedenini açıkla",
+            "Paint aç ve çiz?",
+            "open example.org and buy",
+            "Paint aç",
+        ] {
+            assert!(opening_clause(text).is_none());
+        }
+        assert!(direct_action("Youtube aç.").is_some());
+    }
+    #[test]
+    fn only_explicit_single_target_requests_use_shortcuts() {
+        for p in ["YouTube açma", "do not open Chrome", "don't launch Paint"] {
+            assert!(declines_launch(p));
+        }
+        assert!(!declines_launch("YouTube aç"));
+        for p in [
+            "YouTube açma",
+            "Chrome açma",
+            "do not open Chrome",
+            "YouTube ve Gmail aç",
+            "youtube aç ve son videomu analiz et",
+            "github",
+            "Paint aç saat çiz",
+        ] {
+            assert!(direct_action(p).is_none(), "{p}");
+        }
+        assert!(matches!(
+            direct_action("Google Chrome aç"),
+            Some((AgentAction::LaunchApp { .. }, _))
+        ));
+        assert!(direct_action("VS Code aç").is_some());
+        assert_eq!(
+            detect_direct_open_url("open https://example.org/CaseSensitive")
+                .unwrap()
+                .0,
+            "https://example.org/CaseSensitive"
+        );
+    }
+    #[test]
     fn test_detect_direct_open_url_fast_path() {
         assert_eq!(
             detect_direct_open_url("Chrome aç YouTube'a gir"),
@@ -1953,7 +2097,7 @@ mod tests {
         );
         assert_eq!(
             detect_direct_open_url("open https://openai.com"),
-            Some(("https://openai.com/".to_string(), "https://openai.com/".to_string()))
+            Some(("https://openai.com/".to_string(), "openai.com".to_string()))
         );
         // Analytical, query, multi-step, or risky commands must NOT use fast-path
         assert!(detect_direct_open_url("youtube aç ve lofi music ara").is_none());

@@ -256,9 +256,8 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
     };
 
     let focused_win = copy_ax_attr(focused_app.as_ptr(), "AXFocusedWindow").unwrap_or(focused_app);
-    let window_title = redact_sensitive_text(
-        &get_ax_string(focused_win.as_ptr(), "AXTitle").unwrap_or_default(),
-    );
+    let window_title =
+        redact_sensitive_text(&get_ax_string(focused_win.as_ptr(), "AXTitle").unwrap_or_default());
 
     let mut elements = Vec::new();
     let mut queue = VecDeque::new();
@@ -300,8 +299,10 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
                                 )
                             {
                                 let (x, y, w, h) = rect_to_normalized(l, t, r, b, bounds);
-                                let enabled = get_ax_bool(node.as_ptr(), "AXEnabled").unwrap_or(true);
-                                let focused = get_ax_bool(node.as_ptr(), "AXFocused").unwrap_or(false);
+                                let enabled =
+                                    get_ax_bool(node.as_ptr(), "AXEnabled").unwrap_or(true);
+                                let focused =
+                                    get_ax_bool(node.as_ptr(), "AXFocused").unwrap_or(false);
                                 elements.push(UiElementSummary {
                                     id: elements.len(),
                                     role: role.to_string(),

@@ -111,6 +111,9 @@ async fn run_shell_command_with_env(
         combined = format!("(exit code {code})\n{combined}");
     }
 
+    if !output.status.success() {
+        return Err(format!("Command failed (exit {code})"));
+    }
     Ok(truncate_chars(&combined, 4000))
 }
 
@@ -225,9 +228,13 @@ fi
             if cancel.is_cancelled() {
                 return Err("Cancelled".to_string());
             }
-            let content = tokio::fs::read_to_string(path)
-                .await
-                .map_err(|e| format!("Dosya okunamadı ({path}): {e}"))?;
+            use tokio::io::AsyncReadExt;
+            let info=tokio::fs::metadata(path).await.map_err(|e|e.to_string())?;
+            if !info.is_file() || info.len()>1024*1024{return Err("Expected regular file up to 1 MiB".into())}
+            let file=tokio::fs::File::open(path).await.map_err(|e|e.to_string())?;
+            let mut content=String::new();
+            file.take(1024*1024+1).read_to_string(&mut content).await.map_err(|e|e.to_string())?;
+            if content.len()>1024*1024{return Err("File too large".into())}
             if content.trim().is_empty() {
                 Ok("(file is empty)".to_string())
             } else {
@@ -278,10 +285,10 @@ pub async fn run_system_control(
             "volume_down" => "osascript -e 'set volume output volume ((output volume of (get volume settings)) - 10)' && echo 'Volume down'".to_string(),
             "volume_mute" => "osascript -e 'set volume output muted (not (output muted of (get volume settings)))' && echo 'Volume mute toggled'".to_string(),
             "volume_set" => format!("osascript -e 'set volume output volume {val}' && echo 'Volume set to {val}%'"),
-            "media_play_pause" => "osascript -e 'tell application \"System Events\" to key code 16 using {command down}' 2>/dev/null; echo 'Media toggled'".to_string(),
-            "media_next" => "echo 'Media next'".to_string(),
-            "media_prev" => "echo 'Media previous'".to_string(),
-            "brightness_set" => format!("echo 'Brightness control requested ({val}%)'"),
+            "media_play_pause" => return Err("Unsupported on this platform".into()),
+            "media_next" => return Err("Unsupported on this platform".into()),
+            "media_prev" => return Err("Unsupported on this platform".into()),
+            "brightness_set" => return Err("Unsupported on this platform".into()),
             "dark_mode" => "osascript -e 'tell application \"System Events\" to tell appearance preferences to set dark mode to true' && echo 'Dark mode enabled'".to_string(),
             "light_mode" => "osascript -e 'tell application \"System Events\" to tell appearance preferences to set dark mode to false' && echo 'Light mode enabled'".to_string(),
             "lock_screen" => "pmset displaysleepnow && echo 'Screen locked'".to_string(),
@@ -296,14 +303,14 @@ pub async fn run_system_control(
             return Err("Cancelled".to_string());
         }
         let script = match cmd_norm.as_str() {
-            "volume_up" => "pactl set-sink-volume @DEFAULT_SINK@ +10% 2>/dev/null || echo 'Volume up'".to_string(),
-            "volume_down" => "pactl set-sink-volume @DEFAULT_SINK@ -10% 2>/dev/null || echo 'Volume down'".to_string(),
-            "volume_mute" => "pactl set-sink-mute @DEFAULT_SINK@ toggle 2>/dev/null || echo 'Volume mute toggled'".to_string(),
-            "volume_set" => format!("pactl set-sink-volume @DEFAULT_SINK@ {val}% 2>/dev/null || echo 'Volume set {val}%'"),
-            "media_play_pause" => "playerctl play-pause 2>/dev/null || echo 'Media play/pause'".to_string(),
-            "media_next" => "playerctl next 2>/dev/null || echo 'Media next'".to_string(),
-            "media_prev" => "playerctl previous 2>/dev/null || echo 'Media previous'".to_string(),
-            other => format!("echo 'System control: {other}'"),
+            "volume_up" => "pactl set-sink-volume @DEFAULT_SINK@ +10%".to_string(),
+            "volume_down" => "pactl set-sink-volume @DEFAULT_SINK@ -10%".to_string(),
+            "volume_mute" => "pactl set-sink-mute @DEFAULT_SINK@ toggle".to_string(),
+            "volume_set" => format!("pactl set-sink-volume @DEFAULT_SINK@ {val}%"),
+            "media_play_pause" => "playerctl play-pause".to_string(),
+            "media_next" => "playerctl next".to_string(),
+            "media_prev" => "playerctl previous".to_string(),
+            _ => return Err("Unsupported system control".into()),
         };
         run_shell_command(&script, Some(5_000), cancel).await
     }
@@ -326,14 +333,20 @@ pub fn clipboard_read_sync() -> Result<String, String> {
         if !output.status.success() {
             return Err("Clipboard okunamadı".to_string());
         }
-        return Ok(truncate_chars(&String::from_utf8_lossy(&output.stdout), 4000));
+        return Ok(truncate_chars(
+            &String::from_utf8_lossy(&output.stdout),
+            4000,
+        ));
     }
     #[cfg(target_os = "macos")]
     {
         let output = StdCommand::new("pbpaste")
             .output()
             .map_err(|e| format!("pbpaste failed: {e}"))?;
-        return Ok(truncate_chars(&String::from_utf8_lossy(&output.stdout), 4000));
+        return Ok(truncate_chars(
+            &String::from_utf8_lossy(&output.stdout),
+            4000,
+        ));
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
@@ -344,7 +357,10 @@ pub fn clipboard_read_sync() -> Result<String, String> {
         ] {
             if let Ok(output) = StdCommand::new(bin).args(args).output() {
                 if output.status.success() {
-                    return Ok(truncate_chars(&String::from_utf8_lossy(&output.stdout), 4000));
+                    return Ok(truncate_chars(
+                        &String::from_utf8_lossy(&output.stdout),
+                        4000,
+                    ));
                 }
             }
         }
@@ -372,7 +388,9 @@ pub fn clipboard_write_sync(text: &str) -> Result<(), String> {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(text.as_bytes());
         }
-        let status = child.wait().map_err(|e| format!("Clipboard wait failed: {e}"))?;
+        let status = child
+            .wait()
+            .map_err(|e| format!("Clipboard wait failed: {e}"))?;
         if status.success() {
             return Ok(());
         } else {
@@ -388,7 +406,9 @@ pub fn clipboard_write_sync(text: &str) -> Result<(), String> {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(text.as_bytes());
         }
-        let status = child.wait().map_err(|e| format!("pbcopy wait failed: {e}"))?;
+        let status = child
+            .wait()
+            .map_err(|e| format!("pbcopy wait failed: {e}"))?;
         if status.success() {
             return Ok(());
         } else {
@@ -454,6 +474,13 @@ mod tests {
         assert!(err.contains("timed out"));
     }
 
+    #[tokio::test]
+    async fn nonzero_exit_is_not_success() {
+        let err = run_shell_command("exit 7", None, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(err.contains("exit 7"));
+    }
     #[tokio::test]
     async fn test_system_query_read_file() {
         let cancel = CancellationToken::new();

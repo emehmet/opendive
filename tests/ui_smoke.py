@@ -1,0 +1,90 @@
+"""Run with Vite on port 1420. Desktop commands are stubbed in Chromium."""
+
+import os
+import shutil
+from playwright.sync_api import sync_playwright
+
+with sync_playwright() as p:
+    b = p.chromium.launch(
+        executable_path=os.getenv("CHROMIUM") or shutil.which("chromium"), headless=True
+    )
+    page = b.new_page()
+    page.set_default_timeout(8000)
+    errors = []
+    page.on("pageerror", lambda x: errors.append(str(x)))
+    for w, h in [(540, 660), (480, 540), (900, 900)]:
+        page.set_viewport_size({"width": w, "height": h})
+        page.goto("http://localhost:1420/?window=settings")
+        page.wait_for_selector("button")
+        page.mouse.move(225, 330)
+        page.mouse.wheel(0, 3000)
+        page.wait_for_timeout(350)
+        print(
+            w,
+            h,
+            page.evaluate(
+                """() => {let a=document.querySelector('.opendive-scroll'),s=[...document.querySelectorAll('button')].at(-1);return [a.clientHeight,a.scrollHeight,a.scrollTop,s.innerText,s.getBoundingClientRect().top]}"""
+            ),
+        )
+        assert page.locator("button").last.bounding_box()["y"] < h - 25
+        assert page.locator(".opendive-scroll").first.evaluate(
+            "(e)=>e.scrollHeight<=e.clientHeight || e.scrollTop>0"
+        )
+        page.get_by_text("English", exact=True).click()
+        page.get_by_text("Ollama", exact=True).click()
+        assert page.get_by_text("qwen2.5vl:7b", exact=True).count() == 1
+        assert page.get_by_text("Save", exact=True).count() == 1
+    page.set_viewport_size({"width": 380, "height": 236})
+    page.add_init_script("""window.calls=[]; window.handlers={};window.fire=(name,payload)=>handlers[name]({payload});
+ window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener(){}};
+ window.__TAURI_INTERNALS__={transformCallback:f=>f,invoke:async(cmd,a)=>{
+ if(cmd==='plugin:event|listen'){handlers[a.event]=a.handler;return 1}
+ if(cmd==='get_settings')throw Error('use defaults');
+ if(cmd==='get_agent_snapshot')return {active:true,status:'thinking',detail:'Test'};
+ if(cmd==='transcribe_audio')return new Promise(r=>window.finishSTT=r);
+ calls.push(cmd); }};
+ window.SpeechRecognition=window.webkitSpeechRecognition=class {start(){window.testSpeech=this} stop(){this.onend()}};
+ """)
+    page.goto("http://localhost:1420/?window=command")
+    page.wait_for_selector("button")
+    page.evaluate(
+        """fire("agent:confirmation-required",{id:4,run_id:1,reasons:["General reason","Second reason"],actions:[{type:"type_text",text:"Test output"}],window_title:"Test title",overlay_text:"Plan"})"""
+    )
+    page.wait_for_timeout(200)
+    print("confirm", page.locator("body").inner_text())
+    assert "Second reason" in page.locator("body").inner_text()
+    assert "Test output" in page.locator("body").inner_text()
+    page.evaluate('fire("agent:confirmation-cleared",{})')
+    page.locator("div[role=button]").click()
+    page.wait_for_function("window.testSpeech !== undefined")
+    page.evaluate('testSpeech.onresult({results:[[{transcript:"test"}]]})')
+    page.locator("button").first.click()
+    page.wait_for_timeout(2500)
+    print("post-stop", page.evaluate("calls"))
+    assert "emergency_stop" in page.evaluate("calls")
+    assert "submit_prompt" not in page.evaluate("calls")
+    page.locator("div[role=button]").click(modifiers=["Shift"])
+    page.get_by_label("Command").fill("Hello")
+    page.keyboard.press("Enter")
+    page.wait_for_function('calls.includes("submit_prompt")')
+    page.evaluate("""window.testSpeech = null;
+ fire("settings:updated",{language:"en",voice_engine:"text",configured_providers:{gemini:true},voice_reply_enabled:true,hands_free_steering:true});
+ """)
+    page.wait_for_timeout(150)
+    page.locator("div[role=button]").click()
+    page.get_by_label("Command").wait_for()
+    page.evaluate('fire("agent:reply",{speak:true,text:"Silent"})')
+    page.wait_for_timeout(150)
+    assert page.evaluate("testSpeech === null && !calls.includes('synthesize_speech')")
+    print("Text-only mode OK")
+    page.goto("http://localhost:1420/?window=overlay")
+    page.wait_for_function('!!handlers["overlay:render"]')
+    page.evaluate(
+        'fire("overlay:render",{mode:"guide",annotations:[],overlay_text:"Test overlay"})'
+    )
+    page.wait_for_selector("text=Test overlay")
+    page.evaluate('fire("overlay:clear",{})')
+    page.wait_for_selector("text=Test overlay", state="detached")
+    print("overlay OK")
+    assert not errors, errors
+    b.close()

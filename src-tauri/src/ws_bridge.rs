@@ -15,10 +15,10 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
 pub const DEFAULT_BRIDGE_PORT: u16 = 47821;
-const MAX_CLIENTS: usize = 4;
+const MAX_CLIENTS: usize = 1;
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-const DOM_TTL: Duration = Duration::from_secs(30);
+const DOM_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DomElement {
@@ -42,6 +42,22 @@ pub struct DomSnapshot {
     pub title: String,
     #[serde(default)]
     pub elements: Vec<DomElement>,
+}
+
+impl DomSnapshot {
+    pub fn matches(&self, window: &str) -> bool {
+        let title = self.title.trim();
+        if title.is_empty() {
+            return false;
+        }
+        let candidate = window
+            .trim()
+            .strip_suffix(" - Google Chrome")
+            .or_else(|| window.trim().strip_suffix(" - Microsoft Edge"))
+            .or_else(|| window.trim().strip_suffix(" — Mozilla Firefox"))
+            .unwrap_or(window.trim());
+        candidate == title || crate::ui_tree::redact_sensitive_text(title) == candidate
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -128,7 +144,10 @@ fn extract_header_token(req: &Request) -> (Option<String>, Option<String>) {
     }
     if let Some(auth) = req.headers().get("authorization") {
         if let Ok(s) = auth.to_str() {
-            if let Some(token) = s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")) {
+            if let Some(token) = s
+                .strip_prefix("Bearer ")
+                .or_else(|| s.strip_prefix("bearer "))
+            {
                 let trimmed = token.trim();
                 if !trimmed.is_empty() {
                     return (Some(trimmed.to_string()), None);
@@ -185,27 +204,39 @@ impl WsBridge {
         *self.latest_dom_snapshot.write().await = None;
     }
 
-    pub async fn format_dom_for_llm(&self) -> Option<String> {
+    pub async fn current_page(&self) -> Option<DomSnapshot> {
         let guard = self.latest_dom_snapshot.read().await;
         let timed = guard.as_ref()?;
-        if timed.captured_at.elapsed() > DOM_TTL {
+        (timed.captured_at.elapsed() <= DOM_TTL
+            && self.connected_clients.load(Ordering::SeqCst) == 1)
+            .then(|| timed.snapshot.clone())
+    }
+
+    pub async fn format_dom_for_llm(&self, window: &str) -> Option<String> {
+        use crate::ui_tree::redact_sensitive_text;
+        let snap = self.current_page().await?;
+        if !snap.matches(window) {
             return None;
         }
-        let snap = &timed.snapshot;
+        let mut url = url::Url::parse(&snap.url).ok()?;
+        if !matches!(url.scheme(), "https" | "http")
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return None;
+        }
+        url.set_query(None);
+        url.set_fragment(None);
         let mut out = format!(
-            "Chrome/Edge Extension DOM Bridge: \"{}\" ({})",
-            truncate_str(&snap.title, 120),
-            truncate_str(&snap.url, 200)
+            "Shared page (current sample only): {} ({})",
+            redact_sensitive_text(&snap.title),
+            truncate_str(url.as_str(), 200)
         );
-        for (idx, el) in snap.elements.iter().take(40).enumerate() {
+        for el in snap.elements.iter().take(40) {
             out.push_str(&format!(
-                "\n- dom#{} <{}> \"{}\" ({}) @ ({},{})",
-                idx,
-                truncate_str(&el.tag, 24),
-                truncate_str(&el.text, 80),
-                truncate_str(&el.selector, 80),
-                el.x.min(1000),
-                el.y.min(1000)
+                "\n- {} {}",
+                redact_sensitive_text(&el.tag),
+                redact_sensitive_text(&el.text)
             ));
         }
         Some(out)
@@ -264,10 +295,7 @@ async fn handle_connection(bridge: Arc<WsBridge>, stream: TcpStream) -> Result<(
                 .unwrap());
         }
 
-        let origin = req
-            .headers()
-            .get("origin")
-            .and_then(|v| v.to_str().ok());
+        let origin = req.headers().get("origin").and_then(|v| v.to_str().ok());
         if !is_allowed_origin(origin) {
             return Err(HttpResponse::builder()
                 .status(403)
@@ -309,7 +337,10 @@ async fn handle_connection(bridge: Arc<WsBridge>, stream: TcpStream) -> Result<(
     .map_err(|_| "WS handshake timed out".to_string())?
     .map_err(|e| format!("WS handshake rejected: {e}"))?;
 
-    bridge.connected_clients.fetch_add(1, Ordering::SeqCst);
+    bridge
+        .connected_clients
+        .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+        .map_err(|_| "A browser is already paired".to_string())?;
     let mut cmd_rx = bridge.cmd_tx.subscribe();
 
     loop {
@@ -370,10 +401,8 @@ async fn handle_connection(bridge: Arc<WsBridge>, stream: TcpStream) -> Result<(
         }
     }
 
-    bridge.connected_clients.fetch_sub(1, Ordering::SeqCst);
-    if bridge.connected_clients.load(Ordering::SeqCst) == 0 {
-        bridge.clear_dom_snapshot().await;
-    }
+    bridge.clear_dom_snapshot().await;
+    bridge.connected_clients.store(0, Ordering::SeqCst);
     Ok(())
 }
 
@@ -383,6 +412,36 @@ mod tests {
     use tokio_tungstenite::connect_async;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+    #[tokio::test]
+    async fn extension_subprotocol_pairs_and_disconnect_clears_shared_page() {
+        let (bridge, port) = start_ws_bridge(0).await.unwrap();
+        let mut req = format!("ws://127.0.0.1:{port}/")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert("Origin", "chrome-extension://abc".parse().unwrap());
+        let proto = format!("opendive-token.{}", bridge.token);
+        req.headers_mut()
+            .insert("Sec-WebSocket-Protocol", proto.parse().unwrap());
+        let (mut client, res) = connect_async(req).await.unwrap();
+        assert_eq!(res.headers()["sec-websocket-protocol"], proto);
+        client.send(Message::Text(r#"{"type":"dom_snapshot","url":"https://www.youtube.com/shorts/AbC12345678","title":"Clip - YouTube","elements":[{"tag":"time","text":"2s / 10s"}]}"#.into())).await.unwrap();
+        client.next().await.unwrap().unwrap();
+        let title = "Clip - YouTube - Google Chrome";
+        assert!(bridge
+            .format_dom_for_llm(title)
+            .await
+            .unwrap()
+            .contains("2s / 10s"));
+        client.close(None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bridge.current_page().await.is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
     #[tokio::test]
     async fn test_ws_bridge_rejects_query_token_and_bad_origin_and_accepts_header() {
         let (bridge, port) = start_ws_bridge(0).await.expect("bind ephemeral ws port");
@@ -394,7 +453,9 @@ mod tests {
         assert!(query_res.is_err(), "query param tokens must be rejected");
 
         // 2. Malicious web Origin MUST be rejected with 403
-        let mut bad_orig_req = format!("ws://127.0.0.1:{port}/").into_client_request().unwrap();
+        let mut bad_orig_req = format!("ws://127.0.0.1:{port}/")
+            .into_client_request()
+            .unwrap();
         bad_orig_req.headers_mut().insert(
             "Authorization",
             format!("Bearer {}", bridge.token).parse().unwrap(),
@@ -405,11 +466,12 @@ mod tests {
         assert!(connect_async(bad_orig_req).await.is_err());
 
         // 3. Valid extension Origin + header token succeeds
-        let mut ok_req = format!("ws://127.0.0.1:{port}/").into_client_request().unwrap();
-        ok_req.headers_mut().insert(
-            "X-OpenDive-Token",
-            bridge.token.parse().unwrap(),
-        );
+        let mut ok_req = format!("ws://127.0.0.1:{port}/")
+            .into_client_request()
+            .unwrap();
+        ok_req
+            .headers_mut()
+            .insert("X-OpenDive-Token", bridge.token.parse().unwrap());
         ok_req
             .headers_mut()
             .insert("Origin", "chrome-extension://abcdef123456".parse().unwrap());
@@ -428,7 +490,7 @@ mod tests {
         // 4. DOM snapshot ingestion + clear
         let snap = serde_json::json!({
             "type": "dom_snapshot",
-            "url": "https://example.com",
+            "url": "https://example.com/?token=sensitive",
             "title": "Example Page",
             "elements": [
                 { "tag": "button", "text": "Sign In", "selector": "#login", "x": 500, "y": 400 }
@@ -442,13 +504,29 @@ mod tests {
         assert!(ack.to_text().unwrap().contains("ack"));
 
         let dom_text = bridge
-            .format_dom_for_llm()
+            .format_dom_for_llm("Example Page - Google Chrome")
             .await
             .expect("dom snapshot stored");
         assert!(dom_text.contains("Example Page"));
         assert!(dom_text.contains("Sign In"));
+        assert!(!dom_text.contains("sensitive"));
+        assert!(bridge
+            .format_dom_for_llm("Other tab - Google Chrome")
+            .await
+            .is_none());
+        bridge
+            .latest_dom_snapshot
+            .write()
+            .await
+            .as_mut()
+            .unwrap()
+            .captured_at = Instant::now() - DOM_TTL - Duration::from_secs(1);
+        assert!(bridge.current_page().await.is_none());
 
         bridge.clear_dom_snapshot().await;
-        assert!(bridge.format_dom_for_llm().await.is_none());
+        assert!(bridge
+            .format_dom_for_llm("Example Page - Google Chrome")
+            .await
+            .is_none());
     }
 }

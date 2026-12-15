@@ -83,9 +83,7 @@ fn read_ui_tree_inner(bounds: MonitorBounds) -> UiTreeSnapshot {
     let mut window_root: Option<UIElement> = None;
     if focused_is_own {
         if let Some(ext_hwnd) = platform_win::last_external_hwnd() {
-            window_root = automation
-                .element_from_handle(Handle::from(ext_hwnd))
-                .ok();
+            window_root = automation.element_from_handle(Handle::from(ext_hwnd)).ok();
         }
     } else if let Some(mut cur) = focused {
         for _ in 0..12 {
@@ -108,9 +106,7 @@ fn read_ui_tree_inner(bounds: MonitorBounds) -> UiTreeSnapshot {
 
     if window_root.is_none() {
         if let Some(ext_hwnd) = platform_win::last_external_hwnd() {
-            window_root = automation
-                .element_from_handle(Handle::from(ext_hwnd))
-                .ok();
+            window_root = automation.element_from_handle(Handle::from(ext_hwnd)).ok();
         }
     }
 
@@ -229,12 +225,30 @@ fn read_ui_tree_inner(bounds: MonitorBounds) -> UiTreeSnapshot {
     }
 }
 
-/// Hard-bounded Windows UIA scan (max 400ms, depth 4, 60 elements) so slow apps never stall OpenDive.
+// A timeout stops waiting, but cannot terminate a blocked COM call.
+static SCANNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+struct ScanGuard;
+impl Drop for ScanGuard {
+    fn drop(&mut self) {
+        SCANNING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+/// Bound both the wait time and the number of outstanding UIA workers.
 pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
     let started = Instant::now();
+    if SCANNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return UiTreeSnapshot {
+            window_title: String::new(),
+            platform: "windows-uia".into(),
+            elements: vec![],
+            capture_ms: 0,
+            permission_warning: Some("UI Automation still busy".into()),
+        };
+    }
     let bounds_copy = *bounds;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
+        let _guard = ScanGuard;
         let snap = read_ui_tree_inner(bounds_copy);
         let _ = tx.send(snap);
     });

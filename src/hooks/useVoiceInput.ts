@@ -104,6 +104,7 @@ export function useVoiceInput({
     0, 0, 0, 0,
   ]);
 
+  const generation = useRef(0);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -164,8 +165,13 @@ export function useVoiceInput({
   }, []);
 
   const cleanupMedia = useCallback(() => {
+    generation.current++;
     stopBargeInMonitor();
     stopMetering();
+    setListening(false);
+    setTranscribing(false);
+    setInterimText("");
+    chunksRef.current = [];
     if (recognitionRef.current) {
       try {
         recognitionRef.current.stop();
@@ -200,7 +206,10 @@ export function useVoiceInput({
       } catch {
         // ignore
       }
-    } else if (recorderRef.current && recorderRef.current.state !== "inactive") {
+    } else if (
+      recorderRef.current &&
+      recorderRef.current.state !== "inactive"
+    ) {
       try {
         recorderRef.current.stop();
       } catch {
@@ -216,6 +225,7 @@ export function useVoiceInput({
       preDetectedSpeech: boolean
     ) => {
       try {
+        const id = ++generation.current;
         streamRef.current = stream;
         chunksRef.current = [];
         speechDetectedRef.current = preDetectedSpeech;
@@ -239,12 +249,13 @@ export function useVoiceInput({
         recorderRef.current = rec;
 
         rec.ondataavailable = (ev) => {
-          if (ev.data.size > 0) {
+          if (id === generation.current && ev.data.size > 0) {
             chunksRef.current.push(ev.data);
           }
         };
 
         rec.onstop = async () => {
+          if (id !== generation.current) return;
           setListening(false);
           stopMetering();
           const blob = new Blob(chunksRef.current, { type: mimeType });
@@ -262,20 +273,20 @@ export function useVoiceInput({
           setTranscribing(true);
           try {
             const audioBase64 = await blobToBase64(blob);
+            if (id !== generation.current) return;
             const transcript = await invokeCmd<string>("transcribe_audio", {
               audioBase64,
               mimeType: mimeType.split(";")[0],
               engine,
             });
-            if (transcript.trim()) {
+            if (id === generation.current && transcript.trim()) {
               callbackRef.current(transcript.trim());
             }
           } catch (err) {
-            setVoiceError(
-              err instanceof Error ? err.message : String(err)
-            );
+            if (id !== generation.current) return;
+            setVoiceError(err instanceof Error ? err.message : String(err));
           } finally {
-            setTranscribing(false);
+            if (id === generation.current) setTranscribing(false);
           }
         };
 
@@ -304,7 +315,10 @@ export function useVoiceInput({
           let smoothBands: [number, number, number, number] = [0, 0, 0, 0];
 
           vadIntervalRef.current = setInterval(() => {
-            if (!recorderRef.current || recorderRef.current.state !== "recording") {
+            if (
+              !recorderRef.current ||
+              recorderRef.current.state !== "recording"
+            ) {
               return;
             }
             const now = performance.now();
@@ -391,7 +405,10 @@ export function useVoiceInput({
         }
 
         maxTimerRef.current = setTimeout(() => {
-          if (recorderRef.current && recorderRef.current.state === "recording") {
+          if (
+            recorderRef.current &&
+            recorderRef.current.state === "recording"
+          ) {
             recorderRef.current.stop();
           }
         }, 60000);
@@ -414,12 +431,17 @@ export function useVoiceInput({
   const startMediaRecorder = useCallback(
     async (engine: "auto" | "whisper" | "gemini") => {
       try {
+        const id = ++generation.current;
         stopBargeInMonitor();
         beforeStartRef.current?.();
         setVoiceError(null);
         const stream = await navigator.mediaDevices.getUserMedia({
           audio: AUDIO_CONSTRAINTS,
         });
+        if (id !== generation.current) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
         beginRecordingFromStream(stream, engine, false);
       } catch (err) {
         stopMetering();
@@ -446,6 +468,7 @@ export function useVoiceInput({
       return;
     }
 
+    const watchId = generation.current;
     let cancelled = false;
     const armTimer = setTimeout(async () => {
       try {
@@ -456,7 +479,7 @@ export function useVoiceInput({
         const stream = await navigator.mediaDevices.getUserMedia({
           audio: AUDIO_CONSTRAINTS,
         });
-        if (cancelled) {
+        if (cancelled || watchId !== generation.current) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
@@ -477,7 +500,7 @@ export function useVoiceInput({
         let lastTickAt = performance.now();
 
         bargeIntervalRef.current = setInterval(() => {
-          if (cancelled) return;
+          if (cancelled || watchId !== generation.current) return;
           const now = performance.now();
           const dt = Math.max(10, now - lastTickAt);
           lastTickAt = now;
@@ -546,6 +569,7 @@ export function useVoiceInput({
 
     stopBargeInMonitor();
     beforeStartRef.current?.();
+    const id = ++generation.current;
     const rec = new Ctor();
     rec.lang = language === "en" ? "en-US" : "tr-TR";
     rec.continuous = true;
@@ -562,6 +586,7 @@ export function useVoiceInput({
     };
 
     rec.onresult = (ev) => {
+      if (id !== generation.current) return;
       const parts: string[] = [];
       for (let i = 0; i < ev.results.length; i++) {
         const txt = ev.results[i][0]?.transcript?.trim() ?? "";
@@ -588,6 +613,7 @@ export function useVoiceInput({
     };
 
     rec.onerror = (ev) => {
+      if (id !== generation.current) return;
       clearWsTimer();
       const code = ev.error || "speech_error";
       setListening(false);
@@ -608,6 +634,7 @@ export function useVoiceInput({
     };
 
     rec.onend = () => {
+      if (id !== generation.current) return;
       clearWsTimer();
       if (fellBack) return;
       setListening(false);
@@ -658,7 +685,13 @@ export function useVoiceInput({
     if (!ok) {
       void startMediaRecorder("auto");
     }
-  }, [listening, voiceEngine, stopListening, startMediaRecorder, startWebSpeech]);
+  }, [
+    listening,
+    voiceEngine,
+    stopListening,
+    startMediaRecorder,
+    startWebSpeech,
+  ]);
 
   return {
     listening,
@@ -669,5 +702,6 @@ export function useVoiceInput({
     bands,
     toggleVoice,
     stopListening,
+    cancelVoice: cleanupMedia,
   };
 }

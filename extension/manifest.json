@@ -1,0 +1,9 @@
+{
+  "manifest_version": 3,
+  "name": "OpenDive · Share a Short",
+  "version": "0.5.0",
+  "description": "Temporarily share the current YouTube Short’s title, playback time and visible captions with local OpenDive.",
+  "permissions": ["activeTab", "scripting"],
+  "action": { "default_popup": "popup.html" },
+  "background": { "service_worker": "worker.js" }
+}

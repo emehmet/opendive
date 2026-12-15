@@ -2,7 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Square, Volume2, X } from "lucide-react";
 import { getCopy } from "../i18n";
-import { invokeCmd, isTauriRuntime, useTauriEvent } from "../hooks/useTauriEvents";
+import {
+  invokeCmd,
+  isTauriRuntime,
+  useTauriEvent,
+} from "../hooks/useTauriEvents";
 import { useVoiceInput } from "../hooks/useVoiceInput";
 import { useVoiceOutput } from "../hooks/useVoiceOutput";
 import type {
@@ -27,7 +31,7 @@ const DEFAULT_SETTINGS: PublicSettings = {
   masked_keys: {},
   ollama_base_url: "http://127.0.0.1:11434/v1",
   openai_base_url: "https://api.openai.com/v1",
-  mode: "autonomous",
+  mode: "guide",
   mouse_speed: "normal",
   model_speed: "balanced",
   custom_instructions: "",
@@ -46,7 +50,8 @@ const DEFAULT_SETTINGS: PublicSettings = {
     max_width: 580,
   },
   max_steps: 25,
-  confirm_sensitive_actions: false,
+  confirm_sensitive_actions: true,
+  learning_enabled: true,
   voice_reply_enabled: true,
   hands_free_steering: true,
 };
@@ -72,7 +77,10 @@ function buildWaveRingPath(
       Math.sin(theta * 3 + phase) * 0.55 + Math.cos(theta * 2 - phase) * 0.45;
     const radius =
       baseR +
-      activeEnergy * amplitudeScale * (0.35 + bandBlend * 1.15) * (0.65 + 0.35 * wave);
+      activeEnergy *
+        amplitudeScale *
+        (0.35 + bandBlend * 1.15) *
+        (0.65 + 0.35 * wave);
     pts.push([cx + Math.cos(theta) * radius, cy + Math.sin(theta) * radius]);
   }
   let d = "";
@@ -97,6 +105,8 @@ export function CommandBar() {
   const [status, setStatus] = useState<AgentStatus>("idle");
   const [active, setActive] = useState(false);
   const [phaseDetail, setPhaseDetail] = useState("");
+  const [typing, setTyping] = useState(false);
+  const [typed, setTyped] = useState("");
   const [replyText, setReplyText] = useState("");
   const [confirmation, setConfirmation] =
     useState<ConfirmationRequestEvent | null>(null);
@@ -134,7 +144,7 @@ export function CommandBar() {
   }, []);
 
   const submitVoiceCommand = useCallback(
-    async (raw: string) => {
+    async (raw: string, source = "voice") => {
       const prompt = raw.trim();
       if (!prompt || !isTauriRuntime()) return;
       setErrorText(null);
@@ -146,11 +156,9 @@ export function CommandBar() {
             ? "Steering..."
             : "Yönlendiriliyor..."
         );
-        await invokeCmd("steer_agent", { prompt, source: "voice" }).catch(
-          (err) => {
-            setErrorText(err instanceof Error ? err.message : String(err));
-          }
-        );
+        await invokeCmd("steer_agent", { prompt, source }).catch((err) => {
+          setErrorText(err instanceof Error ? err.message : String(err));
+        });
       } else {
         setReplyText("");
         setActive(true);
@@ -158,7 +166,7 @@ export function CommandBar() {
         setPhaseDetail(t.statusLabels.capturing);
         await invokeCmd<boolean>("submit_prompt", {
           prompt,
-          source: "voice",
+          source,
         }).catch((err) => {
           setActive(false);
           setStatus("error");
@@ -181,12 +189,17 @@ export function CommandBar() {
     voiceError,
     audioLevel,
     bands,
-    toggleVoice,
+    toggleVoice: startVoice,
+    cancelVoice,
   } = useVoiceInput({
     voiceEngine: settings.voice_engine,
     language: settings.language,
     hasCloudVoiceKey,
-    bargeInEnabled: active && settings.hands_free_steering && hasCloudVoiceKey,
+    bargeInEnabled:
+      settings.voice_engine !== "text" &&
+      active &&
+      settings.hands_free_steering &&
+      hasCloudVoiceKey,
     bargeInBlocked: speaking || Boolean(confirmation),
     onTranscriptReady: (transcript) => {
       void submitVoiceCommand(transcript);
@@ -197,11 +210,20 @@ export function CommandBar() {
     },
   });
 
+  useEffect(() => {
+    if (settings.voice_engine === "text") {
+      cancelVoice();
+      stopSpeaking();
+    }
+  }, [settings.voice_engine, cancelVoice, stopSpeaking]);
+  const toggleVoice = () =>
+    settings.voice_engine === "text" ? setTyping(true) : startVoice();
   const toggleVoiceRef = useRef(toggleVoice);
   toggleVoiceRef.current = toggleVoice;
 
   const hasUnderlayCard = Boolean(
-    confirmation ||
+    typing ||
+      confirmation ||
       errorText ||
       listening ||
       transcribing ||
@@ -220,7 +242,7 @@ export function CommandBar() {
     }
     if (hasUnderlayCard) {
       const width = isLongReply ? 436 : 380;
-      const height = confirmation ? 236 : isLongReply ? 330 : 224;
+      const height = confirmation ? 356 : isLongReply ? 330 : 224;
       void invokeCmd("resize_command_bar", {
         width,
         height,
@@ -265,6 +287,7 @@ export function CommandBar() {
   }, [replyText, active, speaking, listening, transcribing]);
 
   const handleStop = useCallback(async () => {
+    cancelVoice();
     stopSpeaking();
     setConfirmation(null);
     setActive(false);
@@ -273,7 +296,7 @@ export function CommandBar() {
     if (isTauriRuntime()) {
       await invokeCmd("emergency_stop").catch(() => {});
     }
-  }, [stopSpeaking]);
+  }, [stopSpeaking, cancelVoice]);
 
   const handleConfirm = useCallback(async (approved: boolean) => {
     const req = confirmationRef.current;
@@ -301,7 +324,7 @@ export function CommandBar() {
       stopSpeaking();
     }
     toggleVoiceRef.current();
-  }, [stopSpeaking]);
+  }, [stopSpeaking, cancelVoice]);
 
   const onStatus = useCallback((ev: StatusEvent) => {
     setStatus(ev.status);
@@ -316,7 +339,11 @@ export function CommandBar() {
     (ev: AgentReplyEvent) => {
       if (ev.text?.trim()) {
         setReplyText(ev.text.trim());
-        if (ev.speak && settingsRef.current.voice_reply_enabled) {
+        if (
+          ev.speak &&
+          settingsRef.current.voice_engine !== "text" &&
+          settingsRef.current.voice_reply_enabled
+        ) {
           speak(ev.text.trim());
         }
       }
@@ -324,25 +351,23 @@ export function CommandBar() {
     [speak]
   );
 
-  const onConfirmationRequired = useCallback(
-    (ev: ConfirmationRequestEvent) => {
-      setConfirmation(ev);
-      setErrorText(null);
-    },
-    []
-  );
+  const onConfirmationRequired = useCallback((ev: ConfirmationRequestEvent) => {
+    setConfirmation(ev);
+    setErrorText(null);
+  }, []);
 
   const onConfirmationCleared = useCallback(() => {
     setConfirmation(null);
   }, []);
 
   const onStopped = useCallback(() => {
+    cancelVoice();
     stopSpeaking();
     setActive(false);
     setStatus("idle");
     setPhaseDetail("");
     setConfirmation(null);
-  }, [stopSpeaking]);
+  }, [stopSpeaking, cancelVoice]);
 
   const onAgentError = useCallback((ev: AgentErrorEvent) => {
     setErrorText(ev.message);
@@ -362,7 +387,24 @@ export function CommandBar() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        (e.key === "t" || e.key === "T") &&
+        !typing &&
+        !confirmationRef.current &&
+        !e.metaKey &&
+        !e.ctrlKey
+      ) {
+        e.preventDefault();
+        cancelVoice();
+        stopSpeaking();
+        setTyping(true);
+        return;
+      }
       if (e.key !== "Escape") return;
+      if (typing) {
+        setTyping(false);
+        return;
+      }
       if (confirmationRef.current) {
         e.preventDefault();
         void handleConfirm(false);
@@ -377,10 +419,10 @@ export function CommandBar() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleConfirm, handleStop]);
+  }, [handleConfirm, handleStop, typing, cancelVoice, stopSpeaking]);
 
   const handleOrbPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || e.shiftKey) return;
     dragRef.current = { x: e.clientX, y: e.clientY, dragged: false };
   };
 
@@ -391,7 +433,9 @@ export function CommandBar() {
       drag.dragged = true;
       dragRef.current = null;
       if (isTauriRuntime()) {
-        void getCurrentWindow().startDragging().catch(() => {});
+        void getCurrentWindow()
+          .startDragging()
+          .catch(() => {});
       }
     }
   };
@@ -459,7 +503,13 @@ export function CommandBar() {
               className="pointer-events-none absolute w-[70px] h-[70px] opendive-aura-spin"
             >
               <defs>
-                <linearGradient id="opendiveAuraGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                <linearGradient
+                  id="opendiveAuraGrad"
+                  x1="0%"
+                  y1="0%"
+                  x2="100%"
+                  y2="100%"
+                >
                   <stop offset="0%" stopColor="rgba(125,211,252,0.92)" />
                   <stop offset="50%" stopColor="rgba(255,255,255,0.75)" />
                   <stop offset="100%" stopColor="rgba(56,189,248,0.08)" />
@@ -532,6 +582,13 @@ export function CommandBar() {
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
               toggleVoice();
+            }
+          }}
+          onClick={(e) => {
+            if (e.shiftKey) {
+              cancelVoice();
+              stopSpeaking();
+              setTyping(true);
             }
           }}
           onContextMenu={(e) => {
@@ -617,15 +674,43 @@ export function CommandBar() {
         </div>
       </div>
 
+      {typing && !confirmation && (
+        <form
+          className="flex gap-2 p-2 bg-zinc-900 rounded-xl"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (typed.trim()) {
+              void submitVoiceCommand(typed, "text");
+              setTyping(false);
+              setTyped("");
+            }
+          }}
+        >
+          <input
+            autoFocus
+            aria-label="Command"
+            className="px-2"
+            value={typed}
+            onChange={(e) => setTyped(e.target.value)}
+          />
+          <button type="submit">↵</button>
+          <button type="button" onClick={() => setTyping(false)}>
+            ×
+          </button>
+        </form>
+      )}
       {/* Directly Below-Orb Compact Confirmation Strip (only if user opted in) */}
       {confirmation && (
         <div className="w-[336px] mt-1 rounded-2xl bg-[#16161a]/95 border border-amber-400/35 backdrop-blur-2xl px-3 py-2 shadow-[0_12px_28px_rgba(0,0,0,0.6)] flex items-center justify-between gap-2 opendive-fade-in">
-          <div className="min-w-0 flex-1">
-            <p className="text-[11px] font-medium text-amber-200 line-clamp-2">
-              {confirmSummary}
+          <div className="min-w-0 flex-1 max-h-[186px] overflow-y-auto opendive-scroll break-words">
+            <p className="text-[11px] font-medium text-amber-200">
+              {confirmation.reasons.join(" • ") || confirmSummary}
             </p>
+            <pre className="text-[10px] whitespace-pre-wrap break-all select-text">
+              {confirmation.actions.map((a) => JSON.stringify(a)).join("\n")}
+            </pre>
             {confirmation.window_title && (
-              <p className="text-[10px] text-white/45 truncate">
+              <p className="text-[10px] text-white/70">
                 {t.targetWindow}: {confirmation.window_title}
               </p>
             )}
@@ -650,7 +735,7 @@ export function CommandBar() {
       )}
 
       {/* Error Strip beneath orb */}
-      {!confirmation && errorText && (
+      {!typing && !confirmation && errorText && (
         <div className="w-[336px] mt-1 rounded-2xl bg-[#271217]/95 border border-rose-500/35 backdrop-blur-xl px-3 py-1.5 shadow-lg flex items-center justify-between gap-2 opendive-fade-in">
           <span className="text-[11px] text-rose-200 max-h-[84px] overflow-y-auto opendive-scroll">
             {errorText}
@@ -666,7 +751,7 @@ export function CommandBar() {
       )}
 
       {/* Under-Orb Spoken/Written Reply or Live Listening/Status Caption */}
-      {!confirmation && !errorText && bubbleText && (
+      {!typing && !confirmation && !errorText && bubbleText && (
         <div className="max-w-[404px] mt-1 rounded-2xl bg-[#151519]/92 border border-white/[0.13] backdrop-blur-2xl px-3.5 py-2 shadow-[0_12px_28px_rgba(0,0,0,0.55)] flex items-start gap-2 opendive-fade-in">
           {speaking && !active && !listening && (
             <Volume2 className="w-3.5 h-3.5 text-sky-300 shrink-0 mt-0.5 animate-pulse" />
