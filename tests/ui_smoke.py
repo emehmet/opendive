@@ -40,13 +40,44 @@ with sync_playwright() as p:
  window.__TAURI_INTERNALS__={transformCallback:f=>f,invoke:async(cmd,a)=>{
  if(cmd==='plugin:event|listen'){handlers[a.event]=a.handler;return 1}
  if(cmd==='get_settings')throw Error('use defaults');
+ if(cmd==='diagnostics'||cmd==='learning_summary')return [];
+ if(cmd==='mcp_session')return a.enabled?{url:"http://127.0.0.1:12121/mcp",token:"private-secret"}:null;
+ if(cmd==='save_settings_cmd'){window.saved=a.settings;throw Error("stubbed save")}
+ if(cmd==='resolve_mcp'){window.resolved=a;return true}
  if(cmd==='get_agent_snapshot')return {active:true,status:'thinking',detail:'Test'};
  if(cmd==='transcribe_audio')return new Promise(r=>window.finishSTT=r);
  calls.push(cmd); }};
  window.SpeechRecognition=window.webkitSpeechRecognition=class {start(){window.testSpeech=this} stop(){this.onend()}};
  """)
+    page.set_viewport_size({"width": 540, "height": 660})
+    page.goto("http://localhost:1420/?window=settings")
+    page.get_by_text("English", exact=True).click()
+    page.get_by_text("ChatGPT", exact=True).click()
+    assert not page.locator("input[type=password]").count()
+    page.get_by_text("Check sign-in", exact=True).click()
+    page.get_by_text("Signed in with ChatGPT.", exact=True).wait_for()
+    page.locator('select:has(option[value=fastest])').select_option("fastest")
+    page.get_by_placeholder("Local rules only").fill("gpt-test-fast")
+    page.get_by_text("Enable for session").click()
+    page.get_by_text("http://127.0.0.1:12121/mcp", exact=True).wait_for()
+    assert "private-secret" not in page.locator("body").inner_text()
+    page.get_by_text("Disconnect", exact=True).click()
+    page.get_by_text("Enable for session").wait_for()
+    page.get_by_text("Save", exact=True).click()
+    page.wait_for_function("window.saved !== undefined")
+    assert page.evaluate('saved.active_provider==="chatgpt" && saved.voice_engine==="text" && saved.models["chatgpt.fast"]==="gpt-test-fast"')
+    print("ChatGPT settings, quick model and MCP controls OK")
+    page.set_viewport_size({"width": 380, "height": 356})
     page.goto("http://localhost:1420/?window=command")
     page.wait_for_selector("button")
+    page.wait_for_function('!!handlers["agent:confirmation-required"] && !!handlers["mcp:closed"]')
+    page.evaluate("""fire("agent:confirmation-required",{id:11,run_id:0,reasons:["MCP request"],actions:[],window_title:"",overlay_text:"Review this task"})""")
+    page.get_by_text("Review this task",exact=True).wait_for()
+    page.evaluate('fire("mcp:closed",12)')
+    page.get_by_text("Review this task",exact=True).wait_for()
+    page.locator("button").last.click()
+    page.wait_for_function("window.resolved !== undefined")
+    assert page.evaluate('resolved.id===11 && resolved.approved===true')
     page.evaluate(
         """fire("agent:confirmation-required",{id:4,run_id:1,reasons:["General reason","Second reason"],actions:[{type:"type_text",text:"Test output"}],window_title:"Test title",overlay_text:"Plan"})"""
     )

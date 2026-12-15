@@ -168,6 +168,26 @@ jobs:
             exit 1
           }
 
+      - name: Check the official Codex CLI without an account
+        shell: bash
+        run: |
+          set -eo pipefail
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            npm install --global --prefix "$APPDATA/npm" --ignore-scripts --no-audit --no-fund @openai/codex@0.177.4
+            export CODEX_HOME="$RUNNER_TEMP/od-empty"
+          else
+            npm install --global --prefix "$HOME/od-cli" --ignore-scripts --no-audit --no-fund @openai/codex@0.177.4
+            export PATH="$HOME/od-cli/bin:$PATH"
+            export CODEX_HOME="$HOME/od-empty"
+          fi
+          mkdir -p "$CODEX_HOME"
+          touch "$CODEX_HOME/opendive-fixture"
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib installed_codex_cli -- --ignored 2>&1 | tee cli.log || {
+            echo "::error::$(tail -15 cli.log | head -c 1400 | tr '\n' ' ')"
+            exit 1
+          }
+          grep -Fq "test result: ok. 1 passed" cli.log
+
       - name: Build Tauri installers
         shell: bash
         run: |
@@ -183,6 +203,19 @@ jobs:
           mkdir -p dist-bundles
           find src-tauri/target -path "*/release/bundle/*" -type f \( -name "*.exe" -o -name "*.msi" -o -name "*.dmg" -o -name "*.app.tar.gz" \) -exec cp -v {} dist-bundles/ \;
           ls -lh dist-bundles
+          cd dist-bundles
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            test -s *.exe && test -s *.msi || exit 1
+            sha256sum *.exe *.msi > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          else
+            hdiutil verify *.dmg
+            shasum -a 256 *.dmg > SHA256SUMS.txt
+            shasum -a 256 -c SHA256SUMS.txt
+          fi
+          echo "::notice::$(tr '\n' ' ' < SHA256SUMS.txt)"
+          # The release job builds a single manifest covering both platforms.
+          mv SHA256SUMS.txt "$RUNNER_TEMP"/SHA256SUMS.txt
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

@@ -25,7 +25,7 @@ fn fail(_: impl std::fmt::Debug) -> ProviderError {
     ProviderError::Codex(FAILED)
 }
 
-fn trusted(path: &Path) -> Option<PathBuf> {
+fn trusted_binary(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() || !path.is_file() {
         return None;
     }
@@ -54,6 +54,35 @@ fn trusted(path: &Path) -> Option<PathBuf> {
         .eq_ignore_ascii_case("codex.exe")
     {
         return None;
+    }
+    Some(path)
+}
+
+fn trusted(path: &Path) -> Option<PathBuf> {
+    let path = trusted_binary(path)?;
+    #[cfg(target_os = "macos")]
+    if path.ends_with("@openai/codex/bin/codex.js") {
+        // GUI launches may have no Node on PATH. Prefer the platform binary
+        // distributed with the npm package, checking its ownership separately.
+        let root = path.parent()?.parent()?;
+        let (package, triple) = if cfg!(target_arch = "aarch64") {
+            ("codex-darwin-arm64", "aarch64-apple-darwin")
+        } else {
+            ("codex-darwin-x64", "x86_64-apple-darwin")
+        };
+        for parent in [
+            root.join("node_modules/@openai").join(package),
+            root.parent()?.join(package),
+            root.to_owned(),
+        ] {
+            let vendor = parent.join("vendor").join(triple);
+            for file in ["bin/codex", "codex/codex"] {
+                let candidate = vendor.join(file);
+                if candidate.is_file() && !candidate.is_symlink() {
+                    return trusted_binary(&candidate);
+                }
+            }
+        }
     }
     Some(path)
 }
@@ -94,7 +123,9 @@ fn locate() -> Result<PathBuf> {
                     npm.join(pkg),
                     npm.join("codex/node_modules/@openai").join(pkg),
                 ] {
-                    candidates.push(parent.join("vendor").join(triple).join("codex/codex.exe"));
+                    let vendor = parent.join("vendor").join(triple);
+                    candidates.push(vendor.join("bin/codex.exe"));
+                    candidates.push(vendor.join("codex/codex.exe"));
                 }
             }
         }
@@ -222,18 +253,8 @@ pub async fn plan(
     .await
     .map_err(fail)?
 }
-async fn run(
-    bin: &Path,
-    model: &str,
-    system: &str,
-    history: &[ConversationTurn],
-    image: &str,
-    mime: &str,
-    observation: &str,
-) -> Result<String> {
-    let tmp = tempfile::tempdir().map_err(fail)?;
-    verify(bin, tmp.path()).await?;
-    let mut cmd = command(bin, tmp.path());
+fn planner_command(bin: &Path, dir: &Path) -> Command {
+    let mut cmd = command(bin, dir);
     cmd.args([
         "exec",
         "--ignore-user-config",
@@ -272,6 +293,20 @@ async fn run(
     ] {
         cmd.arg("--disable").arg(feature);
     }
+    cmd
+}
+async fn run(
+    bin: &Path,
+    model: &str,
+    system: &str,
+    history: &[ConversationTurn],
+    image: &str,
+    mime: &str,
+    observation: &str,
+) -> Result<String> {
+    let tmp = tempfile::tempdir().map_err(fail)?;
+    verify(bin, tmp.path()).await?;
+    let mut cmd = planner_command(bin, tmp.path());
     if !model.is_empty() && model != "auto" {
         if model.len() > 90
             || !model.starts_with("gpt-")
@@ -320,6 +355,32 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // CI installs the real CLI under a disposable account with an empty CODEX_HOME.
+    // No model invocation and no credentials are required.
+    #[tokio::test]
+    #[ignore = "Needs an isolated official CLI installation"]
+    async fn installed_codex_cli() {
+        let home = env::var_os("CODEX_HOME").expect("isolated CODEX_HOME required");
+        assert!(Path::new(&home).join("opendive-fixture").exists());
+        let bin = locate().expect("could not locate the installed CLI");
+        let dir = tempfile::tempdir().unwrap();
+        let out = planner_command(&bin, dir.path())
+            .arg("--help")
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("--image"));
+        let login = command(&bin, dir.path())
+            .args(["login", "status"])
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .unwrap();
+        assert!(!login.status.success());
+        assert!(String::from_utf8_lossy(&login.stderr).contains("Not logged in"));
+        assert!(verify(&bin, dir.path()).await.is_err());
+    }
     #[test]
     fn chatgpt_only() {
         assert!(chatgpt_status(b"Logged in using ChatGPT\n"));

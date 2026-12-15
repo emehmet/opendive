@@ -264,3 +264,98 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod integration {
+    use super::*;
+    use crate::settings::{MemorySecretStore, ProviderKind};
+    use axum::{routing::post, Json, Router};
+    use serde_json::Value;
+    #[tokio::test]
+    async fn quick_model_uses_existing_provider_rejects_invalid_or_late_choices() {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut settings = AppSettings {
+            mode: AgentMode::Autonomous,
+            model_speed: ModelSpeed::Fastest,
+            active_provider: ProviderKind::Ollama,
+            ollama_base_url: format!("http://{}/v1", socket.local_addr().unwrap()),
+            ..Default::default()
+        };
+        let router = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(input): Json<Value>| async move {
+                let response = match input["model"].as_str().unwrap() {
+                    "quick" => r#"{"id":9}"#,
+                    "malformed" => r#"{"id":9,"type":"run_shell"}"#,
+                    "slow" => {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        r#"{"id":9}"#
+                    }
+                    _ => panic!("unexpected model"),
+                };
+                Json(json!({"choices":[{"message":{"content":response}}]}))
+            }),
+        );
+        let handle = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+        let ui = UiTreeSnapshot {
+            window_title: "Test".into(),
+            platform: "test".into(),
+            capture_ms: 0,
+            permission_warning: None,
+            elements: vec![UiElementSummary {
+                id: 9,
+                role: "Button".into(),
+                name: "Next page".into(),
+                x: 42,
+                y: 34,
+                w: 10,
+                h: 15,
+                enabled: true,
+                focused: false,
+            }],
+        };
+        let frame = CaptureFrame {
+            base64_data: "ZGVtbw==".into(),
+            mime_type: "image/jpeg".into(),
+            width: 1,
+            height: 1,
+            payload_bytes: 4,
+            monitor: Default::default(),
+            changed: true,
+            diff_score: 0.0,
+            capture_ms: 1,
+        };
+        let store = MemorySecretStore::default();
+        let client = LlmClient::new();
+        let choose = async |cfg: &AppSettings, goal: &str| {
+            decide(cfg, goal, &ui, &frame, &client, &store).await
+        };
+        assert!(choose(&settings, "click next").await.is_none());
+        assert_eq!(
+            choose(&settings, "click next page").await.unwrap().0,
+            "local"
+        );
+        settings.models.insert("ollama.fast".into(), "quick".into());
+        let (route, raw) = choose(&settings, "click next").await.unwrap();
+        assert_eq!(route, "decider");
+        assert!(
+            crate::schema::parse_agent_response(&raw)
+                .unwrap()
+                .requires_confirmation
+        );
+        assert!(choose(&settings, "summarize this").await.is_none());
+        assert!(unchanged(&ui, &ui, 9));
+        let mut moved = ui.clone();
+        moved.elements[0].x += 2;
+        assert!(!unchanged(&ui, &moved, 9));
+        for model in ["malformed", "slow"] {
+            settings.models.insert("ollama.fast".into(), model.into());
+            let result =
+                tokio::time::timeout(Duration::from_secs(3), choose(&settings, "click next"))
+                    .await
+                    .unwrap();
+            assert!(result.is_none());
+        }
+        handle.abort();
+    }
+}

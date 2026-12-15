@@ -425,3 +425,32 @@ mod tests {
         s.cancel.cancel();
     }
 }
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "Needs the Python MCP SDK installed in OPENDIVE_MCP_PYTHON"]
+async fn official_sdk_over_http() {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    let (info, svc) = start(None).await.unwrap();
+    let mut child = tokio::process::Command::new(
+        std::env::var_os("OPENDIVE_MCP_PYTHON").expect("set OPENDIVE_MCP_PYTHON"),
+    )
+    .arg("../tests/mcp_client.py")
+    .kill_on_drop(true)
+    .stdin(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input
+        .write_all(serde_json::to_string(&info).unwrap().as_bytes())
+        .await
+        .unwrap();
+    drop(input);
+    let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    svc.cancel.cancel();
+    assert!(status.success());
+}
