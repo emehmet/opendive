@@ -151,7 +151,15 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
+      - name: Check Windows PowerShell availability
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: Write-Output $PSVersionTable.PSVersion
+
       - name: Native unit tests
+        # The Windows shell fixtures measure process timeouts. Avoid concurrent cold starts.
+        env:
+          RUST_TEST_THREADS: ${{ runner.os == 'Windows' && '1' || '4' }}
         shell: bash
         run: |
           set -o pipefail
