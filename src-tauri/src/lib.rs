@@ -3,6 +3,7 @@ pub mod capture;
 pub mod coords;
 pub mod input;
 pub mod keys;
+pub mod platform_win;
 pub mod providers;
 pub mod safety;
 pub mod schema;
@@ -10,18 +11,20 @@ pub mod settings;
 pub mod ui_tree;
 pub mod ws_bridge;
 
-use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, State, WebviewWindow,
+    WindowEvent,
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tokio::sync::RwLock;
 
 use crate::agent::{
-    align_overlay_to_bounds, hide_stop_pill, AgentRuntime, AgentSnapshot, KillSwitchStatus,
-    OverlayRenderEvent,
+    align_overlay_to_bounds, AgentRuntime, AgentSnapshot, OverlayRenderEvent,
 };
 use crate::capture::primary_monitor_bounds;
 use crate::coords::MouseSpeed;
@@ -29,9 +32,14 @@ use crate::providers::validate_provider_url;
 use crate::schema::{Annotation, AnnotationType, OverlayStyle};
 use crate::settings::{
     fallback_settings_path, load_settings, save_settings, AgentMode, AppSettings, OsKeyringStore,
-    ProviderKind, PublicSettings, PublicSettingsPatch, SecretStore,
+    OverlayPublicSettings, ProviderKind, PublicSettings, PublicSettingsPatch, SecretStore,
 };
 use crate::ws_bridge::{start_ws_bridge, BridgeStatus, WsBridge, DEFAULT_BRIDGE_PORT};
+
+pub struct TrayControls {
+    pub guide_item: CheckMenuItem<tauri::Wry>,
+    pub auto_item: CheckMenuItem<tauri::Wry>,
+}
 
 pub struct AppState {
     pub settings: Arc<RwLock<AppSettings>>,
@@ -39,7 +47,7 @@ pub struct AppState {
     pub secrets: Arc<dyn SecretStore>,
     pub runtime: Arc<AgentRuntime>,
     pub ws_bridge: Arc<WsBridge>,
-    pub kill_switch_status: Arc<Mutex<KillSwitchStatus>>,
+    pub tray: TrayControls,
 }
 
 fn require_window(window: &WebviewWindow, allowed: &[&str]) -> Result<(), String> {
@@ -53,12 +61,18 @@ fn require_window(window: &WebviewWindow, allowed: &[&str]) -> Result<(), String
     }
 }
 
+fn sync_tray_mode_checks(tray: &TrayControls, mode: AgentMode) {
+    let is_guide = mode == AgentMode::Guide;
+    let _ = tray.guide_item.set_checked(is_guide);
+    let _ = tray.auto_item.set_checked(!is_guide);
+}
+
 #[tauri::command]
 async fn get_settings(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<PublicSettings, String> {
-    require_window(&window, &["command-bar"])?;
+    require_window(&window, &["settings", "command-bar"])?;
     let guard = state.settings.read().await;
     Ok(guard.to_public(state.secrets.as_ref()))
 }
@@ -67,8 +81,8 @@ async fn get_settings(
 async fn get_overlay_settings(
     window: WebviewWindow,
     state: State<'_, AppState>,
-) -> Result<crate::settings::OverlayPublicSettings, String> {
-    require_window(&window, &["overlay", "stop-pill", "command-bar"])?;
+) -> Result<OverlayPublicSettings, String> {
+    require_window(&window, &["overlay", "command-bar", "settings"])?;
     Ok(state.settings.read().await.to_overlay_public())
 }
 
@@ -79,7 +93,7 @@ async fn save_settings_cmd(
     state: State<'_, AppState>,
     settings: PublicSettingsPatch,
 ) -> Result<PublicSettings, String> {
-    require_window(&window, &["command-bar"])?;
+    require_window(&window, &["settings"])?;
     validate_provider_url(&settings.openai_base_url).map_err(|e| e.user_safe_message())?;
     validate_provider_url(&settings.ollama_base_url).map_err(|e| e.user_safe_message())?;
 
@@ -104,13 +118,14 @@ async fn save_settings_cmd(
             .runtime
             .coordinator
             .is_autonomous
-            .store(new_mode == AgentMode::Autonomous, std::sync::atomic::Ordering::SeqCst);
+            .store(new_mode == AgentMode::Autonomous, Ordering::SeqCst);
     }
+    sync_tray_mode_checks(&state.tray, new_mode);
 
     let _ = app.emit_to("overlay", "overlay:style-updated", style);
-    let _ = app.emit_to("overlay", "overlay:settings-updated", overlay_pub.clone());
-    let _ = app.emit_to("stop-pill", "overlay:settings-updated", overlay_pub);
+    let _ = app.emit_to("overlay", "overlay:settings-updated", overlay_pub);
     let _ = app.emit_to("command-bar", "settings:updated", pub_dto.clone());
+    let _ = app.emit_to("settings", "settings:updated", pub_dto.clone());
     Ok(pub_dto)
 }
 
@@ -122,10 +137,11 @@ async fn set_api_key(
     provider: ProviderKind,
     api_key: String,
 ) -> Result<PublicSettings, String> {
-    require_window(&window, &["command-bar"])?;
+    require_window(&window, &["settings"])?;
     state.secrets.set_key(provider, &api_key)?;
     let pub_dto = state.settings.read().await.to_public(state.secrets.as_ref());
     let _ = app.emit_to("command-bar", "settings:updated", pub_dto.clone());
+    let _ = app.emit_to("settings", "settings:updated", pub_dto.clone());
     Ok(pub_dto)
 }
 
@@ -136,10 +152,11 @@ async fn delete_api_key(
     state: State<'_, AppState>,
     provider: ProviderKind,
 ) -> Result<PublicSettings, String> {
-    require_window(&window, &["command-bar"])?;
+    require_window(&window, &["settings"])?;
     state.secrets.delete_key(provider)?;
     let pub_dto = state.settings.read().await.to_public(state.secrets.as_ref());
     let _ = app.emit_to("command-bar", "settings:updated", pub_dto.clone());
+    let _ = app.emit_to("settings", "settings:updated", pub_dto.clone());
     Ok(pub_dto)
 }
 
@@ -175,7 +192,7 @@ async fn emergency_stop(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    require_window(&window, &["command-bar", "stop-pill", "overlay"])?;
+    require_window(&window, &["command-bar", "settings"])?;
     state
         .runtime
         .emergency_stop(&app, "Emergency stop triggered by user")
@@ -190,7 +207,7 @@ async fn resolve_confirmation(
     id: u64,
     approved: bool,
 ) -> Result<bool, String> {
-    require_window(&window, &["overlay", "command-bar"])?;
+    require_window(&window, &["command-bar"])?;
     Ok(state
         .runtime
         .coordinator
@@ -204,9 +221,8 @@ async fn clear_session(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    require_window(&window, &["command-bar"])?;
+    require_window(&window, &["command-bar", "settings"])?;
     state.runtime.clear_history().await;
-    hide_stop_pill(&app);
     let _ = app.emit("overlay:clear", ());
     Ok(())
 }
@@ -218,7 +234,15 @@ async fn set_mode(
     state: State<'_, AppState>,
     mode: AgentMode,
 ) -> Result<PublicSettings, String> {
-    require_window(&window, &["command-bar"])?;
+    require_window(&window, &["settings", "command-bar"])?;
+    apply_mode_change(&app, &state, mode).await
+}
+
+async fn apply_mode_change(
+    app: &AppHandle,
+    state: &AppState,
+    mode: AgentMode,
+) -> Result<PublicSettings, String> {
     let (pub_dto, overlay_pub) = {
         let mut guard = state.settings.write().await;
         guard.mode = mode;
@@ -229,13 +253,18 @@ async fn set_mode(
         )
     };
     if mode == AgentMode::Guide {
-        state.runtime.switch_to_guide(&app).await;
+        state.runtime.switch_to_guide(app).await;
     } else {
-        state.runtime.coordinator.set_mode(AgentMode::Autonomous).await;
+        state
+            .runtime
+            .coordinator
+            .set_mode(AgentMode::Autonomous)
+            .await;
     }
-    let _ = app.emit_to("overlay", "overlay:settings-updated", overlay_pub.clone());
-    let _ = app.emit_to("stop-pill", "overlay:settings-updated", overlay_pub);
+    sync_tray_mode_checks(&state.tray, mode);
+    let _ = app.emit_to("overlay", "overlay:settings-updated", overlay_pub);
     let _ = app.emit_to("command-bar", "settings:updated", pub_dto.clone());
+    let _ = app.emit_to("settings", "settings:updated", pub_dto.clone());
     Ok(pub_dto)
 }
 
@@ -246,7 +275,7 @@ async fn set_mouse_speed(
     state: State<'_, AppState>,
     speed: MouseSpeed,
 ) -> Result<PublicSettings, String> {
-    require_window(&window, &["command-bar"])?;
+    require_window(&window, &["settings"])?;
     let pub_dto = {
         let mut guard = state.settings.write().await;
         guard.mouse_speed = speed;
@@ -254,6 +283,7 @@ async fn set_mouse_speed(
         guard.to_public(state.secrets.as_ref())
     };
     let _ = app.emit_to("command-bar", "settings:updated", pub_dto.clone());
+    let _ = app.emit_to("settings", "settings:updated", pub_dto.clone());
     Ok(pub_dto)
 }
 
@@ -264,7 +294,7 @@ async fn update_overlay_style(
     state: State<'_, AppState>,
     style: OverlayStyle,
 ) -> Result<OverlayStyle, String> {
-    require_window(&window, &["command-bar"])?;
+    require_window(&window, &["settings", "command-bar"])?;
     let merged = {
         let mut guard = state.settings.write().await;
         guard.overlay_style.merge(&style);
@@ -277,7 +307,7 @@ async fn update_overlay_style(
 
 #[tauri::command]
 async fn clear_overlay(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
-    require_window(&window, &["command-bar", "overlay"])?;
+    require_window(&window, &["command-bar", "settings", "overlay"])?;
     let _ = app.emit("overlay:clear", ());
     Ok(())
 }
@@ -290,7 +320,7 @@ async fn preview_overlay_style(
     style: OverlayStyle,
     language: Option<String>,
 ) -> Result<OverlayStyle, String> {
-    require_window(&window, &["command-bar"])?;
+    require_window(&window, &["settings"])?;
     let (merged, mode, lang) = {
         let mut guard = state.settings.write().await;
         guard.overlay_style.merge(&style);
@@ -302,9 +332,9 @@ async fn preview_overlay_style(
         )
     };
     let preview_text = if lang.eq_ignore_ascii_case("en") {
-        "OpenDive Overlay Preview — Style updated live.".to_string()
+        "OpenDive Overlay Preview".to_string()
     } else {
-        "OpenDive Overlay Önizleme — Tema ve yazı boyutu güncellendi.".to_string()
+        "OpenDive Overlay Önizleme".to_string()
     };
     let _ = app.emit_to("overlay", "overlay:style-updated", merged.clone());
     let _ = app.emit_to(
@@ -360,7 +390,7 @@ async fn get_bridge_status(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<BridgeStatus, String> {
-    require_window(&window, &["command-bar"])?;
+    require_window(&window, &["settings"])?;
     Ok(state.ws_bridge.status().await)
 }
 
@@ -369,43 +399,58 @@ async fn get_agent_snapshot(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<AgentSnapshot, String> {
-    require_window(&window, &["command-bar", "stop-pill"])?;
+    require_window(&window, &["command-bar", "settings"])?;
     Ok(state.runtime.snapshot())
-}
-
-#[tauri::command]
-async fn get_kill_switch_status(
-    window: WebviewWindow,
-    state: State<'_, AppState>,
-) -> Result<KillSwitchStatus, String> {
-    require_window(&window, &["command-bar"])?;
-    Ok(state.kill_switch_status.lock().unwrap().clone())
 }
 
 #[tauri::command]
 fn resize_command_bar(window: WebviewWindow, width: f64, height: f64) -> Result<(), String> {
     require_window(&window, &["command-bar"])?;
-    let clamped_w = width.clamp(520.0, 920.0);
-    let clamped_h = height.clamp(76.0, 680.0);
+    let clamped_w = width.clamp(420.0, 520.0);
+    let clamped_h = height.clamp(60.0, 140.0);
     window
         .set_size(LogicalSize::new(clamped_w, clamped_h))
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn toggle_command_bar(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+fn focus_pill_for_input(window: WebviewWindow) -> Result<(), String> {
     require_window(&window, &["command-bar"])?;
-    toggle_command_bar_window(&app);
+    platform_win::set_window_no_activate(&window, false);
+    let _ = window.set_focus();
     Ok(())
 }
 
 #[tauri::command]
-fn hide_command_bar(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+fn hide_command_bar(window: WebviewWindow) -> Result<(), String> {
     require_window(&window, &["command-bar"])?;
-    if let Some(win) = app.get_webview_window("command-bar") {
-        let _ = win.hide();
-    }
+    let _ = window.hide();
     Ok(())
+}
+
+#[tauri::command]
+fn open_settings_window(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    require_window(&window, &["command-bar", "settings"])?;
+    show_settings_window(&app);
+    Ok(())
+}
+
+pub fn show_settings_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
+pub fn show_and_focus_pill(app: &AppHandle) {
+    platform_win::capture_external_foreground();
+    if let Some(win) = app.get_webview_window("command-bar") {
+        platform_win::set_window_no_activate(&win, false);
+        let _ = win.show();
+        let _ = win.set_focus();
+        let _ = app.emit_to("command-bar", "command-bar:focus", ());
+    }
 }
 
 fn toggle_command_bar_window(app: &AppHandle) {
@@ -414,16 +459,30 @@ fn toggle_command_bar_window(app: &AppHandle) {
         if visible {
             let _ = win.hide();
         } else {
-            let _ = win.show();
-            let _ = win.set_focus();
-            let _ = app.emit_to("command-bar", "command-bar:focus", ());
+            show_and_focus_pill(app);
         }
     }
 }
 
-fn position_overlay_on_primary_monitor(app: &AppHandle) {
+fn position_windows_on_startup(app: &AppHandle) -> bool {
+    let mut excluded_pill = false;
+    if let Some(pill) = app.get_webview_window("command-bar") {
+        excluded_pill = platform_win::exclude_window_from_capture(&pill);
+        if let Ok(Some(mon)) = pill.primary_monitor() {
+            let pos = mon.position();
+            let size = mon.size();
+            let scale = mon.scale_factor().max(1.0);
+            let pill_w_px = (456.0 * scale).round() as i32;
+            let top_margin = (14.0 * scale).round() as i32;
+            let x = pos.x + ((size.width as i32 - pill_w_px) / 2);
+            let y = pos.y + top_margin;
+            let _ = pill.set_position(PhysicalPosition::new(x, y));
+        }
+    }
+
     if let Some(overlay) = app.get_webview_window("overlay") {
         let _ = overlay.set_ignore_cursor_events(true);
+        let _ = platform_win::exclude_window_from_capture(&overlay);
         if let Ok(Some(mon)) = overlay.primary_monitor() {
             let pos = mon.position();
             let size = mon.size();
@@ -433,9 +492,8 @@ fn position_overlay_on_primary_monitor(app: &AppHandle) {
             align_overlay_to_bounds(app, &bounds);
         }
     }
-    if let Some(pill) = app.get_webview_window("stop-pill") {
-        let _ = pill.hide();
-    }
+
+    excluded_pill
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -443,7 +501,18 @@ pub fn run() {
     let _ = tracing_subscriber::fmt::try_init();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_and_focus_pill(app);
+        }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if matches!(window.label(), "settings" | "command-bar") {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .setup(|app| {
             let settings_path = app
                 .path()
@@ -453,7 +522,8 @@ pub fn run() {
 
             let secrets: Arc<dyn SecretStore> = Arc::new(OsKeyringStore);
             let initial_settings = load_settings(&settings_path, secrets.as_ref());
-            let initial_autonomous = initial_settings.mode == AgentMode::Autonomous;
+            let initial_mode = initial_settings.mode;
+            let initial_autonomous = initial_mode == AgentMode::Autonomous;
             let settings_arc = Arc::new(RwLock::new(initial_settings));
 
             let (ws_bridge, actual_port) = tauri::async_runtime::block_on(async {
@@ -470,23 +540,99 @@ pub fn run() {
             tracing::info!("OpenDive Phase 2 WS Bridge active on ws://127.0.0.1:{actual_port}");
 
             let last_esc_ms = Arc::new(AtomicU64::new(0));
-            let stop_pill_ready = app.get_webview_window("stop-pill").is_some();
-            let kill_switch_status = Arc::new(Mutex::new(KillSwitchStatus {
-                toggle_shortcut_ok: false,
-                global_abort_shortcut_ok: false,
-                double_esc_ok: true,
-                stop_pill_ready,
-            }));
-
             let runtime = Arc::new(AgentRuntime::new(
                 Arc::clone(&settings_arc),
                 settings_path.clone(),
                 Arc::clone(&secrets),
                 Arc::clone(&ws_bridge),
                 Arc::clone(&last_esc_ms),
-                Arc::clone(&kill_switch_status),
                 initial_autonomous,
             ));
+
+            // Build System Tray icon & menu
+            let toggle_item =
+                MenuItem::with_id(app, "tray_toggle", "Kapsülü Göster / Gizle", true, None::<&str>)?;
+            let settings_item =
+                MenuItem::with_id(app, "tray_settings", "Ayarlar (API & Model)", true, None::<&str>)?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
+            let guide_item = CheckMenuItem::with_id(
+                app,
+                "tray_guide",
+                "Rehber Modu",
+                true,
+                initial_mode == AgentMode::Guide,
+                None::<&str>,
+            )?;
+            let auto_item = CheckMenuItem::with_id(
+                app,
+                "tray_auto",
+                "Otonom Mod",
+                true,
+                initial_mode == AgentMode::Autonomous,
+                None::<&str>,
+            )?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
+            let quit_item = MenuItem::with_id(app, "tray_quit", "Çıkış", true, None::<&str>)?;
+
+            let tray_menu = Menu::with_items(
+                app,
+                &[
+                    &toggle_item,
+                    &settings_item,
+                    &sep1,
+                    &guide_item,
+                    &auto_item,
+                    &sep2,
+                    &quit_item,
+                ],
+            )?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("opendive-tray")
+                .menu(&tray_menu)
+                .tooltip("OpenDive")
+                .on_menu_event(|app_handle, event| {
+                    let id = event.id.as_ref();
+                    match id {
+                        "tray_toggle" => toggle_command_bar_window(app_handle),
+                        "tray_settings" => show_settings_window(app_handle),
+                        "tray_guide" | "tray_auto" => {
+                            let target_mode = if id == "tray_guide" {
+                                AgentMode::Guide
+                            } else {
+                                AgentMode::Autonomous
+                            };
+                            let handle = app_handle.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let state = handle.state::<AppState>();
+                                let _ = apply_mode_change(&handle, &state, target_mode).await;
+                            });
+                        }
+                        "tray_quit" => {
+                            let handle = app_handle.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let state = handle.state::<AppState>();
+                                state.runtime.emergency_stop(&handle, "Quit").await;
+                                handle.exit(0);
+                            });
+                        }
+                        _ => {}
+                    }
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_and_focus_pill(tray.app_handle());
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            let _tray = tray_builder.build(app)?;
 
             app.manage(AppState {
                 settings: settings_arc,
@@ -494,32 +640,47 @@ pub fn run() {
                 secrets,
                 runtime: Arc::clone(&runtime),
                 ws_bridge,
-                kill_switch_status: Arc::clone(&kill_switch_status),
+                tray: TrayControls {
+                    guide_item,
+                    auto_item,
+                },
             });
 
-            position_overlay_on_primary_monitor(app.handle());
+            let excluded = position_windows_on_startup(app.handle());
+            runtime.capture_excluded.store(excluded, Ordering::SeqCst);
+            platform_win::start_foreground_tracker();
 
-            // Global Spotlight shortcut: Ctrl+Shift+Space / Cmd+Shift+Space
-            let app_toggle = app.handle().clone();
-            let toggle_ok = match app.global_shortcut().on_shortcut(
+            // Register Spotlight toggle shortcut with silent fallback chain (never shows yellow bar)
+            let mut registered_toggle = false;
+            for combo in [
                 "CommandOrControl+Shift+Space",
-                move |_app, _sc, event| {
+                "Alt+Shift+Space",
+                "CommandOrControl+Alt+Space",
+            ] {
+                let app_toggle = app.handle().clone();
+                match app.global_shortcut().on_shortcut(combo, move |_app, _sc, event| {
                     if event.state == ShortcutState::Pressed {
                         toggle_command_bar_window(&app_toggle);
                     }
-                },
-            ) {
-                Ok(()) => true,
-                Err(err) => {
-                    tracing::warn!("Could not register CommandOrControl+Shift+Space: {err}");
-                    false
+                }) {
+                    Ok(()) => {
+                        tracing::info!("Registered toggle shortcut: {combo}");
+                        registered_toggle = true;
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::debug!("Shortcut {combo} unavailable ({err}), trying fallback");
+                    }
                 }
-            };
+            }
+            if !registered_toggle {
+                tracing::info!("All global toggle shortcuts occupied; tray icon remains active");
+            }
 
-            // Global emergency stop shortcut: Ctrl+Shift+X / Cmd+Shift+X
+            // Global emergency stop shortcut
             let app_abort = app.handle().clone();
             let rt_abort = Arc::clone(&runtime);
-            let abort_ok = match app.global_shortcut().on_shortcut(
+            if let Err(err) = app.global_shortcut().on_shortcut(
                 "CommandOrControl+Shift+X",
                 move |_app, _sc, event| {
                     if event.state == ShortcutState::Pressed {
@@ -532,17 +693,7 @@ pub fn run() {
                     }
                 },
             ) {
-                Ok(()) => true,
-                Err(err) => {
-                    tracing::warn!("Could not register CommandOrControl+Shift+X: {err}");
-                    false
-                }
-            };
-
-            {
-                let mut ks = kill_switch_status.lock().unwrap();
-                ks.toggle_shortcut_ok = toggle_ok;
-                ks.global_abort_shortcut_ok = abort_ok;
+                tracing::debug!("CommandOrControl+Shift+X unavailable: {err}");
             }
 
             Ok(())
@@ -566,10 +717,10 @@ pub fn run() {
             transcribe_audio,
             get_bridge_status,
             get_agent_snapshot,
-            get_kill_switch_status,
             resize_command_bar,
-            toggle_command_bar,
+            focus_pill_for_input,
             hide_command_bar,
+            open_settings_window,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OpenDive");

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "OpenDive",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "identifier": "io.opendive.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -19,15 +19,16 @@
         "label": "command-bar",
         "url": "index.html?window=command",
         "title": "OpenDive",
-        "width": 660,
-        "height": 84,
-        "minWidth": 520,
-        "minHeight": 76,
+        "width": 456,
+        "height": 68,
+        "minWidth": 420,
+        "minHeight": 60,
         "resizable": false,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,
-        "center": true,
+        "skipTaskbar": true,
+        "center": false,
         "visible": true,
         "shadow": false
       },
@@ -49,19 +50,19 @@
         "shadow": false
       },
       {
-        "label": "stop-pill",
-        "url": "index.html?window=stop",
-        "title": "OpenDive Stop",
-        "width": 176,
-        "height": 50,
-        "resizable": false,
-        "decorations": false,
-        "transparent": true,
-        "alwaysOnTop": true,
-        "skipTaskbar": true,
-        "focus": false,
-        "visible": false,
-        "shadow": false
+        "label": "settings",
+        "url": "index.html?window=settings",
+        "title": "OpenDive Ayarlar",
+        "width": 540,
+        "height": 600,
+        "minWidth": 480,
+        "minHeight": 500,
+        "resizable": true,
+        "decorations": true,
+        "transparent": false,
+        "alwaysOnTop": false,
+        "center": true,
+        "visible": false
       }
     ]
   },

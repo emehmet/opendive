@@ -1,6 +1,6 @@
 import { CommandBar } from "./components/CommandBar";
 import { OverlayView } from "./components/OverlayView";
-import { StopPill } from "./components/StopPill";
+import { SettingsWindow } from "./components/SettingsWindow";
 
 export function App() {
   const params = new URLSearchParams(window.location.search);
@@ -9,8 +9,8 @@ export function App() {
   if (windowKind === "overlay") {
     return <OverlayView />;
   }
-  if (windowKind === "stop") {
-    return <StopPill />;
+  if (windowKind === "settings") {
+    return <SettingsWindow />;
   }
 
   return <CommandBar />;

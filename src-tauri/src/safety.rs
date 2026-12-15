@@ -438,6 +438,12 @@ pub fn evaluate_safety(
                 }
                 focus_changed_in_batch = true;
             }
+            AgentAction::OpenUrl { url } => {
+                if let Err(err) = crate::platform_win::validate_safe_open_url(url) {
+                    matched.insert("unsafe_url".to_string());
+                    reasons.push(err);
+                }
+            }
             AgentAction::Move { .. }
             | AgentAction::Scroll { .. }
             | AgentAction::Wait { .. }
@@ -684,5 +690,31 @@ mod tests {
             },
         });
         assert!(!evaluate_safety(&style_only, &[], "Terminal").blocked);
+    }
+
+    #[test]
+    fn test_open_url_allows_https_and_blocks_unsafe_schemes() {
+        let mut ok_resp = base_response();
+        ok_resp.thought = "Open YouTube".to_string();
+        ok_resp.overlay_text = "YouTube açılıyor".to_string();
+        ok_resp.actions.push(AgentAction::OpenUrl {
+            url: "https://www.youtube.com".to_string(),
+        });
+        assert!(!evaluate_safety(&ok_resp, &[], "Desktop").blocked);
+
+        for bad_url in [
+            "file:///C:/Windows/System32/cmd.exe",
+            "javascript:alert(1)",
+            "powershell:calc",
+        ] {
+            let mut bad_resp = base_response();
+            bad_resp.actions.push(AgentAction::OpenUrl {
+                url: bad_url.to_string(),
+            });
+            assert!(
+                evaluate_safety(&bad_resp, &[], "Desktop").blocked,
+                "unsafe open_url `{bad_url}` must block"
+            );
+        }
     }
 }

@@ -36,14 +36,14 @@
 | **Desktop Platforms** | **Windows 10/11 & macOS 12+** (native `.msi`/`.exe` & `.dmg`) | macOS-first / limited rollout |
 | **Model & Pricing** | **BYOK + Local Ollama** — zero subscription lock-in | Tied to ChatGPT subscription |
 | **Supported AI Models** | Gemini (`2.5-flash` / `3.8-flash`), OpenAI, Anthropic Claude, Ollama | OpenAI models only |
-| **Two-Window HUD** | Spotlight Command Bar + Click-Through Fullscreen Overlay | Floating bar + Screen overlay |
+| **HUD Architecture** | Minimal Top Capsule + System Tray Settings + Click-Through Fullscreen Overlay | Floating bar + Screen overlay |
 | **Mid-Flight Steering** | **Live cancel & pivot** via text or voice mid-action | Supported |
 | **Voice & Text** | Seamless single-session switch (Web Speech, Whisper, Gemini Audio) | Voice + text |
-| **Screen Perception** | **Hybrid:** `xcap` 1024px JPEG/WebP + frame diff + **Windows UIA / macOS AXUIElement** | Vision + OS tree |
-| **Action Batching** | Sequential multi-action execution (`actions: [...]`) in Rust | Action batching |
+| **Screen Perception** | **Hybrid:** `xcap` 1280px JPEG q70 (`<150KB`) + **400ms bounded UIA / AXUIElement** | Vision + OS tree |
+| **Action Batching** | Sequential multi-action execution (`actions: [...]`) + native `open_url` in Rust | Action batching |
 | **Guide vs. Autonomous** | Hard-enforced **Guide Mode** (zero mouse hijack) + **Autonomous Mode** | Guide + Autonomous |
-| **Sensitive Action Lock** | Keyword, UI-element proximity, hotkey & `ask_confirm` **1-click approval card** | Confirmation prompts |
-| **Emergency Kill-Switch** | **Triple kill-switch:** Double `Esc`, `Ctrl/Cmd+Shift+X`, Red Overlay `Stop` button | Interrupt control |
+| **Sensitive Action Lock** | Inline confirmation strip beneath the pill for risky actions, hotkeys & `ask_confirm` | Confirmation prompts |
+| **Emergency Kill-Switch** | **Triple kill-switch:** Double `Esc`, `Ctrl/Cmd+Shift+X`, Integrated Capsule `Stop` button | Interrupt control |
 | **Custom Overlay Themes** | Natural-language live styling (`set_overlay_style` / `overlay_style`) | Fixed overlay UI |
 | **Browser Turbo Bridge** | Built-in `ws://127.0.0.1:47821` (random token) ready for Phase 2 Extension | Built-in browser hook |
 
@@ -55,23 +55,23 @@
 ┌──────────────────────────────────────────────────────────────────┐
 │                 React 19 + TypeScript + Tailwind v4              │
 │  ┌─────────────────────────┐   ┌──────────────────────────────┐  │
-│  │  Command Bar Window     │   │  Transparent Overlay Window  │  │
-│  │  • Spotlight Input      │   │  • Click-through AlwaysOnTop │  │
-│  │  • WebSpeech / Whisper  │   │  • Target Circle/Arrow/Box   │  │
-│  │  • Mid-Flight Steering  │   │  • Freehand & Live Trail     │  │
-│  │  • Mode & Speed Toggle  │   │  • Custom Caption & Stop Btn │  │
+│  │  Top Floating Capsule   │   │  Transparent Overlay Window  │  │
+│  │  • Skydive Compact Pill │   │  • Click-through AlwaysOnTop │  │
+│  │  • Live Phase & Wave UI │   │  • Target Circle/Arrow/Box   │  │
+│  │  • Inline Confirm Strip │   │  • Freehand & Live Trail     │  │
+│  │  • Tray Settings Window │   │  • Customizable Caption Card │  │
 │  └────────────┬────────────┘   └──────────────▲───────────────┘  │
 └───────────────┼───────────────────────────────┼──────────────────┘
                 │ Tauri IPC Commands            │ Tauri Events
 ┌───────────────▼───────────────────────────────┴──────────────────┐
 │                         Rust Core Engine                         │
-│  • capture.rs   : xcap capture -> 1024px resize -> JPEG/WebP diff│
-│  • ui_tree/     : Windows UIA (uiautomation) & macOS AXUIElement │
-│  • providers.rs : Gemini, OpenAI, Anthropic, Local Ollama + Audio│
-│  • safety.rs    : Sensitive keyword / UI-target / hotkey filter  │
-│  • input.rs     : enigo smooth cubic ease-in-out + Action Batch  │
-│  • agent.rs     : Tokio async loop + SteeringCoordinator         │
-│  • ws_bridge.rs : ws://127.0.0.1:47821 (random 64-hex token)     │
+│  • capture.rs   : xcap -> 1280px JPEG q70 (<150KB) + frame diff  │
+│  • ui_tree/     : Bounded 400ms Windows UIA / macOS AXUIElement  │
+│  • providers.rs : Pooled HTTP + Gemini thinkingBudget=0 (fast)   │
+│  • safety.rs    : Key/target/hotkey policy + safe http/https URL │
+│  • input.rs     : enigo smooth interpolation + Batch + open_url  │
+│  • agent.rs     : Tokio async loop + Steering + No-Activate guard│
+│  • ws_bridge.rs : ws://127.0.0.1:47821 (header/origin auth)      │
 └──────────────────────────────────────────────────────────────────┘
 ```
 
@@ -79,13 +79,13 @@
 
 ## Security, Privacy & Emergency Kill-Switch
 
-- **Local-Only BYOK Storage:** Your API keys are stored strictly on your device inside the OS user configuration directory (`settings.json`, `0600` file permissions on Unix). OpenDive has zero telemetry servers or middleman proxies.
-- **Hard-Enforced Guide Mode:** When **Guide Mode** (`Rehber Modu`) is active, the Rust backend drops all OS mouse and keyboard input actions before execution—only visual overlay drawings and style updates are permitted.
-- **Sensitive Action Lock:** Before executing any batch in Autonomous Mode, `safety.rs` inspects model actions, typed text, hotkeys (`Alt+F4`, `Cmd+Q`, `Shift+Delete`), and structural UI labels near target coordinates for high-risk actions (`send`, `delete`, `remove`, `pay`, `purchase`, `submit`, `format`, `ask_confirm`, etc.) and pauses with a **1-click Approve / Cancel** overlay card.
+- **OS Keychain BYOK Storage:** API keys are stored strictly on-device inside **Windows Credential Manager** / **macOS Keychain** via `keyring` (never exposed to overlay/IPC events). Non-secret preferences live in your OS app config directory with `0600` permissions on Unix.
+- **Hard-Enforced Guide Mode:** When **Guide Mode** (`Rehber Modu`) is active, the Rust backend drops all OS mouse and keyboard input actions before executing any step—only visual overlay drawings and style updates are permitted.
+- **Sensitive Action Lock & Focus Guard:** Before executing any batch in Autonomous Mode, `safety.rs` validates target apps, risky keywords (`send`, `delete`, `remove`, `pay`, `purchase`, `submit`, `format`, etc.), dangerous hotkeys (`Win+R`, `Alt+F4`, `Cmd+Q`, `Shift+Delete`), and `http`/`https`-only `open_url` calls, pausing cleanly on an inline **Approve / Cancel** bar without stealing target window focus (`WS_EX_NOACTIVATE` + capture exclusion).
 - **Triple Emergency Kill-Switch:**
-  1. **Double `Esc`** (press `Escape` twice within 500ms anywhere on your OS during an active run)
-  2. **Global Hotkey** (`Ctrl+Shift+X` on Windows / `Cmd+Shift+X` on macOS)
-  3. **Fixed Red Stop Button** in the top-right corner of the transparent overlay (hit-tested so it remains clickable even while the rest of the screen passes clicks through)
+  1. **Double `Esc`** (press `Escape` twice within 450ms anywhere during an active run)
+  2. **Global Hotkey** (`Ctrl+Shift+X` / `Cmd+Shift+X`)
+  3. **Crimson Stop Button** integrated directly into the floating top capsule (with single `Esc` to dismiss confirmations cleanly)
 
 ---
 

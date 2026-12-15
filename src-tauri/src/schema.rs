@@ -199,6 +199,9 @@ pub enum AgentAction {
     Wait {
         ms: u64,
     },
+    OpenUrl {
+        url: String,
+    },
     SetOverlayStyle {
         style: OverlayStyle,
     },
@@ -222,6 +225,7 @@ impl AgentAction {
             AgentAction::Hotkey { .. } => "hotkey",
             AgentAction::Scroll { .. } => "scroll",
             AgentAction::Wait { .. } => "wait",
+            AgentAction::OpenUrl { .. } => "open_url",
             AgentAction::SetOverlayStyle { .. } => "set_overlay_style",
             AgentAction::AskConfirm { .. } => "ask_confirm",
         }
@@ -450,5 +454,26 @@ Let me know if you need anything else."#;
             parse_agent_response("{ broken json }"),
             Err(ParseError::JsonError(_))
         ));
+    }
+
+    #[test]
+    fn test_parse_open_url_action() {
+        let raw = r#"{
+            "thought": "Open YouTube directly",
+            "overlay_text": "YouTube açılıyor...",
+            "annotations": [],
+            "actions": [
+                { "type": "open_url", "url": "https://www.youtube.com" }
+            ],
+            "requires_confirmation": false,
+            "done": true
+        }"#;
+        let res = parse_agent_response(raw).expect("open_url parses");
+        assert_eq!(res.actions.len(), 1);
+        assert!(matches!(
+            &res.actions[0],
+            AgentAction::OpenUrl { url } if url == "https://www.youtube.com"
+        ));
+        assert!(res.done);
     }
 }

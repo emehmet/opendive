@@ -110,3 +110,20 @@ body,
 .opendive-fade-in {
   animation: opendive-fade-in 0.2s ease-out forwards;
 }
+
+@keyframes opendive-wave {
+  0%,
+  100% {
+    transform: scaleY(0.32);
+    opacity: 0.6;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+.opendive-wave-bar {
+  transform-origin: center;
+  animation: opendive-wave 0.78s ease-in-out infinite;
+}

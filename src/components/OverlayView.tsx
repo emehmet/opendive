@@ -3,15 +3,12 @@ import { invokeCmd, isTauriRuntime, useTauriEvent } from "../hooks/useTauriEvent
 import type {
   AgentMode,
   Annotation,
-  ConfirmationRequestEvent,
   CursorClickEvent,
   CursorMoveEvent,
   OverlayPublicSettings,
   OverlayRenderEvent,
   OverlayStyle,
-  StatusEvent,
 } from "../types";
-import { ConfirmationCard } from "./ConfirmationCard";
 import { OverlayCanvas, type ClickRipple, type TrailPoint } from "./OverlayCanvas";
 import { OverlayCaptionCard } from "./OverlayCaptionCard";
 
@@ -27,8 +24,6 @@ export function OverlayView() {
     position: "bottom-center",
     opacity: 0.94,
   });
-  const [confirmation, setConfirmation] =
-    useState<ConfirmationRequestEvent | null>(null);
   const [trail, setTrail] = useState<TrailPoint[]>([]);
   const [ripples, setRipples] = useState<ClickRipple[]>([]);
 
@@ -71,20 +66,9 @@ export function OverlayView() {
     setLanguage(s.language);
   }, []);
 
-  const onStatus = useCallback((ev: StatusEvent) => {
-    if (!ev.active && ev.status === "idle") {
-      setConfirmation(null);
-    }
-  }, []);
-
-  const onConfirmationReq = useCallback((ev: ConfirmationRequestEvent) => {
-    setConfirmation(ev);
-  }, []);
-
   const onClear = useCallback(() => {
     setAnnotations([]);
     setOverlayText("");
-    setConfirmation(null);
     setTrail([]);
     setRipples([]);
   }, []);
@@ -92,7 +76,6 @@ export function OverlayView() {
   const onStopped = useCallback(() => {
     setAnnotations([]);
     setOverlayText("");
-    setConfirmation(null);
     setTrail([]);
   }, []);
 
@@ -115,26 +98,10 @@ export function OverlayView() {
     "overlay:settings-updated",
     onOverlaySettings
   );
-  useTauriEvent<StatusEvent>("agent:status", onStatus);
-  useTauriEvent<ConfirmationRequestEvent>(
-    "agent:confirmation-required",
-    onConfirmationReq
-  );
   useTauriEvent<void>("overlay:clear", onClear);
   useTauriEvent<unknown>("agent:stopped", onStopped);
   useTauriEvent<CursorMoveEvent>("cursor:move", onCursorMove);
   useTauriEvent<CursorClickEvent>("cursor:click", onCursorClick);
-
-  const handleConfirm = async (approved: boolean) => {
-    if (!confirmation) return;
-    const reqId = confirmation.id;
-    setConfirmation(null);
-    if (isTauriRuntime()) {
-      await invokeCmd("resolve_confirmation", { id: reqId, approved }).catch(
-        () => {}
-      );
-    }
-  };
 
   return (
     <div className="fixed inset-0 pointer-events-none bg-transparent overflow-hidden">
@@ -151,15 +118,6 @@ export function OverlayView() {
         mode={mode}
         language={language}
       />
-
-      {confirmation && (
-        <ConfirmationCard
-          request={confirmation}
-          language={language}
-          onApprove={() => void handleConfirm(true)}
-          onCancel={() => void handleConfirm(false)}
-        />
-      )}
     </div>
   );
 }

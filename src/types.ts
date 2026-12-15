@@ -17,13 +17,12 @@ export interface AgentSnapshot {
   status: AgentStatus;
   active: boolean;
   step: number;
+  detail: string;
 }
 
-export interface KillSwitchStatus {
-  toggle_shortcut_ok: boolean;
-  global_abort_shortcut_ok: boolean;
-  double_esc_ok: boolean;
-  stop_pill_ready: boolean;
+export interface AgentErrorEvent {
+  message: string;
+  timestamp_ms: number;
 }
 
 export interface OverlayStyle {
@@ -94,6 +93,7 @@ export type AgentAction =
   | { type: "hotkey"; keys: string[] }
   | { type: "scroll"; x?: number; y?: number; dx?: number; dy?: number }
   | { type: "wait"; ms: number }
+  | { type: "open_url"; url: string }
   | { type: "set_overlay_style"; style: OverlayStyle }
   | { type: "ask_confirm"; message: string; reason?: string };
 
@@ -104,25 +104,15 @@ export interface StatusEvent {
   active: boolean;
 }
 
-export interface AgentMessageEvent {
-  role: "user" | "assistant" | "system" | "error" | string;
-  text: string;
-  source: string;
-  steered: boolean;
-  thought?: string;
-  actions_summary: string[];
-  timestamp_ms: number;
-}
-
 export interface TelemetryEvent {
   capture_ms: number;
   ui_tree_ms: number;
   llm_ms: number;
+  exec_ms: number;
+  payload_kb: number;
   ui_elements: number;
   frame_changed: boolean;
-  diff_score: number;
   window_title: string;
-  permission_warning?: string;
 }
 
 export interface OverlayRenderEvent {

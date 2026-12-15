@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::coords::{rect_to_normalized, MonitorBounds};
 use crate::ui_tree::{point_in_bounds, redact_sensitive_text, UiElementSummary, UiTreeSnapshot};
@@ -17,9 +17,10 @@ const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
 const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
 
-const MAX_NODES_VISITED: usize = 400;
+const MAX_NODES_VISITED: usize = 220;
 const MAX_COLLECTED: usize = 60;
-const MAX_DEPTH: usize = 6;
+const MAX_DEPTH: usize = 4;
+const LOOP_DEADLINE_MS: u64 = 380;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -214,6 +215,7 @@ fn is_interactive_role(role: &str) -> Option<&'static str> {
 
 pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
     let started = Instant::now();
+    let deadline = Duration::from_millis(LOOP_DEADLINE_MS);
     let trusted = unsafe { AXIsProcessTrusted() != 0 };
     if !trusted {
         return UiTreeSnapshot {
@@ -264,14 +266,16 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
     let mut visited = 0usize;
 
     while let Some((node, depth)) = queue.pop_front() {
-        if visited >= MAX_NODES_VISITED || elements.len() >= MAX_COLLECTED {
+        if visited >= MAX_NODES_VISITED
+            || elements.len() >= MAX_COLLECTED
+            || started.elapsed() >= deadline
+        {
             break;
         }
         visited += 1;
 
         if depth > 0 {
             if let Some(role_raw) = get_ax_string(node.as_ptr(), "AXRole") {
-                // Skip secure password fields completely (P1-10)
                 if role_raw == "AXSecureTextField" {
                     continue;
                 }
@@ -280,7 +284,6 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
                         let cx = l + (r - l) / 2;
                         let cy = t + (b - t) / 2;
                         if point_in_bounds(cx, cy, bounds) {
-                            // Never read AXValue (may contain typed passwords/PII); read label metadata only.
                             let raw_name = get_ax_string(node.as_ptr(), "AXTitle")
                                 .filter(|s| !s.trim().is_empty())
                                 .or_else(|| get_ax_string(node.as_ptr(), "AXDescription"))
@@ -317,11 +320,11 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
             }
         }
 
-        if depth < MAX_DEPTH {
+        if depth < MAX_DEPTH && started.elapsed() < deadline {
             if let Some(children) = copy_ax_attr(node.as_ptr(), "AXChildren") {
                 unsafe {
                     if CFGetTypeID(children.as_ptr()) == CFArrayGetTypeID() {
-                        let count = CFArrayGetCount(children.as_ptr()).min(80);
+                        let count = CFArrayGetCount(children.as_ptr()).min(45);
                         for idx in 0..count {
                             let child_ptr = CFArrayGetValueAtIndex(children.as_ptr(), idx);
                             if !child_ptr.is_null()
@@ -347,7 +350,6 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
     }
 }
 
-/// Returns the focused window center coordinates on macOS so capture targets the same monitor.
 pub fn focused_window_center() -> Option<(i32, i32)> {
     if unsafe { AXIsProcessTrusted() == 0 } {
         return None;

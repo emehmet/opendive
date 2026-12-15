@@ -47,6 +47,7 @@ pub trait InputDriver {
     fn scroll(&mut self, dx: i32, dy: i32) -> Result<(), String>;
     fn type_text(&mut self, text: &str) -> Result<(), String>;
     fn press_hotkey(&mut self, keys: &[String]) -> Result<(), String>;
+    fn open_url(&mut self, url: &str) -> Result<(), String>;
 }
 
 pub struct EnigoInputDriver {
@@ -140,6 +141,10 @@ impl InputDriver for EnigoInputDriver {
             let _ = self.enigo.key(held, Direction::Release);
         }
         res.map_err(|e| e.to_string())
+    }
+
+    fn open_url(&mut self, url: &str) -> Result<(), String> {
+        crate::platform_win::open_url_native(url).map(|_| ())
     }
 }
 
@@ -431,6 +436,13 @@ pub fn execute_batch(
                     return Ok(BatchOutcome::Cancelled { executed });
                 }
             }
+            AgentAction::OpenUrl { url } => {
+                if should_abort(cancel, is_autonomous) {
+                    return Ok(BatchOutcome::Cancelled { executed });
+                }
+                let safe = crate::platform_win::validate_safe_open_url(url)?;
+                driver.open_url(&safe)?;
+            }
             AgentAction::SetOverlayStyle { style } => {
                 on_event(BatchEvent::OverlayStyleChanged {
                     style: style.clone(),
@@ -460,6 +472,7 @@ mod tests {
         Scroll(i32, i32),
         Type(String),
         Hotkey(Vec<String>),
+        OpenUrl(String),
     }
 
     struct MockInputDriver {
@@ -524,6 +537,10 @@ mod tests {
         }
         fn press_hotkey(&mut self, keys: &[String]) -> Result<(), String> {
             self.calls.push(MockCall::Hotkey(keys.to_vec()));
+            Ok(())
+        }
+        fn open_url(&mut self, url: &str) -> Result<(), String> {
+            self.calls.push(MockCall::OpenUrl(url.to_string()));
             Ok(())
         }
     }

@@ -1,15 +1,19 @@
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
-use uiautomation::types::ControlType;
+use uiautomation::types::{ControlType, Handle};
 use uiautomation::{UIAutomation, UIElement};
 
 use crate::coords::{rect_to_normalized, MonitorBounds};
+use crate::platform_win;
 use crate::ui_tree::{point_in_bounds, redact_sensitive_text, UiElementSummary, UiTreeSnapshot};
 
-const MAX_NODES_VISITED: usize = 400;
+const MAX_NODES_VISITED: usize = 220;
 const MAX_COLLECTED: usize = 60;
-const MAX_DEPTH: usize = 6;
+const MAX_DEPTH: usize = 4;
+const LOOP_DEADLINE_MS: u64 = 380;
+const HARD_TIMEOUT_MS: u64 = 400;
 
 fn is_interactive_control(ct: ControlType) -> Option<&'static str> {
     match ct {
@@ -32,8 +36,10 @@ fn is_interactive_control(ct: ControlType) -> Option<&'static str> {
     }
 }
 
-pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
+fn read_ui_tree_inner(bounds: MonitorBounds) -> UiTreeSnapshot {
     let started = Instant::now();
+    let deadline = Duration::from_millis(LOOP_DEADLINE_MS);
+
     let automation = match UIAutomation::new().or_else(|_| UIAutomation::new_direct()) {
         Ok(a) => a,
         Err(err) => {
@@ -60,12 +66,32 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
         }
     };
 
+    let own_pid = std::process::id();
     let focused = automation.get_focused_element().ok();
-    let focused_rid = focused.as_ref().and_then(|e| e.get_runtime_id().ok());
+    let focused_is_own = focused
+        .as_ref()
+        .and_then(|e| e.get_process_id().ok())
+        .is_some_and(|pid| pid == own_pid);
 
-    let mut window_root: Option<UIElement> = focused.clone();
-    if let Some(mut cur) = focused {
-        for _ in 0..16 {
+    let focused_rid = if focused_is_own {
+        None
+    } else {
+        focused.as_ref().and_then(|e| e.get_runtime_id().ok())
+    };
+
+    // Never inspect OpenDive's own capsule/overlay window; fall back to tracked external HWND!
+    let mut window_root: Option<UIElement> = None;
+    if focused_is_own {
+        if let Some(ext_hwnd) = platform_win::last_external_hwnd() {
+            window_root = automation
+                .element_from_handle(Handle::from(ext_hwnd))
+                .ok();
+        }
+    } else if let Some(mut cur) = focused {
+        for _ in 0..12 {
+            if started.elapsed() >= deadline {
+                break;
+            }
             if let Ok(ControlType::Window) = cur.get_control_type() {
                 window_root = Some(cur);
                 break;
@@ -80,7 +106,15 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
         }
     }
 
-    let root = match window_root.or_else(|| automation.get_root_element().ok()) {
+    if window_root.is_none() {
+        if let Some(ext_hwnd) = platform_win::last_external_hwnd() {
+            window_root = automation
+                .element_from_handle(Handle::from(ext_hwnd))
+                .ok();
+        }
+    }
+
+    let root = match window_root {
         Some(el) => el,
         None => {
             return UiTreeSnapshot {
@@ -93,6 +127,17 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
         }
     };
 
+    // Extra safety check: skip if root belongs to OpenDive PID
+    if root.get_process_id().ok() == Some(own_pid) {
+        return UiTreeSnapshot {
+            window_title: String::new(),
+            platform: "windows-uia".to_string(),
+            elements: Vec::new(),
+            capture_ms: started.elapsed().as_millis() as u64,
+            permission_warning: None,
+        };
+    }
+
     let window_title = redact_sensitive_text(&root.get_name().unwrap_or_default());
     let mut elements = Vec::new();
     let mut queue = VecDeque::new();
@@ -100,7 +145,10 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
     let mut visited = 0usize;
 
     while let Some((el, depth)) = queue.pop_front() {
-        if visited >= MAX_NODES_VISITED || elements.len() >= MAX_COLLECTED {
+        if visited >= MAX_NODES_VISITED
+            || elements.len() >= MAX_COLLECTED
+            || started.elapsed() >= deadline
+        {
             break;
         }
         visited += 1;
@@ -117,7 +165,7 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
                             let cx = rect.get_left() + rw / 2;
                             let cy = rect.get_top() + rh / 2;
 
-                            if rw > 1 && rh > 1 && point_in_bounds(cx, cy, bounds) {
+                            if rw > 1 && rh > 1 && point_in_bounds(cx, cy, &bounds) {
                                 let raw_name = el.get_name().unwrap_or_default().trim().to_string();
                                 let name = redact_sensitive_text(&raw_name);
                                 let enabled = el.is_enabled().unwrap_or(true);
@@ -133,7 +181,7 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
                                         rect.get_top(),
                                         rect.get_right(),
                                         rect.get_bottom(),
-                                        bounds,
+                                        &bounds,
                                     );
                                     elements.push(UiElementSummary {
                                         id: elements.len(),
@@ -154,11 +202,11 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
             }
         }
 
-        if depth < MAX_DEPTH {
+        if depth < MAX_DEPTH && started.elapsed() < deadline {
             if let Ok(mut child) = walker.get_first_child(&el) {
                 queue.push_back((child.clone(), depth + 1));
                 let mut sibling_guard = 0usize;
-                while sibling_guard < 80 {
+                while sibling_guard < 45 && started.elapsed() < deadline {
                     sibling_guard += 1;
                     match walker.get_next_sibling(&child) {
                         Ok(next) => {
@@ -181,19 +229,32 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
     }
 }
 
-/// Returns the focused window center coordinates on Windows so capture targets the same monitor.
-pub fn focused_window_center() -> Option<(i32, i32)> {
-    let automation = UIAutomation::new().or_else(|_| UIAutomation::new_direct()).ok()?;
-    let walker = automation.get_control_view_walker().ok()?;
-    let mut cur = automation.get_focused_element().ok()?;
-    for _ in 0..16 {
-        if let Ok(ControlType::Window) = cur.get_control_type() {
-            let rect = cur.get_bounding_rectangle().ok()?;
-            let cx = rect.get_left() + (rect.get_right() - rect.get_left()) / 2;
-            let cy = rect.get_top() + (rect.get_bottom() - rect.get_top()) / 2;
-            return Some((cx, cy));
+/// Hard-bounded Windows UIA scan (max 400ms, depth 4, 60 elements) so slow apps never stall OpenDive.
+pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
+    let started = Instant::now();
+    let bounds_copy = *bounds;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let snap = read_ui_tree_inner(bounds_copy);
+        let _ = tx.send(snap);
+    });
+
+    match rx.recv_timeout(Duration::from_millis(HARD_TIMEOUT_MS)) {
+        Ok(snap) => snap,
+        Err(_) => {
+            tracing::warn!("Windows UIAutomation timed out after {HARD_TIMEOUT_MS}ms; continuing with vision only");
+            UiTreeSnapshot {
+                window_title: String::new(),
+                platform: "windows-uia".to_string(),
+                elements: Vec::new(),
+                capture_ms: started.elapsed().as_millis() as u64,
+                permission_warning: None,
+            }
         }
-        cur = walker.get_parent(&cur).ok()?;
     }
-    None
+}
+
+/// Returns the active external window center coordinates on Windows.
+pub fn focused_window_center() -> Option<(i32, i32)> {
+    platform_win::external_window_center()
 }

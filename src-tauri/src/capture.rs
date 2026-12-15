@@ -12,7 +12,8 @@ use thiserror::Error;
 
 use crate::coords::MonitorBounds;
 
-pub const DEFAULT_TARGET_WIDTH: u32 = 1024;
+pub const DEFAULT_TARGET_WIDTH: u32 = 1280;
+pub const MAX_JPEG_BYTES: usize = 150 * 1024;
 const GRID_W: u32 = 96;
 const GRID_H: u32 = 54;
 const TILE_COLS: usize = 12;
@@ -41,6 +42,7 @@ pub struct CaptureFrame {
     pub mime_type: String,
     pub width: u32,
     pub height: u32,
+    pub payload_bytes: usize,
     pub monitor: MonitorBounds,
     pub changed: bool,
     pub diff_score: f32,
@@ -62,10 +64,37 @@ pub struct FrameDeduplicator {
     prev_grid: Vec<u8>,
     prev_dhash: u64,
     cached_base64: Option<String>,
+    cached_payload_bytes: usize,
     cached_format: Option<CaptureFormat>,
     cached_width: u32,
     cached_height: u32,
     cached_bounds: Option<MonitorBounds>,
+}
+
+fn encode_jpeg_q(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, CaptureError> {
+    let rgb = img.to_rgb8();
+    let mut encoded = Vec::with_capacity(48 * 1024);
+    let mut encoder = JpegEncoder::new_with_quality(&mut encoded, quality);
+    encoder
+        .encode(
+            rgb.as_raw(),
+            img.width(),
+            img.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| CaptureError::Encode(e.to_string()))?;
+    Ok(encoded)
+}
+
+fn resize_preserving_aspect(img: &DynamicImage, max_w: u32) -> DynamicImage {
+    let target_w = max_w.max(64);
+    if img.width() > target_w {
+        let ratio = target_w as f64 / img.width() as f64;
+        let target_h = ((img.height() as f64 * ratio).round() as u32).max(1);
+        img.resize_exact(target_w, target_h, FilterType::Triangle)
+    } else {
+        img.clone()
+    }
 }
 
 impl FrameDeduplicator {
@@ -76,6 +105,7 @@ impl FrameDeduplicator {
     pub fn invalidate(&mut self) {
         self.prev_grid.clear();
         self.cached_base64 = None;
+        self.cached_payload_bytes = 0;
     }
 
     pub fn process_rgba_image(
@@ -88,7 +118,6 @@ impl FrameDeduplicator {
     ) -> Result<CaptureFrame, CaptureError> {
         let dyn_img = DynamicImage::ImageRgba8(rgba);
 
-        // 96x54 luma grid catches small local UI edits (dialogs, buttons, toggles) reliably.
         let grid_luma = dyn_img
             .resize_exact(GRID_W, GRID_H, FilterType::Triangle)
             .to_luma8()
@@ -118,6 +147,7 @@ impl FrameDeduplicator {
                     mime_type: format.mime_type().to_string(),
                     width: self.cached_width,
                     height: self.cached_height,
+                    payload_bytes: self.cached_payload_bytes,
                     monitor: bounds,
                     changed: false,
                     diff_score,
@@ -126,40 +156,45 @@ impl FrameDeduplicator {
             }
         }
 
-        let target_w = max_width.max(64);
-        let scaled = if dyn_img.width() > target_w {
-            let ratio = target_w as f64 / dyn_img.width() as f64;
-            let target_h = ((dyn_img.height() as f64 * ratio).round() as u32).max(1);
-            dyn_img.resize_exact(target_w, target_h, FilterType::Triangle)
-        } else {
-            dyn_img
+        let mut scaled = resize_preserving_aspect(&dyn_img, max_width);
+        let mut encoded = match format {
+            CaptureFormat::Jpeg => {
+                let mut buf = encode_jpeg_q(&scaled, 70)?;
+                if buf.len() > MAX_JPEG_BYTES {
+                    buf = encode_jpeg_q(&scaled, 52)?;
+                }
+                if buf.len() > MAX_JPEG_BYTES && scaled.width() > 960 {
+                    scaled = resize_preserving_aspect(&dyn_img, 960);
+                    buf = encode_jpeg_q(&scaled, 50)?;
+                }
+                buf
+            }
+            CaptureFormat::WebP => {
+                let rgba8 = scaled.to_rgba8();
+                let mut buf = Vec::with_capacity(64 * 1024);
+                let encoder = WebPEncoder::new_lossless(Cursor::new(&mut buf));
+                encoder
+                    .encode(
+                        rgba8.as_raw(),
+                        scaled.width(),
+                        scaled.height(),
+                        image::ExtendedColorType::Rgba8,
+                    )
+                    .map_err(|e| CaptureError::Encode(e.to_string()))?;
+                buf
+            }
         };
 
         let out_w = scaled.width();
         let out_h = scaled.height();
-        let mut encoded = Vec::with_capacity(64 * 1024);
-
-        match format {
-            CaptureFormat::Jpeg => {
-                let rgb = scaled.to_rgb8();
-                let mut encoder = JpegEncoder::new_with_quality(&mut encoded, 76);
-                encoder
-                    .encode(rgb.as_raw(), out_w, out_h, image::ExtendedColorType::Rgb8)
-                    .map_err(|e| CaptureError::Encode(e.to_string()))?;
-            }
-            CaptureFormat::WebP => {
-                let rgba8 = scaled.to_rgba8();
-                let encoder = WebPEncoder::new_lossless(Cursor::new(&mut encoded));
-                encoder
-                    .encode(rgba8.as_raw(), out_w, out_h, image::ExtendedColorType::Rgba8)
-                    .map_err(|e| CaptureError::Encode(e.to_string()))?;
-            }
-        }
-
+        let payload_bytes = encoded.len();
         let b64 = BASE64.encode(&encoded);
+        encoded.clear();
+
         self.prev_grid = grid_luma;
         self.prev_dhash = dhash;
         self.cached_base64 = Some(b64.clone());
+        self.cached_payload_bytes = payload_bytes;
         self.cached_format = Some(format);
         self.cached_width = out_w;
         self.cached_height = out_h;
@@ -170,6 +205,7 @@ impl FrameDeduplicator {
             mime_type: format.mime_type().to_string(),
             width: out_w,
             height: out_h,
+            payload_bytes,
             monitor: bounds,
             changed: true,
             diff_score,
@@ -272,8 +308,6 @@ pub fn primary_monitor_bounds() -> Result<MonitorBounds, CaptureError> {
     Ok(monitor_to_bounds(monitor))
 }
 
-/// Captures the monitor containing `focus_point` (so capture, UI tree, overlay, and input
-/// stay aligned on multi-monitor setups), falling back to primary monitor.
 pub fn capture_active_screen(
     dedup: &mut FrameDeduplicator,
     format: CaptureFormat,
@@ -317,7 +351,7 @@ mod tests {
         for (x, y, px) in img.enumerate_pixels_mut() {
             let in_block = x >= accent_x && x < accent_x + 220 && y >= 200 && y < 420;
             if in_block {
-                *px = Rgba([34, 211, 238, 255]);
+                *px = Rgba([96, 165, 250, 255]);
             } else {
                 *px = Rgba([(x % 200) as u8, (y % 180) as u8, 40, 255]);
             }
@@ -326,34 +360,33 @@ mod tests {
     }
 
     #[test]
-    fn test_resize_jpeg_and_deduplication() {
+    fn test_capture_1280_jpeg_q70_under_150kb_and_dedup() {
         let bounds = MonitorBounds::default();
         let mut dedup = FrameDeduplicator::new();
 
         let img1 = make_synthetic_frame(1920, 1080, 100);
         let f1 = dedup
-            .process_rgba_image(img1.clone(), bounds, CaptureFormat::Jpeg, 1024, 12)
+            .process_rgba_image(img1.clone(), bounds, CaptureFormat::Jpeg, DEFAULT_TARGET_WIDTH, 12)
             .expect("jpeg encode");
 
-        assert_eq!(f1.width, 1024);
-        assert_eq!(f1.height, 576);
+        assert_eq!(f1.width, 1280);
+        assert_eq!(f1.height, 720);
         assert_eq!(f1.mime_type, "image/jpeg");
+        assert!(f1.payload_bytes <= MAX_JPEG_BYTES, "payload {} > 150KB", f1.payload_bytes);
         assert!(f1.changed);
 
         let decoded1 = BASE64.decode(&f1.base64_data).unwrap();
-        assert_eq!(&decoded1[0..2], &[0xFF, 0xD8]); // JPEG SOI
+        assert_eq!(&decoded1[0..2], &[0xFF, 0xD8]);
 
-        // Identical frame should short-circuit with changed == false
         let f2 = dedup
-            .process_rgba_image(img1, bounds, CaptureFormat::Jpeg, 1024, 9)
+            .process_rgba_image(img1, bounds, CaptureFormat::Jpeg, DEFAULT_TARGET_WIDTH, 9)
             .expect("dedup hit");
         assert!(!f2.changed);
         assert_eq!(f2.base64_data, f1.base64_data);
 
-        // Visually modified frame should detect change and re-encode
         let img3 = make_synthetic_frame(1920, 1080, 900);
         let f3 = dedup
-            .process_rgba_image(img3, bounds, CaptureFormat::Jpeg, 1024, 14)
+            .process_rgba_image(img3, bounds, CaptureFormat::Jpeg, DEFAULT_TARGET_WIDTH, 14)
             .expect("changed frame");
         assert!(f3.changed);
         assert!(f3.diff_score > 0.01);
@@ -362,14 +395,12 @@ mod tests {
 
     #[test]
     fn test_small_local_ui_change_is_detected() {
-        // Permanent regression test for Codex audit finding (P1-06):
-        // A small 28x28 button or toggle change on a 1920x1080 screen must NOT be skipped.
         let bounds = MonitorBounds::default();
         let mut dedup = FrameDeduplicator::new();
 
         let base = RgbaImage::from_pixel(1920, 1080, Rgba([22, 22, 24, 255]));
         let f1 = dedup
-            .process_rgba_image(base.clone(), bounds, CaptureFormat::Jpeg, 1024, 8)
+            .process_rgba_image(base.clone(), bounds, CaptureFormat::Jpeg, DEFAULT_TARGET_WIDTH, 8)
             .unwrap();
         assert!(f1.changed);
 
@@ -380,7 +411,7 @@ mod tests {
             }
         }
         let f2 = dedup
-            .process_rgba_image(small_edit, bounds, CaptureFormat::Jpeg, 1024, 8)
+            .process_rgba_image(small_edit, bounds, CaptureFormat::Jpeg, DEFAULT_TARGET_WIDTH, 8)
             .unwrap();
         assert!(f2.changed, "small 28x28 UI change must invalidate deduplication");
         assert_ne!(f2.base64_data, f1.base64_data);
@@ -392,7 +423,7 @@ mod tests {
         let mut dedup = FrameDeduplicator::new();
         let img = make_synthetic_frame(1280, 720, 300);
         let f = dedup
-            .process_rgba_image(img, bounds, CaptureFormat::WebP, 1024, 5)
+            .process_rgba_image(img, bounds, CaptureFormat::WebP, DEFAULT_TARGET_WIDTH, 5)
             .expect("webp encode");
         assert_eq!(f.mime_type, "image/webp");
         let bytes = BASE64.decode(&f.base64_data).unwrap();

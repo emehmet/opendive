@@ -1,34 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import {
-  AlertTriangle,
-  ArrowUp,
-  ChevronUp,
-  CornerDownLeft,
-  Eraser,
-  GripVertical,
-  Mic,
-  MicOff,
-  SlidersHorizontal,
-  Square,
-  X,
-} from "lucide-react";
+import { ArrowUp, CornerDownLeft, Mic, MicOff, Square, X } from "lucide-react";
 import { getCopy } from "../i18n";
-import { isTauriRuntime, invokeCmd, useTauriEvent } from "../hooks/useTauriEvents";
+import { invokeCmd, isTauriRuntime, useTauriEvent } from "../hooks/useTauriEvents";
 import { useVoiceInput } from "../hooks/useVoiceInput";
 import type {
-  AgentMessageEvent,
-  AgentMode,
+  AgentErrorEvent,
   AgentSnapshot,
   AgentStatus,
-  BridgeStatus,
-  KillSwitchStatus,
-  MouseSpeed,
-  ProviderKind,
+  ConfirmationRequestEvent,
   PublicSettings,
   StatusEvent,
-  TelemetryEvent,
 } from "../types";
-import { SettingsModal } from "./SettingsModal";
 
 const DEFAULT_SETTINGS: PublicSettings = {
   active_provider: "gemini",
@@ -64,530 +46,387 @@ export function CommandBar() {
   const [settings, setSettings] = useState<PublicSettings>(DEFAULT_SETTINGS);
   const [status, setStatus] = useState<AgentStatus>("idle");
   const [active, setActive] = useState(false);
-  const [step, setStep] = useState(0);
+  const [phaseDetail, setPhaseDetail] = useState("");
   const [input, setInput] = useState("");
-  const [messages, setMessages] = useState<AgentMessageEvent[]>([]);
-  const [telemetry, setTelemetry] = useState<TelemetryEvent | null>(null);
-  const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus | null>(null);
-  const [killSwitch, setKillSwitch] = useState<KillSwitchStatus | null>(null);
-  const [showSettings, setShowSettings] = useState(false);
-  const [collapsed, setCollapsed] = useState(false);
+  const [confirmation, setConfirmation] =
+    useState<ConfirmationRequestEvent | null>(null);
+  const [errorText, setErrorText] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const logEndRef = useRef<HTMLDivElement | null>(null);
+  const activeRef = useRef(false);
+  activeRef.current = active;
+  const confirmationRef = useRef<ConfirmationRequestEvent | null>(null);
+  confirmationRef.current = confirmation;
   const lastEscRef = useRef<number>(0);
 
   const t = getCopy(settings.language);
-  const isExpanded = showSettings || (!collapsed && (messages.length > 0 || active));
 
-  // Dynamically resize Spotlight window to match 1-to-1 Skydive compact pill vs expanded drawer
+  // Compact top pill height adapts only when inline confirmation or transient error strip opens
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    const targetHeight = showSettings ? 520 : isExpanded ? 380 : 84;
+    const targetHeight = confirmation ? 136 : errorText ? 102 : 68;
     void invokeCmd("resize_command_bar", {
-      width: 660,
+      width: 456,
       height: targetHeight,
     }).catch(() => {});
-  }, [isExpanded, showSettings]);
+  }, [confirmation, errorText]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
     invokeCmd<PublicSettings>("get_settings")
       .then(setSettings)
       .catch(() => {});
-    invokeCmd<BridgeStatus>("get_bridge_status")
-      .then(setBridgeStatus)
-      .catch(() => {});
-    invokeCmd<KillSwitchStatus>("get_kill_switch_status")
-      .then(setKillSwitch)
-      .catch(() => {});
     invokeCmd<AgentSnapshot>("get_agent_snapshot")
       .then((snap) => {
         setStatus(snap.status);
         setActive(snap.active);
-        setStep(snap.step);
+        setPhaseDetail(snap.detail ?? "");
       })
       .catch(() => {});
   }, []);
 
   useEffect(() => {
-    logEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length]);
+    if (!errorText) return;
+    const timer = setTimeout(() => setErrorText(null), 7000);
+    return () => clearTimeout(timer);
+  }, [errorText]);
 
-  const onStatus = useCallback((ev: StatusEvent) => {
-    setStatus(ev.status);
-    setActive(ev.active);
-    setStep(ev.step);
-  }, []);
+  const submitText = useCallback(
+    async (raw: string, source: "text" | "voice") => {
+      const prompt = raw.trim();
+      if (!prompt || !isTauriRuntime()) return;
+      setInput("");
+      setErrorText(null);
+      setConfirmation(null);
 
-  const onMessage = useCallback((ev: AgentMessageEvent) => {
-    setCollapsed(false);
-    setMessages((prev) => [...prev.slice(-60), ev]);
-  }, []);
-
-  const onTelemetry = useCallback((ev: TelemetryEvent) => {
-    setTelemetry(ev);
-  }, []);
-
-  const onSettingsUpdated = useCallback((updated: PublicSettings) => {
-    setSettings(updated);
-  }, []);
-
-  const onKillSwitchUpdated = useCallback((ks: KillSwitchStatus) => {
-    setKillSwitch(ks);
-  }, []);
-
-  const onFocusBar = useCallback(() => {
-    inputRef.current?.focus();
-  }, []);
-
-  const onStopped = useCallback(() => {
-    setActive(false);
-    setStatus("idle");
-    setStep(0);
-  }, []);
-
-  useTauriEvent<StatusEvent>("agent:status", onStatus);
-  useTauriEvent<AgentMessageEvent>("agent:message", onMessage);
-  useTauriEvent<TelemetryEvent>("agent:telemetry", onTelemetry);
-  useTauriEvent<PublicSettings>("settings:updated", onSettingsUpdated);
-  useTauriEvent<KillSwitchStatus>("agent:kill-switch-status", onKillSwitchUpdated);
-  useTauriEvent<void>("command-bar:focus", onFocusBar);
-  useTauriEvent<unknown>("agent:stopped", onStopped);
-
-  const dispatchPrompt = useCallback(
-    async (rawText: string, source: "text" | "voice") => {
-      const trimmed = rawText.trim();
-      if (!trimmed) return;
-      setCollapsed(false);
-      if (source === "text") {
-        setInput("");
-      }
-      if (!isTauriRuntime()) return;
-      try {
-        await invokeCmd<boolean>("submit_prompt", {
-          prompt: trimmed,
-          source,
+      if (activeRef.current) {
+        setPhaseDetail(
+          settings.language === "en" ? "Steering..." : "Yönlendiriliyor..."
+        );
+        await invokeCmd("steer_agent", { prompt, source }).catch((err) => {
+          setErrorText(err instanceof Error ? err.message : String(err));
         });
-      } catch (err) {
-        setMessages((prev) => [
-          ...prev,
-          {
-            role: "error",
-            text: err instanceof Error ? err.message : String(err),
-            source: "ui",
-            steered: false,
-            actions_summary: [],
-            timestamp_ms: Date.now(),
-          },
-        ]);
+      } else {
+        setActive(true);
+        setStatus("capturing");
+        setPhaseDetail(t.statusLabels.capturing);
+        await invokeCmd<boolean>("submit_prompt", { prompt, source }).catch(
+          (err) => {
+            setActive(false);
+            setStatus("error");
+            setPhaseDetail("");
+            setErrorText(err instanceof Error ? err.message : String(err));
+          }
+        );
       }
     },
-    []
+    [settings.language, t.statusLabels.capturing]
+  );
+
+  const handleStop = useCallback(async () => {
+    setConfirmation(null);
+    setActive(false);
+    setStatus("idle");
+    setPhaseDetail("");
+    if (isTauriRuntime()) {
+      await invokeCmd("emergency_stop").catch(() => {});
+    }
+  }, []);
+
+  const handleConfirm = useCallback(async (approved: boolean) => {
+    const req = confirmationRef.current;
+    if (!req) return;
+    setConfirmation(null);
+    if (!approved) {
+      setActive(false);
+      setStatus("idle");
+      setPhaseDetail("");
+    }
+    if (isTauriRuntime()) {
+      await invokeCmd("resolve_confirmation", {
+        id: req.id,
+        approved,
+      }).catch(() => {});
+    }
+  }, []);
+
+  const onTranscriptReady = useCallback(
+    (transcript: string) => {
+      void submitText(transcript, "voice");
+    },
+    [submitText]
   );
 
   const { listening, transcribing, interimText, voiceError, toggleVoice } =
     useVoiceInput({
       voiceEngine: settings.voice_engine,
       language: settings.language,
-      onTranscriptReady: (transcript) => {
-        void dispatchPrompt(transcript, "voice");
-      },
+      onTranscriptReady,
     });
 
   useEffect(() => {
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key !== "Escape") return;
-      if (showSettings) {
-        setShowSettings(false);
+    if (voiceError) {
+      setErrorText(voiceError);
+    }
+  }, [voiceError]);
+
+  const onSettingsUpdated = useCallback((s: PublicSettings) => {
+    setSettings(s);
+  }, []);
+
+  const onFocusCommandBar = useCallback(() => {
+    setTimeout(() => inputRef.current?.focus(), 20);
+  }, []);
+
+  const onStatus = useCallback((ev: StatusEvent) => {
+    setStatus(ev.status);
+    setActive(ev.active);
+    setPhaseDetail(ev.detail ?? "");
+    if (!ev.active && ev.status === "idle") {
+      setConfirmation(null);
+    }
+  }, []);
+
+  const onConfirmationRequired = useCallback(
+    (ev: ConfirmationRequestEvent) => {
+      setConfirmation(ev);
+      setErrorText(null);
+    },
+    []
+  );
+
+  const onConfirmationCleared = useCallback(() => {
+    setConfirmation(null);
+  }, []);
+
+  const onStopped = useCallback(() => {
+    setActive(false);
+    setStatus("idle");
+    setPhaseDetail("");
+    setConfirmation(null);
+  }, []);
+
+  const onAgentError = useCallback((ev: AgentErrorEvent) => {
+    setErrorText(ev.message);
+  }, []);
+
+  useTauriEvent<PublicSettings>("settings:updated", onSettingsUpdated);
+  useTauriEvent<void>("command-bar:focus", onFocusCommandBar);
+  useTauriEvent<StatusEvent>("agent:status", onStatus);
+  useTauriEvent<ConfirmationRequestEvent>(
+    "agent:confirmation-required",
+    onConfirmationRequired
+  );
+  useTauriEvent<void>("agent:confirmation-cleared", onConfirmationCleared);
+  useTauriEvent<unknown>("agent:stopped", onStopped);
+  useTauriEvent<AgentErrorEvent>("agent:error", onAgentError);
+
+  // Single Esc clears pending confirmation immediately; double Esc triggers emergency stop
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (confirmationRef.current) {
+        e.preventDefault();
+        void handleConfirm(false);
         return;
       }
       const now = Date.now();
-      if (active) {
-        if (now - lastEscRef.current <= 500) {
-          lastEscRef.current = 0;
-          if (isTauriRuntime()) {
-            void invokeCmd("emergency_stop");
-          }
-        } else {
-          lastEscRef.current = now;
-        }
-      } else if (isTauriRuntime()) {
-        void invokeCmd("hide_command_bar");
+      if (now - lastEscRef.current < 420 && activeRef.current) {
+        e.preventDefault();
+        void handleStop();
       }
+      lastEscRef.current = now;
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [active, showSettings]);
+  }, [handleConfirm, handleStop]);
 
-  const handleToggleMode = async () => {
-    const nextMode: AgentMode =
-      settings.mode === "guide" ? "autonomous" : "guide";
-    setSettings((prev) => ({ ...prev, mode: nextMode }));
-    if (isTauriRuntime()) {
-      await invokeCmd("set_mode", { mode: nextMode }).catch(() => {});
-    }
-  };
+  const livePhase = phaseDetail || t.statusLabels[status];
+  const isWorking = active || listening || transcribing;
 
-  const handleSpeedChange = async (speed: MouseSpeed) => {
-    setSettings((prev) => ({ ...prev, mouse_speed: speed }));
-    if (isTauriRuntime()) {
-      await invokeCmd("set_mouse_speed", { speed }).catch(() => {});
-    }
-  };
+  const placeholderText = listening
+    ? interimText || t.voiceListening
+    : transcribing
+      ? t.voiceTranscribing
+      : active
+        ? livePhase
+        : t.inputPlaceholder;
 
-  const handleLanguageToggle = async () => {
-    const nextLang = settings.language === "tr" ? "en" : "tr";
-    const updated = { ...settings, language: nextLang };
-    setSettings(updated);
-    if (isTauriRuntime()) {
-      await invokeCmd("save_settings_cmd", { settings: updated }).catch(() => {});
-    }
-  };
+  const waveColorClass = listening
+    ? "bg-rose-400"
+    : status === "awaiting_confirmation"
+      ? "bg-amber-400"
+      : status === "executing"
+        ? "bg-emerald-400"
+        : "bg-white/85";
 
-  const handleSaveSettings = async (updated: PublicSettings) => {
-    if (isTauriRuntime()) {
-      const saved = await invokeCmd<PublicSettings>("save_settings_cmd", {
-        settings: updated,
-      });
-      setSettings(saved);
-    } else {
-      setSettings(updated);
-    }
-  };
-
-  const handleSetApiKey = async (provider: ProviderKind, apiKey: string) => {
-    if (isTauriRuntime()) {
-      const saved = await invokeCmd<PublicSettings>("set_api_key", {
-        provider,
-        apiKey,
-      });
-      setSettings(saved);
-    }
-  };
-
-  const handleDeleteApiKey = async (provider: ProviderKind) => {
-    if (isTauriRuntime()) {
-      const saved = await invokeCmd<PublicSettings>("delete_api_key", {
-        provider,
-      });
-      setSettings(saved);
-    }
-  };
-
-  const handlePreviewOverlay = async (style: PublicSettings["overlay_style"]) => {
-    if (isTauriRuntime()) {
-      await invokeCmd("preview_overlay_style", {
-        style,
-        language: settings.language,
-      });
-    }
-  };
-
-  const handleClear = async () => {
-    setMessages([]);
-    setCollapsed(false);
-    if (isTauriRuntime()) {
-      await invokeCmd("clear_session").catch(() => {});
-    }
-  };
-
-  const handleEmergencyStop = async () => {
-    if (isTauriRuntime()) {
-      await invokeCmd("emergency_stop").catch(() => {});
-    }
-  };
-
-  const activeModel =
-    settings.models[settings.active_provider] ?? settings.active_provider;
-
-  const showHotkeyWarn =
-    killSwitch !== null &&
-    (!killSwitch.global_abort_shortcut_ok || (active && !killSwitch.double_esc_ok));
+  const confirmSummary = confirmation
+    ? confirmation.reasons[0] ||
+      confirmation.overlay_text ||
+      confirmation.matched_keywords.join(", ") ||
+      t.confirmTitle
+    : "";
 
   return (
-    <div className="h-screen w-screen p-2 flex items-start justify-center bg-transparent">
-      <div
-        className={`w-full flex flex-col border border-white/[0.11] bg-[#161618]/92 backdrop-blur-2xl text-[#f5f5f7] shadow-[0_18px_52px_rgba(0,0,0,0.62)] transition-all duration-200 overflow-hidden ${
-          isExpanded ? "h-full rounded-[22px]" : "h-[64px] rounded-full"
-        }`}
+    <div className="w-full h-full flex flex-col items-center justify-start pt-1.5 px-2 bg-transparent text-[#f5f5f7] select-none">
+      {/* Ultra-minimal Skydive Top Floating Pill (440 x 52px) */}
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submitText(input, "text");
+        }}
+        className="w-[440px] h-[52px] rounded-full bg-[#151518]/92 border border-white/[0.13] backdrop-blur-2xl shadow-[0_12px_36px_rgba(0,0,0,0.58)] px-2.5 flex items-center gap-1.5"
       >
-        {/* Primary Skydive Floating Pill Input Row */}
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void dispatchPrompt(input, "text");
-          }}
-          className="h-[64px] shrink-0 flex items-center gap-2 px-3"
+        {/* Left Drag Handle + Minimal Idle Dots / Live Waveform */}
+        <div
+          data-tauri-drag-region
+          title="OpenDive"
+          className="w-8 h-8 flex items-center justify-center shrink-0 cursor-grab active:cursor-grabbing"
         >
-          {/* Subtle drag grip + monochrome Skydive aperture */}
-          <div
-            data-tauri-drag-region
-            className="flex items-center gap-1.5 pl-1 pr-1.5 py-2 cursor-move text-white/35 hover:text-white/65 transition"
-            title="OpenDive"
-          >
-            <GripVertical className="w-3.5 h-3.5 pointer-events-none" />
-            <span
-              className={`w-2.5 h-2.5 rounded-full pointer-events-none transition ${
-                status === "error"
-                  ? "bg-rose-400"
-                  : active
-                    ? "bg-amber-300 animate-pulse"
-                    : "bg-white/85"
-              }`}
-            />
-          </div>
+          {isWorking ? (
+            <div className="flex items-center gap-[3px] h-4 pointer-events-none">
+              <span
+                className={`w-[2.5px] h-2.5 rounded-full opendive-wave-bar ${waveColorClass}`}
+                style={{ animationDelay: "0ms" }}
+              />
+              <span
+                className={`w-[2.5px] h-4 rounded-full opendive-wave-bar ${waveColorClass}`}
+                style={{ animationDelay: "130ms" }}
+              />
+              <span
+                className={`w-[2.5px] h-3 rounded-full opendive-wave-bar ${waveColorClass}`}
+                style={{ animationDelay: "260ms" }}
+              />
+              <span
+                className={`w-[2.5px] h-2 rounded-full opendive-wave-bar ${waveColorClass}`}
+                style={{ animationDelay: "90ms" }}
+              />
+            </div>
+          ) : (
+            <div className="flex items-center gap-[3.5px] pointer-events-none">
+              <span className="w-[4px] h-[4px] rounded-full bg-white/55" />
+              <span className="w-[4px] h-[4px] rounded-full bg-white/80" />
+              <span className="w-[4px] h-[4px] rounded-full bg-white/55" />
+            </div>
+          )}
+        </div>
 
-          <input
-            ref={inputRef}
-            value={listening && interimText ? interimText : input}
-            onChange={(e) => setInput(e.target.value)}
-            placeholder={
-              listening
-                ? t.voiceListening
-                : transcribing
-                  ? t.voiceTranscribing
-                  : active
-                    ? t.steerPlaceholder
-                    : t.inputPlaceholder
+        {/* Center Single-line Command / Live Phase / Mid-flight Steer Input */}
+        <input
+          ref={inputRef}
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          onMouseDown={() => {
+            if (isTauriRuntime()) {
+              void invokeCmd("focus_pill_for_input").catch(() => {});
             }
-            className="flex-1 min-w-0 bg-transparent text-[14px] text-[#f5f5f7] placeholder:text-white/35 focus:outline-none"
-            autoFocus
-          />
+          }}
+          placeholder={placeholderText}
+          className={`flex-1 min-w-0 bg-transparent text-[13px] font-normal text-white focus:outline-none px-1 ${
+            active || listening || transcribing
+              ? "placeholder:text-white/88"
+              : "placeholder:text-white/38"
+          }`}
+        />
 
-          {/* Compact inline controls */}
+        {/* Right Controls: Mic + Send/Steer + Stop (only when active) */}
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            disabled={transcribing}
+            onClick={() => void toggleVoice()}
+            aria-label="Voice"
+            className={`w-8 h-8 rounded-full flex items-center justify-center transition ${
+              listening
+                ? "bg-white text-[#111113] shadow-[0_0_12px_rgba(255,255,255,0.4)]"
+                : "text-white/60 hover:text-white hover:bg-white/[0.09]"
+            }`}
+          >
+            {listening ? (
+              <MicOff className="w-3.5 h-3.5" />
+            ) : (
+              <Mic className="w-3.5 h-3.5" />
+            )}
+          </button>
+
+          <button
+            type="submit"
+            disabled={!input.trim()}
+            aria-label={active ? t.steer : t.run}
+            className={`w-8 h-8 rounded-full flex items-center justify-center transition ${
+              input.trim()
+                ? "bg-white text-[#111113] hover:bg-white/90"
+                : "bg-white/[0.06] text-white/30 cursor-default"
+            }`}
+          >
+            {active ? (
+              <CornerDownLeft className="w-3.5 h-3.5" />
+            ) : (
+              <ArrowUp className="w-3.5 h-3.5" />
+            )}
+          </button>
+
+          {active && (
+            <button
+              type="button"
+              onClick={() => void handleStop()}
+              aria-label={t.stop}
+              title={t.stop}
+              className="w-8 h-8 rounded-full bg-[#e11d48] hover:bg-[#be123c] text-white flex items-center justify-center transition shadow-[0_0_12px_rgba(225,29,72,0.45)]"
+            >
+              <Square className="w-3 h-3 fill-current" />
+            </button>
+          )}
+        </div>
+      </form>
+
+      {/* Inline 1-2 line Confirmation Strip directly beneath the top pill */}
+      {confirmation && (
+        <div className="w-[440px] mt-1.5 rounded-2xl bg-[#16161a]/96 border border-amber-400/35 backdrop-blur-2xl px-3 py-2 shadow-[0_12px_28px_rgba(0,0,0,0.6)] flex items-center justify-between gap-2.5 opendive-fade-in">
+          <div className="min-w-0 flex-1">
+            <p className="text-[11px] font-medium text-amber-200 truncate">
+              {confirmSummary}
+            </p>
+            {confirmation.window_title && (
+              <p className="text-[10px] text-white/45 truncate">
+                {t.targetWindow}: {confirmation.window_title}
+              </p>
+            )}
+          </div>
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              onClick={toggleVoice}
-              title={listening ? t.voiceListening : t.voiceBadge}
-              className={`w-8 h-8 rounded-full flex items-center justify-center transition ${
-                listening
-                  ? "bg-rose-500 text-white animate-pulse"
-                  : transcribing
-                    ? "bg-white/20 text-white animate-pulse"
-                    : "bg-white/[0.06] text-white/65 hover:text-white hover:bg-white/[0.12]"
-              }`}
+              onClick={() => void handleConfirm(false)}
+              className="px-2.5 py-1 rounded-full bg-white/[0.08] hover:bg-white/[0.16] text-[11px] text-white/85 transition"
             >
-              {listening ? (
-                <MicOff className="w-3.5 h-3.5" />
-              ) : (
-                <Mic className="w-3.5 h-3.5" />
-              )}
+              {t.cancel}
             </button>
-
             <button
               type="button"
-              onClick={() => void handleToggleMode()}
-              title={
-                settings.mode === "guide"
-                  ? t.guideTooltip
-                  : t.autonomousTooltip
-              }
-              className="flex items-center gap-1.5 px-2.5 h-8 rounded-full border border-white/[0.1] bg-white/[0.05] hover:bg-white/[0.1] text-[11px] font-medium text-white/85 transition"
+              onClick={() => void handleConfirm(true)}
+              className="px-3 py-1 rounded-full bg-emerald-400 hover:bg-emerald-300 text-[#09120d] text-[11px] font-semibold transition"
             >
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  settings.mode === "guide" ? "bg-sky-400" : "bg-amber-400"
-                }`}
-              />
-              {settings.mode === "guide" ? t.guideMode : t.autonomousMode}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowSettings((s) => !s)}
-              title={t.settings}
-              className={`w-8 h-8 rounded-full flex items-center justify-center transition ${
-                showSettings
-                  ? "bg-white text-[#111113]"
-                  : "bg-white/[0.06] text-white/65 hover:text-white hover:bg-white/[0.12]"
-              }`}
-            >
-              <SlidersHorizontal className="w-3.5 h-3.5" />
-            </button>
-
-            {active && (
-              <button
-                type="button"
-                onClick={() => void handleEmergencyStop()}
-                title={t.stop}
-                className="w-8 h-8 rounded-full bg-[#dc2626] hover:bg-[#ef4444] text-white flex items-center justify-center transition shadow-sm"
-              >
-                <Square className="w-3 h-3 fill-current" />
-              </button>
-            )}
-
-            <button
-              type="submit"
-              disabled={!input.trim()}
-              title={active ? t.steer : t.run}
-              className={`w-8 h-8 rounded-full flex items-center justify-center transition disabled:opacity-25 ${
-                active
-                  ? "bg-amber-300 text-[#111113] hover:bg-amber-200"
-                  : "bg-white text-[#111113] hover:bg-white/90"
-              }`}
-            >
-              {active ? (
-                <CornerDownLeft className="w-3.5 h-3.5 stroke-[2.4]" />
-              ) : (
-                <ArrowUp className="w-4 h-4 stroke-[2.4]" />
-              )}
+              {t.approve}
             </button>
           </div>
-        </form>
+        </div>
+      )}
 
-        {voiceError && !isExpanded && (
-          <div className="px-4 pb-1 text-[10px] text-rose-400 truncate">
-            {t.voiceError}: {voiceError}
-          </div>
-        )}
-
-        {/* Expanded Panel: Settings OR Clean Conversation Stream */}
-        {showSettings ? (
-          <div className="flex-1 flex flex-col border-t border-white/[0.08] overflow-hidden">
-            <SettingsModal
-              settings={settings}
-              bridgeStatus={bridgeStatus}
-              onSave={handleSaveSettings}
-              onSetApiKey={handleSetApiKey}
-              onDeleteApiKey={handleDeleteApiKey}
-              onPreviewOverlay={handlePreviewOverlay}
-              onClose={() => setShowSettings(false)}
-            />
-          </div>
-        ) : (
-          isExpanded && (
-            <div className="flex-1 flex flex-col border-t border-white/[0.08] overflow-hidden">
-              {/* Minimal Sub-toolbar */}
-              <div className="flex items-center justify-between px-4 py-1.5 border-b border-white/[0.06] text-[11px] text-white/50">
-                <div className="flex items-center gap-2 truncate">
-                  <span className="font-medium text-white/75">
-                    {activeModel}
-                  </span>
-                  <span>·</span>
-                  <span>
-                    {t.statusLabels[status]}
-                    {step > 0 ? ` #${step}` : ""}
-                  </span>
-                  {telemetry && (
-                    <span className="hidden sm:inline text-white/35">
-                      · {telemetry.capture_ms}ms / {telemetry.llm_ms}ms
-                    </span>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <div className="flex items-center rounded-full bg-white/[0.04] p-0.5 border border-white/[0.06]">
-                    {(["slow", "normal", "ultra"] as MouseSpeed[]).map((spd) => (
-                      <button
-                        key={spd}
-                        type="button"
-                        onClick={() => void handleSpeedChange(spd)}
-                        className={`px-2 py-0.5 rounded-full text-[10px] transition ${
-                          settings.mouse_speed === spd
-                            ? "bg-white/[0.15] text-white"
-                            : "text-white/45 hover:text-white/80"
-                        }`}
-                      >
-                        {spd === "slow"
-                          ? t.speedSlow
-                          : spd === "normal"
-                            ? t.speedNormal
-                            : t.speedUltra}
-                      </button>
-                    ))}
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => void handleLanguageToggle()}
-                    className="px-2 py-0.5 rounded-full text-[10px] font-medium text-white/55 hover:text-white hover:bg-white/[0.08] transition"
-                  >
-                    {settings.language.toUpperCase()}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => void handleClear()}
-                    title={t.clearSession}
-                    className="p-1 rounded-full text-white/45 hover:text-white hover:bg-white/[0.08] transition"
-                  >
-                    <Eraser className="w-3 h-3" />
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setCollapsed(true)}
-                    title={t.collapse}
-                    className="p-1 rounded-full text-white/45 hover:text-white hover:bg-white/[0.08] transition"
-                  >
-                    <ChevronUp className="w-3.5 h-3.5" />
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      isTauriRuntime() && void invokeCmd("hide_command_bar")
-                    }
-                    title={t.hide}
-                    className="p-1 rounded-full text-white/45 hover:text-white hover:bg-white/[0.08] transition"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-
-              {showHotkeyWarn && (
-                <div className="flex items-center gap-1.5 px-4 py-1.5 bg-amber-500/10 border-b border-amber-400/20 text-[10px] text-amber-200/90">
-                  <AlertTriangle className="w-3 h-3 shrink-0" />
-                  <span>{t.killSwitchWarn}</span>
-                </div>
-              )}
-
-              {/* Scrollable Messages */}
-              <div className="flex-1 overflow-y-auto opendive-scroll px-4 py-3 space-y-2.5">
-                {messages.map((m, idx) => (
-                  <div
-                    key={`${m.timestamp_ms}-${idx}`}
-                    className={`flex flex-col ${
-                      m.role === "user" ? "items-end" : "items-start"
-                    }`}
-                  >
-                    <div
-                      className={`max-w-[86%] rounded-2xl px-3.5 py-2 text-[12.5px] leading-relaxed ${
-                        m.role === "user"
-                          ? "bg-white/[0.11] text-white"
-                          : m.role === "error"
-                            ? "bg-rose-500/15 border border-rose-400/30 text-rose-200"
-                            : m.role === "system"
-                              ? "bg-white/[0.04] text-white/65"
-                              : "bg-white/[0.05] text-[#f5f5f7]"
-                      }`}
-                    >
-                      {(m.steered || m.source === "voice" || m.actions_summary.length > 0) && (
-                        <div className="flex flex-wrap items-center gap-1.5 mb-1 text-[10px] text-white/45">
-                          {m.source === "voice" && <span>· {t.voiceBadge}</span>}
-                          {m.steered && (
-                            <span className="text-amber-300">{t.steeredBadge}</span>
-                          )}
-                          {m.actions_summary.length > 0 && (
-                            <span className="font-mono text-white/55">
-                              {m.actions_summary.join(" → ")}
-                            </span>
-                          )}
-                        </div>
-                      )}
-                      <p className="whitespace-pre-wrap">{m.text}</p>
-                    </div>
-                  </div>
-                ))}
-                <div ref={logEndRef} />
-              </div>
-            </div>
-          )
-        )}
-      </div>
+      {/* Compact 1-line Transient Error Strip (auto-clears after 7s) */}
+      {!confirmation && errorText && (
+        <div className="w-[440px] mt-1.5 rounded-xl bg-[#271217]/95 border border-rose-500/35 backdrop-blur-xl px-3 py-1.5 shadow-lg flex items-center justify-between gap-2 opendive-fade-in">
+          <span className="text-[11px] text-rose-200 truncate">
+            {errorText}
+          </span>
+          <button
+            type="button"
+            onClick={() => setErrorText(null)}
+            className="text-rose-200/70 hover:text-white shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
     </div>
   );
 }
