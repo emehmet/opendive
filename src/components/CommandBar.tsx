@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowUp, CornerDownLeft, Mic, MicOff, Square, X } from "lucide-react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { Square, Volume2, X } from "lucide-react";
 import { getCopy } from "../i18n";
 import { invokeCmd, isTauriRuntime, useTauriEvent } from "../hooks/useTauriEvents";
 import { useVoiceInput } from "../hooks/useVoiceInput";
+import { useVoiceOutput } from "../hooks/useVoiceOutput";
 import type {
   AgentErrorEvent,
+  AgentReplyEvent,
   AgentSnapshot,
   AgentStatus,
   ConfirmationRequestEvent,
@@ -24,9 +27,9 @@ const DEFAULT_SETTINGS: PublicSettings = {
   masked_keys: {},
   ollama_base_url: "http://127.0.0.1:11434/v1",
   openai_base_url: "https://api.openai.com/v1",
-  mode: "guide",
+  mode: "autonomous",
   mouse_speed: "normal",
-  voice_engine: "webspeech",
+  voice_engine: "auto",
   capture_format: "jpeg",
   language: "tr",
   overlay_style: {
@@ -40,6 +43,8 @@ const DEFAULT_SETTINGS: PublicSettings = {
     max_width: 580,
   },
   max_steps: 20,
+  confirm_sensitive_actions: false,
+  voice_reply_enabled: true,
 };
 
 export function CommandBar() {
@@ -47,29 +52,26 @@ export function CommandBar() {
   const [status, setStatus] = useState<AgentStatus>("idle");
   const [active, setActive] = useState(false);
   const [phaseDetail, setPhaseDetail] = useState("");
-  const [input, setInput] = useState("");
+  const [replyText, setReplyText] = useState("");
   const [confirmation, setConfirmation] =
     useState<ConfirmationRequestEvent | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
 
-  const inputRef = useRef<HTMLInputElement | null>(null);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
   const activeRef = useRef(false);
   activeRef.current = active;
   const confirmationRef = useRef<ConfirmationRequestEvent | null>(null);
   confirmationRef.current = confirmation;
   const lastEscRef = useRef<number>(0);
+  const dragRef = useRef<{ x: number; y: number; dragged: boolean } | null>(
+    null
+  );
 
   const t = getCopy(settings.language);
-
-  // Compact top pill height adapts only when inline confirmation or transient error strip opens
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    const targetHeight = confirmation ? 136 : errorText ? 102 : 68;
-    void invokeCmd("resize_command_bar", {
-      width: 456,
-      height: targetHeight,
-    }).catch(() => {});
-  }, [confirmation, errorText]);
+  const { speaking, speak, stopSpeaking } = useVoiceOutput(settings.language);
+  const speakingRef = useRef(speaking);
+  speakingRef.current = speaking;
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -85,45 +87,119 @@ export function CommandBar() {
       .catch(() => {});
   }, []);
 
+  const submitVoiceCommand = useCallback(
+    async (raw: string) => {
+      const prompt = raw.trim();
+      if (!prompt || !isTauriRuntime()) return;
+      setErrorText(null);
+      setConfirmation(null);
+
+      if (activeRef.current) {
+        setPhaseDetail(
+          settingsRef.current.language === "en"
+            ? "Steering..."
+            : "Yönlendiriliyor..."
+        );
+        await invokeCmd("steer_agent", { prompt, source: "voice" }).catch(
+          (err) => {
+            setErrorText(err instanceof Error ? err.message : String(err));
+          }
+        );
+      } else {
+        setReplyText("");
+        setActive(true);
+        setStatus("capturing");
+        setPhaseDetail(t.statusLabels.capturing);
+        await invokeCmd<boolean>("submit_prompt", {
+          prompt,
+          source: "voice",
+        }).catch((err) => {
+          setActive(false);
+          setStatus("error");
+          setPhaseDetail("");
+          setErrorText(err instanceof Error ? err.message : String(err));
+        });
+      }
+    },
+    [t.statusLabels.capturing]
+  );
+
+  const hasCloudVoiceKey = Boolean(
+    settings.configured_providers.gemini || settings.configured_providers.openai
+  );
+
+  const {
+    listening,
+    transcribing,
+    interimText,
+    voiceError,
+    audioLevel,
+    bands,
+    toggleVoice,
+  } = useVoiceInput({
+    voiceEngine: settings.voice_engine,
+    language: settings.language,
+    hasCloudVoiceKey,
+    onTranscriptReady: (transcript) => {
+      void submitVoiceCommand(transcript);
+    },
+    onBeforeStart: () => {
+      stopSpeaking();
+      setErrorText(null);
+    },
+  });
+
+  const toggleVoiceRef = useRef(toggleVoice);
+  toggleVoiceRef.current = toggleVoice;
+
+  const hasUnderlayCard = Boolean(
+    confirmation ||
+      errorText ||
+      listening ||
+      transcribing ||
+      active ||
+      replyText
+  );
+
+  // Resize transparent host window smoothly while keeping the orb horizontally centered
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    if (hasUnderlayCard) {
+      void invokeCmd("resize_command_bar", {
+        width: 360,
+        height: confirmation ? 216 : 200,
+      }).catch(() => {});
+    } else {
+      void invokeCmd("resize_command_bar", {
+        width: 120,
+        height: 120,
+      }).catch(() => {});
+    }
+  }, [hasUnderlayCard, confirmation]);
+
+  // Auto-clear transient errors after 7s
   useEffect(() => {
     if (!errorText) return;
     const timer = setTimeout(() => setErrorText(null), 7000);
     return () => clearTimeout(timer);
   }, [errorText]);
 
-  const submitText = useCallback(
-    async (raw: string, source: "text" | "voice") => {
-      const prompt = raw.trim();
-      if (!prompt || !isTauriRuntime()) return;
-      setInput("");
-      setErrorText(null);
-      setConfirmation(null);
+  // Surface voice errors neatly beneath orb
+  useEffect(() => {
+    if (voiceError) {
+      setErrorText(voiceError);
+    }
+  }, [voiceError]);
 
-      if (activeRef.current) {
-        setPhaseDetail(
-          settings.language === "en" ? "Steering..." : "Yönlendiriliyor..."
-        );
-        await invokeCmd("steer_agent", { prompt, source }).catch((err) => {
-          setErrorText(err instanceof Error ? err.message : String(err));
-        });
-      } else {
-        setActive(true);
-        setStatus("capturing");
-        setPhaseDetail(t.statusLabels.capturing);
-        await invokeCmd<boolean>("submit_prompt", { prompt, source }).catch(
-          (err) => {
-            setActive(false);
-            setStatus("error");
-            setPhaseDetail("");
-            setErrorText(err instanceof Error ? err.message : String(err));
-          }
-        );
-      }
-    },
-    [settings.language, t.statusLabels.capturing]
-  );
+  // Fade back to pure Dots orb 10s after spoken/written reply finishes
+  useEffect(() => {
+    if (!replyText || active || speaking || listening || transcribing) return;
+    const timer = setTimeout(() => setReplyText(""), 10000);
+    return () => clearTimeout(timer);
+  }, [replyText, active, speaking, listening, transcribing]);
 
   const handleStop = useCallback(async () => {
+    stopSpeaking();
     setConfirmation(null);
     setActive(false);
     setStatus("idle");
@@ -131,7 +207,7 @@ export function CommandBar() {
     if (isTauriRuntime()) {
       await invokeCmd("emergency_stop").catch(() => {});
     }
-  }, []);
+  }, [stopSpeaking]);
 
   const handleConfirm = useCallback(async (approved: boolean) => {
     const req = confirmationRef.current;
@@ -150,33 +226,16 @@ export function CommandBar() {
     }
   }, []);
 
-  const onTranscriptReady = useCallback(
-    (transcript: string) => {
-      void submitText(transcript, "voice");
-    },
-    [submitText]
-  );
-
-  const { listening, transcribing, interimText, voiceError, toggleVoice } =
-    useVoiceInput({
-      voiceEngine: settings.voice_engine,
-      language: settings.language,
-      onTranscriptReady,
-    });
-
-  useEffect(() => {
-    if (voiceError) {
-      setErrorText(voiceError);
-    }
-  }, [voiceError]);
-
   const onSettingsUpdated = useCallback((s: PublicSettings) => {
     setSettings(s);
   }, []);
 
-  const onFocusCommandBar = useCallback(() => {
-    setTimeout(() => inputRef.current?.focus(), 20);
-  }, []);
+  const onToggleVoiceShortcut = useCallback(() => {
+    if (speakingRef.current) {
+      stopSpeaking();
+    }
+    toggleVoiceRef.current();
+  }, [stopSpeaking]);
 
   const onStatus = useCallback((ev: StatusEvent) => {
     setStatus(ev.status);
@@ -186,6 +245,18 @@ export function CommandBar() {
       setConfirmation(null);
     }
   }, []);
+
+  const onAgentReply = useCallback(
+    (ev: AgentReplyEvent) => {
+      if (ev.text?.trim()) {
+        setReplyText(ev.text.trim());
+        if (ev.speak && settingsRef.current.voice_reply_enabled) {
+          speak(ev.text.trim());
+        }
+      }
+    },
+    [speak]
+  );
 
   const onConfirmationRequired = useCallback(
     (ev: ConfirmationRequestEvent) => {
@@ -200,19 +271,21 @@ export function CommandBar() {
   }, []);
 
   const onStopped = useCallback(() => {
+    stopSpeaking();
     setActive(false);
     setStatus("idle");
     setPhaseDetail("");
     setConfirmation(null);
-  }, []);
+  }, [stopSpeaking]);
 
   const onAgentError = useCallback((ev: AgentErrorEvent) => {
     setErrorText(ev.message);
   }, []);
 
   useTauriEvent<PublicSettings>("settings:updated", onSettingsUpdated);
-  useTauriEvent<void>("command-bar:focus", onFocusCommandBar);
+  useTauriEvent<void>("command-bar:toggle-voice", onToggleVoiceShortcut);
   useTauriEvent<StatusEvent>("agent:status", onStatus);
+  useTauriEvent<AgentReplyEvent>("agent:reply", onAgentReply);
   useTauriEvent<ConfirmationRequestEvent>(
     "agent:confirmation-required",
     onConfirmationRequired
@@ -221,7 +294,6 @@ export function CommandBar() {
   useTauriEvent<unknown>("agent:stopped", onStopped);
   useTauriEvent<AgentErrorEvent>("agent:error", onAgentError);
 
-  // Single Esc clears pending confirmation immediately; double Esc triggers emergency stop
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
@@ -241,24 +313,42 @@ export function CommandBar() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [handleConfirm, handleStop]);
 
-  const livePhase = phaseDetail || t.statusLabels[status];
-  const isWorking = active || listening || transcribing;
+  const handleOrbPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    dragRef.current = { x: e.clientX, y: e.clientY, dragged: false };
+  };
 
-  const placeholderText = listening
+  const handleOrbPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.dragged) return;
+    if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) > 6) {
+      drag.dragged = true;
+      dragRef.current = null;
+      if (isTauriRuntime()) {
+        void getCurrentWindow().startDragging().catch(() => {});
+      }
+    }
+  };
+
+  const handleOrbPointerUp = () => {
+    const drag = dragRef.current;
+    dragRef.current = null;
+    if (drag && !drag.dragged) {
+      if (speaking && !listening) {
+        stopSpeaking();
+      }
+      toggleVoice();
+    }
+  };
+
+  const isWorking = active || transcribing;
+  const bubbleText = listening
     ? interimText || t.voiceListening
     : transcribing
       ? t.voiceTranscribing
       : active
-        ? livePhase
-        : t.inputPlaceholder;
-
-  const waveColorClass = listening
-    ? "bg-rose-400"
-    : status === "awaiting_confirmation"
-      ? "bg-amber-400"
-      : status === "executing"
-        ? "bg-emerald-400"
-        : "bg-white/85";
+        ? phaseDetail || t.statusLabels[status]
+        : replyText;
 
   const confirmSummary = confirmation
     ? confirmation.reasons[0] ||
@@ -267,124 +357,156 @@ export function CommandBar() {
       t.confirmTitle
     : "";
 
-  return (
-    <div className="w-full h-full flex flex-col items-center justify-start pt-1.5 px-2 bg-transparent text-[#f5f5f7] select-none">
-      {/* Ultra-minimal Skydive Top Floating Pill (440 x 52px) */}
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          void submitText(input, "text");
-        }}
-        className="w-[440px] h-[52px] rounded-full bg-[#151518]/92 border border-white/[0.13] backdrop-blur-2xl shadow-[0_12px_36px_rgba(0,0,0,0.58)] px-2.5 flex items-center gap-1.5"
-      >
-        {/* Left Drag Handle + Minimal Idle Dots / Live Waveform */}
-        <div
-          data-tauri-drag-region
-          title="OpenDive"
-          className="w-8 h-8 flex items-center justify-center shrink-0 cursor-grab active:cursor-grabbing"
-        >
-          {isWorking ? (
-            <div className="flex items-center gap-[3px] h-4 pointer-events-none">
-              <span
-                className={`w-[2.5px] h-2.5 rounded-full opendive-wave-bar ${waveColorClass}`}
-                style={{ animationDelay: "0ms" }}
-              />
-              <span
-                className={`w-[2.5px] h-4 rounded-full opendive-wave-bar ${waveColorClass}`}
-                style={{ animationDelay: "130ms" }}
-              />
-              <span
-                className={`w-[2.5px] h-3 rounded-full opendive-wave-bar ${waveColorClass}`}
-                style={{ animationDelay: "260ms" }}
-              />
-              <span
-                className={`w-[2.5px] h-2 rounded-full opendive-wave-bar ${waveColorClass}`}
-                style={{ animationDelay: "90ms" }}
-              />
-            </div>
-          ) : (
-            <div className="flex items-center gap-[3.5px] pointer-events-none">
-              <span className="w-[4px] h-[4px] rounded-full bg-white/55" />
-              <span className="w-[4px] h-[4px] rounded-full bg-white/80" />
-              <span className="w-[4px] h-[4px] rounded-full bg-white/55" />
-            </div>
-          )}
-        </div>
+  const accentBorder = listening
+    ? "border-sky-400/75 shadow-[0_0_28px_rgba(56,189,248,0.42),0_12px_32px_rgba(0,0,0,0.62)]"
+    : speaking
+      ? "border-blue-300/65 shadow-[0_0_24px_rgba(96,165,250,0.34),0_12px_32px_rgba(0,0,0,0.62)]"
+      : isWorking
+        ? "border-white/35 shadow-[0_0_24px_rgba(255,255,255,0.22),0_12px_32px_rgba(0,0,0,0.62)]"
+        : "border-white/20 hover:border-white/40 shadow-[0_12px_32px_rgba(0,0,0,0.58)]";
 
-        {/* Center Single-line Command / Live Phase / Mid-flight Steer Input */}
-        <input
-          ref={inputRef}
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          onMouseDown={() => {
-            if (isTauriRuntime()) {
-              void invokeCmd("focus_pill_for_input").catch(() => {});
+  return (
+    <div className="w-full h-full flex flex-col items-center justify-start pt-0.5 px-2 bg-transparent text-[#f5f5f7] select-none">
+      {/* Floating Skydive / Dots Voice Orb + Concentric Acoustic Waves */}
+      <div className="relative w-[106px] h-[106px] flex items-center justify-center shrink-0">
+        {/* Reactive microphone sound waves around orb */}
+        {listening && (
+          <>
+            <span
+              style={{
+                transform: `scale(${1 + audioLevel * 0.42})`,
+                opacity: 0.35 + audioLevel * 0.45,
+              }}
+              className="pointer-events-none absolute w-[64px] h-[64px] rounded-full border border-sky-400/70 transition-transform duration-75"
+            />
+            <span
+              style={{
+                transform: `scale(${1.15 + audioLevel * 0.65})`,
+                opacity: 0.2 + audioLevel * 0.38,
+              }}
+              className="pointer-events-none absolute w-[64px] h-[64px] rounded-full border border-sky-300/50 transition-transform duration-75"
+            />
+            <span
+              style={{
+                transform: `scale(${1.32 + audioLevel * 0.85})`,
+                opacity: 0.1 + audioLevel * 0.25,
+              }}
+              className="pointer-events-none absolute w-[64px] h-[64px] rounded-full border border-white/30 transition-transform duration-75"
+            />
+          </>
+        )}
+
+        {/* Expanding concentric ripples while thinking/executing or speaking TTS */}
+        {!listening && (speaking || isWorking) && (
+          <>
+            <span
+              className={`pointer-events-none absolute w-[58px] h-[58px] rounded-full border opendive-sound-ring ${
+                speaking ? "border-sky-300/60" : "border-white/35"
+              }`}
+            />
+            <span
+              style={{ animationDelay: "720ms" }}
+              className={`pointer-events-none absolute w-[58px] h-[58px] rounded-full border opendive-sound-ring ${
+                speaking ? "border-blue-400/45" : "border-white/25"
+              }`}
+            />
+          </>
+        )}
+
+        {/* Main 58x58 Dots Orb */}
+        <div
+          role="button"
+          tabIndex={0}
+          title={t.orbTooltip}
+          onPointerDown={handleOrbPointerDown}
+          onPointerMove={handleOrbPointerMove}
+          onPointerUp={handleOrbPointerUp}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              toggleVoice();
             }
           }}
-          placeholder={placeholderText}
-          className={`flex-1 min-w-0 bg-transparent text-[13px] font-normal text-white focus:outline-none px-1 ${
-            active || listening || transcribing
-              ? "placeholder:text-white/88"
-              : "placeholder:text-white/38"
-          }`}
-        />
+          onContextMenu={(e) => {
+            e.preventDefault();
+            if (isTauriRuntime()) {
+              void invokeCmd("open_settings_window").catch(() => {});
+            }
+          }}
+          className={`relative w-[58px] h-[58px] rounded-full bg-[#131317]/92 backdrop-blur-2xl border flex items-center justify-center cursor-pointer transition-all duration-150 active:scale-95 ${accentBorder}`}
+        >
+          {/* Subtle rotating luminous rim while working */}
+          {isWorking && !listening && (
+            <span className="pointer-events-none absolute inset-[-2px] rounded-full border border-transparent border-t-sky-300/80 border-r-white/40 opendive-orb-spin" />
+          )}
 
-        {/* Right Controls: Mic + Send/Steer + Stop (only when active) */}
-        <div className="flex items-center gap-1 shrink-0">
-          <button
-            type="button"
-            disabled={transcribing}
-            onClick={() => void toggleVoice()}
-            aria-label="Voice"
-            className={`w-8 h-8 rounded-full flex items-center justify-center transition ${
-              listening
-                ? "bg-white text-[#111113] shadow-[0_0_12px_rgba(255,255,255,0.4)]"
-                : "text-white/60 hover:text-white hover:bg-white/[0.09]"
-            }`}
-          >
-            {listening ? (
-              <MicOff className="w-3.5 h-3.5" />
-            ) : (
-              <Mic className="w-3.5 h-3.5" />
-            )}
-          </button>
+          {/* 4 Signature Dots -> Reactive Acoustic Bars */}
+          {listening ? (
+            <div className="pointer-events-none flex items-center gap-[4px] h-7">
+              {bands.map((val, idx) => (
+                <span
+                  key={idx}
+                  style={{ height: `${Math.round(6 + val * 22)}px` }}
+                  className="w-[3.5px] rounded-full bg-gradient-to-b from-white to-sky-300 transition-[height] duration-75"
+                />
+              ))}
+            </div>
+          ) : speaking ? (
+            <div className="pointer-events-none flex items-center gap-[4px] h-6">
+              {[0, 140, 280, 90].map((delay, idx) => (
+                <span
+                  key={idx}
+                  style={{ animationDelay: `${delay}ms` }}
+                  className="w-[3.5px] h-4 rounded-full bg-sky-200 opendive-dot-speak"
+                />
+              ))}
+            </div>
+          ) : isWorking ? (
+            <div className="pointer-events-none flex items-center gap-[4px] h-6">
+              {[0, 130, 260, 90].map((delay, idx) => (
+                <span
+                  key={idx}
+                  style={{ animationDelay: `${delay}ms` }}
+                  className="w-[3.5px] h-3.5 rounded-full bg-white/90 opendive-wave-bar"
+                />
+              ))}
+            </div>
+          ) : (
+            <div className="pointer-events-none flex items-center gap-[4.5px]">
+              {[0, 180, 360, 540].map((delay, idx) => (
+                <span
+                  key={idx}
+                  style={{ animationDelay: `${delay}ms` }}
+                  className="w-[4.5px] h-[4.5px] rounded-full bg-white/90 opendive-dot-breathe"
+                />
+              ))}
+            </div>
+          )}
 
-          <button
-            type="submit"
-            disabled={!input.trim()}
-            aria-label={active ? t.steer : t.run}
-            className={`w-8 h-8 rounded-full flex items-center justify-center transition ${
-              input.trim()
-                ? "bg-white text-[#111113] hover:bg-white/90"
-                : "bg-white/[0.06] text-white/30 cursor-default"
-            }`}
-          >
-            {active ? (
-              <CornerDownLeft className="w-3.5 h-3.5" />
-            ) : (
-              <ArrowUp className="w-3.5 h-3.5" />
-            )}
-          </button>
-
+          {/* Tucked crimson Stop chip during active autonomous run */}
           {active && (
             <button
               type="button"
-              onClick={() => void handleStop()}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                void handleStop();
+              }}
               aria-label={t.stop}
               title={t.stop}
-              className="w-8 h-8 rounded-full bg-[#e11d48] hover:bg-[#be123c] text-white flex items-center justify-center transition shadow-[0_0_12px_rgba(225,29,72,0.45)]"
+              className="absolute -bottom-1 -right-1 w-[22px] h-[22px] rounded-full bg-[#e11d48] hover:bg-[#be123c] border border-[#131317] text-white flex items-center justify-center shadow-[0_2px_10px_rgba(225,29,72,0.55)] transition"
             >
-              <Square className="w-3 h-3 fill-current" />
+              <Square className="w-2.5 h-2.5 fill-current" />
             </button>
           )}
         </div>
-      </form>
+      </div>
 
-      {/* Inline 1-2 line Confirmation Strip directly beneath the top pill */}
+      {/* Directly Below-Orb Compact Confirmation Strip (only if user opted in) */}
       {confirmation && (
-        <div className="w-[440px] mt-1.5 rounded-2xl bg-[#16161a]/96 border border-amber-400/35 backdrop-blur-2xl px-3 py-2 shadow-[0_12px_28px_rgba(0,0,0,0.6)] flex items-center justify-between gap-2.5 opendive-fade-in">
+        <div className="w-[336px] mt-1 rounded-2xl bg-[#16161a]/95 border border-amber-400/35 backdrop-blur-2xl px-3 py-2 shadow-[0_12px_28px_rgba(0,0,0,0.6)] flex items-center justify-between gap-2 opendive-fade-in">
           <div className="min-w-0 flex-1">
-            <p className="text-[11px] font-medium text-amber-200 truncate">
+            <p className="text-[11px] font-medium text-amber-200 line-clamp-2">
               {confirmSummary}
             </p>
             {confirmation.window_title && (
@@ -404,7 +526,7 @@ export function CommandBar() {
             <button
               type="button"
               onClick={() => void handleConfirm(true)}
-              className="px-3 py-1 rounded-full bg-emerald-400 hover:bg-emerald-300 text-[#09120d] text-[11px] font-semibold transition"
+              className="px-2.5 py-1 rounded-full bg-emerald-400 hover:bg-emerald-300 text-[#09120d] text-[11px] font-semibold transition"
             >
               {t.approve}
             </button>
@@ -412,10 +534,10 @@ export function CommandBar() {
         </div>
       )}
 
-      {/* Compact 1-line Transient Error Strip (auto-clears after 7s) */}
+      {/* Error Strip beneath orb */}
       {!confirmation && errorText && (
-        <div className="w-[440px] mt-1.5 rounded-xl bg-[#271217]/95 border border-rose-500/35 backdrop-blur-xl px-3 py-1.5 shadow-lg flex items-center justify-between gap-2 opendive-fade-in">
-          <span className="text-[11px] text-rose-200 truncate">
+        <div className="w-[336px] mt-1 rounded-2xl bg-[#271217]/95 border border-rose-500/35 backdrop-blur-xl px-3 py-1.5 shadow-lg flex items-center justify-between gap-2 opendive-fade-in">
+          <span className="text-[11px] text-rose-200 line-clamp-2">
             {errorText}
           </span>
           <button
@@ -425,6 +547,31 @@ export function CommandBar() {
           >
             <X className="w-3.5 h-3.5" />
           </button>
+        </div>
+      )}
+
+      {/* Under-Orb Spoken/Written Reply or Live Listening/Status Caption */}
+      {!confirmation && !errorText && bubbleText && (
+        <div className="max-w-[336px] mt-1 rounded-2xl bg-[#151519]/92 border border-white/[0.13] backdrop-blur-2xl px-3.5 py-2 shadow-[0_12px_28px_rgba(0,0,0,0.55)] flex items-start gap-2 opendive-fade-in">
+          {speaking && !active && !listening && (
+            <Volume2 className="w-3.5 h-3.5 text-sky-300 shrink-0 mt-0.5 animate-pulse" />
+          )}
+          <p className="text-[12px] leading-snug text-white/92 line-clamp-3">
+            {bubbleText}
+          </p>
+          {!active && !listening && !transcribing && (
+            <button
+              type="button"
+              onClick={() => {
+                stopSpeaking();
+                setReplyText("");
+              }}
+              aria-label={t.close}
+              className="text-white/40 hover:text-white shrink-0 mt-0.5"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
         </div>
       )}
     </div>

@@ -52,6 +52,7 @@ pub enum AgentMode {
 #[serde(rename_all = "lowercase")]
 pub enum VoiceEngine {
     #[default]
+    Auto,
     WebSpeech,
     Whisper,
     Gemini,
@@ -140,6 +141,10 @@ impl SecretStore for MemorySecretStore {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
@@ -154,6 +159,10 @@ pub struct AppSettings {
     pub language: String,
     pub overlay_style: OverlayStyle,
     pub max_steps: usize,
+    #[serde(default)]
+    pub confirm_sensitive_actions: bool,
+    #[serde(default = "default_true")]
+    pub voice_reply_enabled: bool,
     // Legacy plaintext field accepted ONLY for one-time migration into OS keychain, never serialized.
     #[serde(default, skip_serializing, rename = "api_keys")]
     pub legacy_api_keys: HashMap<String, String>,
@@ -172,13 +181,15 @@ impl Default for AppSettings {
             models,
             ollama_base_url: "http://127.0.0.1:11434/v1".to_string(),
             openai_base_url: "https://api.openai.com/v1".to_string(),
-            mode: AgentMode::Guide,
+            mode: AgentMode::Autonomous,
             mouse_speed: MouseSpeed::Normal,
-            voice_engine: VoiceEngine::WebSpeech,
+            voice_engine: VoiceEngine::Auto,
             capture_format: CaptureFormat::Jpeg,
             language: "tr".to_string(),
             overlay_style: OverlayStyle::default_dark(),
             max_steps: 20,
+            confirm_sensitive_actions: false,
+            voice_reply_enabled: true,
             legacy_api_keys: HashMap::new(),
         }
     }
@@ -226,6 +237,8 @@ impl AppSettings {
             language: self.language.clone(),
             overlay_style: self.overlay_style.clone(),
             max_steps: self.max_steps,
+            confirm_sensitive_actions: self.confirm_sensitive_actions,
+            voice_reply_enabled: self.voice_reply_enabled,
         }
     }
 
@@ -238,7 +251,7 @@ impl AppSettings {
     }
 }
 
-/// Safe settings DTO exposed ONLY to `command-bar` — never contains raw API keys.
+/// Safe settings DTO exposed ONLY to `command-bar` & `settings` — never contains raw API keys.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PublicSettings {
     pub active_provider: ProviderKind,
@@ -254,9 +267,11 @@ pub struct PublicSettings {
     pub language: String,
     pub overlay_style: OverlayStyle,
     pub max_steps: usize,
+    pub confirm_sensitive_actions: bool,
+    pub voice_reply_enabled: bool,
 }
 
-/// Minimal settings DTO emitted to `overlay` and `stop-pill` windows.
+/// Minimal settings DTO emitted to `overlay` window.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OverlayPublicSettings {
     pub mode: AgentMode,
@@ -277,6 +292,10 @@ pub struct PublicSettingsPatch {
     pub language: String,
     pub overlay_style: OverlayStyle,
     pub max_steps: usize,
+    #[serde(default)]
+    pub confirm_sensitive_actions: bool,
+    #[serde(default = "default_true")]
+    pub voice_reply_enabled: bool,
 }
 
 impl PublicSettingsPatch {
@@ -292,6 +311,8 @@ impl PublicSettingsPatch {
         target.language = self.language;
         target.overlay_style = self.overlay_style;
         target.max_steps = self.max_steps.clamp(1, 50);
+        target.confirm_sensitive_actions = self.confirm_sensitive_actions;
+        target.voice_reply_enabled = self.voice_reply_enabled;
     }
 }
 

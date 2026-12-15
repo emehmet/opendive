@@ -444,6 +444,14 @@ pub fn evaluate_safety(
                     reasons.push(err);
                 }
             }
+            AgentAction::LaunchApp { app } => {
+                if let Err(err) = crate::platform_win::validate_safe_app_name(app) {
+                    matched.insert("unsafe_app".to_string());
+                    reasons.push(err);
+                } else {
+                    scan_for_shell_commands(app, &mut reasons, &mut matched);
+                }
+            }
             AgentAction::Move { .. }
             | AgentAction::Scroll { .. }
             | AgentAction::Wait { .. }
@@ -714,6 +722,33 @@ mod tests {
             assert!(
                 evaluate_safety(&bad_resp, &[], "Desktop").blocked,
                 "unsafe open_url `{bad_url}` must block"
+            );
+        }
+    }
+
+    #[test]
+    fn test_launch_app_allows_paint_and_blocks_shells() {
+        for safe_app in ["paint", "notepad", "calc", "chrome"] {
+            let mut ok_resp = base_response();
+            ok_resp.thought = "Open app".to_string();
+            ok_resp.overlay_text = "Uygulama açılıyor".to_string();
+            ok_resp.actions.push(AgentAction::LaunchApp {
+                app: safe_app.to_string(),
+            });
+            assert!(
+                !evaluate_safety(&ok_resp, &[], "Desktop").blocked,
+                "safe launch_app `{safe_app}` should not block"
+            );
+        }
+
+        for unsafe_app in ["cmd.exe /c whoami", "powershell", "paint && calc", "../cmd.exe"] {
+            let mut bad_resp = base_response();
+            bad_resp.actions.push(AgentAction::LaunchApp {
+                app: unsafe_app.to_string(),
+            });
+            assert!(
+                evaluate_safety(&bad_resp, &[], "Desktop").blocked,
+                "unsafe launch_app `{unsafe_app}` must block"
             );
         }
     }

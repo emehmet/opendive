@@ -39,6 +39,8 @@ use crate::ws_bridge::{start_ws_bridge, BridgeStatus, WsBridge, DEFAULT_BRIDGE_P
 pub struct TrayControls {
     pub guide_item: CheckMenuItem<tauri::Wry>,
     pub auto_item: CheckMenuItem<tauri::Wry>,
+    pub tts_item: CheckMenuItem<tauri::Wry>,
+    pub confirm_item: CheckMenuItem<tauri::Wry>,
 }
 
 pub struct AppState {
@@ -61,10 +63,17 @@ fn require_window(window: &WebviewWindow, allowed: &[&str]) -> Result<(), String
     }
 }
 
-fn sync_tray_mode_checks(tray: &TrayControls, mode: AgentMode) {
+fn sync_tray_checks(
+    tray: &TrayControls,
+    mode: AgentMode,
+    voice_reply_enabled: bool,
+    confirm_sensitive_actions: bool,
+) {
     let is_guide = mode == AgentMode::Guide;
     let _ = tray.guide_item.set_checked(is_guide);
     let _ = tray.auto_item.set_checked(!is_guide);
+    let _ = tray.tts_item.set_checked(voice_reply_enabled);
+    let _ = tray.confirm_item.set_checked(confirm_sensitive_actions);
 }
 
 #[tauri::command]
@@ -100,7 +109,7 @@ async fn save_settings_cmd(
     let prev_mode = state.settings.read().await.mode;
     let new_mode = settings.mode;
 
-    let (pub_dto, overlay_pub, style) = {
+    let (pub_dto, overlay_pub, style, voice_reply, confirm_actions) = {
         let mut guard = state.settings.write().await;
         settings.apply_into(&mut guard);
         save_settings(&state.settings_path, &guard)?;
@@ -108,6 +117,8 @@ async fn save_settings_cmd(
             guard.to_public(state.secrets.as_ref()),
             guard.to_overlay_public(),
             guard.overlay_style.clone(),
+            guard.voice_reply_enabled,
+            guard.confirm_sensitive_actions,
         )
     };
 
@@ -120,7 +131,7 @@ async fn save_settings_cmd(
             .is_autonomous
             .store(new_mode == AgentMode::Autonomous, Ordering::SeqCst);
     }
-    sync_tray_mode_checks(&state.tray, new_mode);
+    sync_tray_checks(&state.tray, new_mode, voice_reply, confirm_actions);
 
     let _ = app.emit_to("overlay", "overlay:style-updated", style);
     let _ = app.emit_to("overlay", "overlay:settings-updated", overlay_pub);
@@ -243,13 +254,15 @@ async fn apply_mode_change(
     state: &AppState,
     mode: AgentMode,
 ) -> Result<PublicSettings, String> {
-    let (pub_dto, overlay_pub) = {
+    let (pub_dto, overlay_pub, voice_reply, confirm_actions) = {
         let mut guard = state.settings.write().await;
         guard.mode = mode;
         save_settings(&state.settings_path, &guard)?;
         (
             guard.to_public(state.secrets.as_ref()),
             guard.to_overlay_public(),
+            guard.voice_reply_enabled,
+            guard.confirm_sensitive_actions,
         )
     };
     if mode == AgentMode::Guide {
@@ -261,7 +274,7 @@ async fn apply_mode_change(
             .set_mode(AgentMode::Autonomous)
             .await;
     }
-    sync_tray_mode_checks(&state.tray, mode);
+    sync_tray_checks(&state.tray, mode, voice_reply, confirm_actions);
     let _ = app.emit_to("overlay", "overlay:settings-updated", overlay_pub);
     let _ = app.emit_to("command-bar", "settings:updated", pub_dto.clone());
     let _ = app.emit_to("settings", "settings:updated", pub_dto.clone());
@@ -406,11 +419,21 @@ async fn get_agent_snapshot(
 #[tauri::command]
 fn resize_command_bar(window: WebviewWindow, width: f64, height: f64) -> Result<(), String> {
     require_window(&window, &["command-bar"])?;
-    let clamped_w = width.clamp(420.0, 520.0);
-    let clamped_h = height.clamp(60.0, 140.0);
+    let clamped_w = width.clamp(100.0, 440.0);
+    let clamped_h = height.clamp(100.0, 260.0);
+    let scale = window.scale_factor().unwrap_or(1.0).max(1.0);
+    let prev_pos = window.outer_position().ok();
+    let prev_size = window.outer_size().ok();
     window
         .set_size(LogicalSize::new(clamped_w, clamped_h))
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let (Some(pos), Some(sz)) = (prev_pos, prev_size) {
+        let new_w_px = (clamped_w * scale).round() as i32;
+        let center_x = pos.x + (sz.width as i32 / 2);
+        let next_x = center_x - (new_w_px / 2);
+        let _ = window.set_position(PhysicalPosition::new(next_x, pos.y));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -453,6 +476,11 @@ pub fn show_and_focus_pill(app: &AppHandle) {
     }
 }
 
+fn trigger_voice_orb(app: &AppHandle) {
+    show_and_focus_pill(app);
+    let _ = app.emit_to("command-bar", "command-bar:toggle-voice", ());
+}
+
 fn toggle_command_bar_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("command-bar") {
         let visible = win.is_visible().unwrap_or(true);
@@ -472,9 +500,9 @@ fn position_windows_on_startup(app: &AppHandle) -> bool {
             let pos = mon.position();
             let size = mon.size();
             let scale = mon.scale_factor().max(1.0);
-            let pill_w_px = (456.0 * scale).round() as i32;
-            let top_margin = (14.0 * scale).round() as i32;
-            let x = pos.x + ((size.width as i32 - pill_w_px) / 2);
+            let orb_w_px = (120.0 * scale).round() as i32;
+            let top_margin = (10.0 * scale).round() as i32;
+            let x = pos.x + ((size.width as i32 - orb_w_px) / 2);
             let y = pos.y + top_margin;
             let _ = pill.set_position(PhysicalPosition::new(x, y));
         }
@@ -524,6 +552,8 @@ pub fn run() {
             let initial_settings = load_settings(&settings_path, secrets.as_ref());
             let initial_mode = initial_settings.mode;
             let initial_autonomous = initial_mode == AgentMode::Autonomous;
+            let initial_tts = initial_settings.voice_reply_enabled;
+            let initial_confirm = initial_settings.confirm_sensitive_actions;
             let settings_arc = Arc::new(RwLock::new(initial_settings));
 
             let (ws_bridge, actual_port) = tauri::async_runtime::block_on(async {
@@ -550,19 +580,18 @@ pub fn run() {
             ));
 
             // Build System Tray icon & menu
+            let voice_item = MenuItem::with_id(
+                app,
+                "tray_voice",
+                "Konuş (Sesli Komut)",
+                true,
+                None::<&str>,
+            )?;
             let toggle_item =
                 MenuItem::with_id(app, "tray_toggle", "Kapsülü Göster / Gizle", true, None::<&str>)?;
             let settings_item =
                 MenuItem::with_id(app, "tray_settings", "Ayarlar (API & Model)", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
-            let guide_item = CheckMenuItem::with_id(
-                app,
-                "tray_guide",
-                "Rehber Modu",
-                true,
-                initial_mode == AgentMode::Guide,
-                None::<&str>,
-            )?;
             let auto_item = CheckMenuItem::with_id(
                 app,
                 "tray_auto",
@@ -571,17 +600,44 @@ pub fn run() {
                 initial_mode == AgentMode::Autonomous,
                 None::<&str>,
             )?;
+            let guide_item = CheckMenuItem::with_id(
+                app,
+                "tray_guide",
+                "Rehber Modu",
+                true,
+                initial_mode == AgentMode::Guide,
+                None::<&str>,
+            )?;
+            let tts_item = CheckMenuItem::with_id(
+                app,
+                "tray_tts",
+                "Sesli Yanıt (TTS)",
+                true,
+                initial_tts,
+                None::<&str>,
+            )?;
+            let confirm_item = CheckMenuItem::with_id(
+                app,
+                "tray_confirm",
+                "Hassas İşlem Onayı",
+                true,
+                initial_confirm,
+                None::<&str>,
+            )?;
             let sep2 = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "tray_quit", "Çıkış", true, None::<&str>)?;
 
             let tray_menu = Menu::with_items(
                 app,
                 &[
+                    &voice_item,
                     &toggle_item,
                     &settings_item,
                     &sep1,
-                    &guide_item,
                     &auto_item,
+                    &guide_item,
+                    &tts_item,
+                    &confirm_item,
                     &sep2,
                     &quit_item,
                 ],
@@ -593,6 +649,7 @@ pub fn run() {
                 .on_menu_event(|app_handle, event| {
                     let id = event.id.as_ref();
                     match id {
+                        "tray_voice" => trigger_voice_orb(app_handle),
                         "tray_toggle" => toggle_command_bar_window(app_handle),
                         "tray_settings" => show_settings_window(app_handle),
                         "tray_guide" | "tray_auto" => {
@@ -605,6 +662,37 @@ pub fn run() {
                             tauri::async_runtime::spawn(async move {
                                 let state = handle.state::<AppState>();
                                 let _ = apply_mode_change(&handle, &state, target_mode).await;
+                            });
+                        }
+                        "tray_tts" | "tray_confirm" => {
+                            let toggle_tts = id == "tray_tts";
+                            let handle = app_handle.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let state = handle.state::<AppState>();
+                                let (pub_dto, mode, voice_reply, confirm_actions) = {
+                                    let mut guard = state.settings.write().await;
+                                    if toggle_tts {
+                                        guard.voice_reply_enabled = !guard.voice_reply_enabled;
+                                    } else {
+                                        guard.confirm_sensitive_actions =
+                                            !guard.confirm_sensitive_actions;
+                                    }
+                                    let _ = save_settings(&state.settings_path, &guard);
+                                    (
+                                        guard.to_public(state.secrets.as_ref()),
+                                        guard.mode,
+                                        guard.voice_reply_enabled,
+                                        guard.confirm_sensitive_actions,
+                                    )
+                                };
+                                sync_tray_checks(
+                                    &state.tray,
+                                    mode,
+                                    voice_reply,
+                                    confirm_actions,
+                                );
+                                let _ = handle.emit_to("command-bar", "settings:updated", pub_dto.clone());
+                                let _ = handle.emit_to("settings", "settings:updated", pub_dto);
                             });
                         }
                         "tray_quit" => {
@@ -643,6 +731,8 @@ pub fn run() {
                 tray: TrayControls {
                     guide_item,
                     auto_item,
+                    tts_item,
+                    confirm_item,
                 },
             });
 
@@ -650,7 +740,7 @@ pub fn run() {
             runtime.capture_excluded.store(excluded, Ordering::SeqCst);
             platform_win::start_foreground_tracker();
 
-            // Register Spotlight toggle shortcut with silent fallback chain (never shows yellow bar)
+            // Global shortcut shows the orb and immediately toggles voice listening
             let mut registered_toggle = false;
             for combo in [
                 "CommandOrControl+Shift+Space",
@@ -660,7 +750,7 @@ pub fn run() {
                 let app_toggle = app.handle().clone();
                 match app.global_shortcut().on_shortcut(combo, move |_app, _sc, event| {
                     if event.state == ShortcutState::Pressed {
-                        toggle_command_bar_window(&app_toggle);
+                        trigger_voice_orb(&app_toggle);
                     }
                 }) {
                     Ok(()) => {

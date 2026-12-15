@@ -1,18 +1,7 @@
-import type { Annotation, CursorClickEvent, CursorMoveEvent } from "../types";
-
-export interface TrailPoint extends CursorMoveEvent {
-  id: number;
-  ts: number;
-}
-
-export interface ClickRipple extends CursorClickEvent {
-  id: number;
-}
+import type { Annotation } from "../types";
 
 interface OverlayCanvasProps {
   annotations: Annotation[];
-  trail: TrailPoint[];
-  ripples: ClickRipple[];
   accentColor?: string;
 }
 
@@ -32,18 +21,8 @@ function buildSmoothSvgPath(points: { x: number; y: number }[]): string {
 
 export function OverlayCanvas({
   annotations,
-  trail,
-  ripples,
   accentColor = "#60a5fa",
 }: OverlayCanvasProps) {
-  const trailPath =
-    trail.length >= 2
-      ? trail
-          .map((p, i) => `${i === 0 ? "M" : "L"} ${p.x} ${p.y}`)
-          .join(" ")
-      : "";
-  const latestCursor = trail.length > 0 ? trail[trail.length - 1] : null;
-
   return (
     <div className="pointer-events-none fixed inset-0 overflow-hidden">
       <svg
@@ -62,27 +41,24 @@ export function OverlayCanvas({
           >
             <polygon points="0 0, 8 3.5, 0 7" fill={accentColor} />
           </marker>
-          <filter id="opendive-soft-shadow" x="-20%" y="-20%" width="140%" height="140%">
-            <feDropShadow dx="0" dy="1" stdDeviation="2" floodColor="#000000" floodOpacity="0.5" />
+          <filter
+            id="opendive-soft-shadow"
+            x="-20%"
+            y="-20%"
+            width="140%"
+            height="140%"
+          >
+            <feDropShadow
+              dx="0"
+              dy="1"
+              stdDeviation="2"
+              floodColor="#000000"
+              floodOpacity="0.5"
+            />
           </filter>
         </defs>
 
-        {/* Live Mouse Trail */}
-        {trailPath && (
-          <path
-            d={trailPath}
-            fill="none"
-            stroke={accentColor}
-            strokeWidth={2.5}
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            strokeOpacity={0.75}
-            vectorEffect="non-scaling-stroke"
-            filter="url(#opendive-soft-shadow)"
-          />
-        )}
-
-        {/* Annotations */}
+        {/* Guide-mode annotations only — mouse trails removed completely */}
         {annotations.map((ann, idx) => {
           const stroke = ann.color || accentColor;
 
@@ -183,29 +159,6 @@ export function OverlayCanvas({
           );
         })}
       </svg>
-
-      {latestCursor && (
-        <div
-          style={{
-            left: `${latestCursor.x / 10}%`,
-            top: `${latestCursor.y / 10}%`,
-            borderColor: accentColor,
-          }}
-          className="absolute -translate-x-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full border-2 bg-white/80 shadow-md"
-        />
-      )}
-
-      {ripples.map((rp) => (
-        <div
-          key={rp.id}
-          style={{
-            left: `${rp.x / 10}%`,
-            top: `${rp.y / 10}%`,
-            borderColor: rp.button === "right" ? "#f59e0b" : accentColor,
-          }}
-          className="opendive-ripple absolute w-8 h-8 rounded-full border-2 bg-white/15"
-        />
-      ))}
 
       {annotations.map((ann, idx) => {
         if (!ann.label) return null;

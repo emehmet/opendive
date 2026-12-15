@@ -26,6 +26,29 @@ pub fn validate_safe_open_url(raw: &str) -> Result<String, String> {
     Ok(parsed.to_string())
 }
 
+/// Validates a native desktop application name/alias passed to `launch_app`,
+/// rejecting empty strings, path traversal (`..`), control characters, and shell metacharacters.
+pub fn validate_safe_app_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("App name cannot be empty".to_string());
+    }
+    if trimmed.chars().count() > 80 {
+        return Err("App name is too long".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("App name contains invalid control characters".to_string());
+    }
+    if trimmed.contains("..") {
+        return Err("App name cannot contain path traversal".to_string());
+    }
+    const FORBIDDEN_CHARS: &[char] = &['&', '|', ';', '`', '$', '>', '<', '"', '\'', '\n', '\r'];
+    if trimmed.chars().any(|c| FORBIDDEN_CHARS.contains(&c)) {
+        return Err("App name contains unsafe shell characters".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use std::ffi::c_void;
@@ -64,6 +87,60 @@ mod imp {
             Ok(())
         } else {
             Err(format!("Windows ShellExecuteW failed with code {code}"))
+        }
+    }
+
+    fn map_windows_app_target(safe_app: &str) -> &str {
+        match safe_app {
+            "paint" | "painti" | "mspaint" | "mspaint.exe" | "boya" => "mspaint.exe",
+            "notepad" | "not defteri" | "notepad.exe" => "notepad.exe",
+            "calc" | "calculator" | "hesap makinesi" | "calc.exe" => "calc.exe",
+            "explorer" | "dosya gezgini" | "explorer.exe" => "explorer.exe",
+            "chrome" | "google chrome" | "chrome.exe" => "chrome",
+            "edge" | "microsoft edge" | "msedge" | "msedge.exe" => "msedge",
+            "firefox" => "firefox",
+            "vscode" | "vs code" | "code" | "visual studio code" => "code",
+            "word" | "winword" | "microsoft word" => "winword",
+            "excel" | "microsoft excel" => "excel",
+            "powerpoint" | "powerpnt" => "powerpnt",
+            "spotify" => "spotify",
+            "discord" => "discord",
+            "settings" | "ayarlar" => "ms-settings:",
+            "snipping tool" | "ekran alıntısı" | "snippingtool.exe" => "snippingtool.exe",
+            "task manager" | "görev yöneticisi" | "taskmgr.exe" => "taskmgr.exe",
+            other => other,
+        }
+    }
+
+    pub fn launch_app_native(safe_app: &str) -> Result<(), String> {
+        let norm = safe_app
+            .replace('İ', "i")
+            .to_lowercase()
+            .replace('\u{307}', "");
+        let target_raw = map_windows_app_target(norm.trim());
+        let target = if target_raw == norm.trim() {
+            safe_app
+        } else {
+            target_raw
+        };
+        let op = to_wide_null("open");
+        let file = to_wide_null(target);
+        let code = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            ) as isize
+        };
+        if code > 32 {
+            Ok(())
+        } else {
+            Err(format!(
+                "Uygulama açılamadı ({safe_app} -> code {code})"
+            ))
         }
     }
 
@@ -169,6 +246,37 @@ mod imp {
             .map_err(|e| format!("macOS open failed: {e}"))
     }
 
+    pub fn launch_app_native(safe_app: &str) -> Result<(), String> {
+        let norm = safe_app
+            .replace('İ', "i")
+            .to_lowercase()
+            .replace('\u{307}', "");
+        let target = match norm.trim() {
+            "paint" | "painti" | "mspaint" | "boya" => "Preview",
+            "notepad" | "not defteri" => "TextEdit",
+            "calc" | "calculator" | "hesap makinesi" => "Calculator",
+            "chrome" | "google chrome" => "Google Chrome",
+            "edge" | "microsoft edge" => "Microsoft Edge",
+            "firefox" => "Firefox",
+            "safari" => "Safari",
+            "explorer" | "dosya gezgini" | "finder" => "Finder",
+            "vscode" | "vs code" | "code" | "visual studio code" => "Visual Studio Code",
+            "word" | "winword" | "microsoft word" => "Microsoft Word",
+            "excel" | "microsoft excel" => "Microsoft Excel",
+            "powerpoint" | "powerpnt" => "Microsoft PowerPoint",
+            "spotify" => "Spotify",
+            "discord" => "Discord",
+            "settings" | "ayarlar" => "System Settings",
+            _ => safe_app,
+        };
+        Command::new("open")
+            .arg("-a")
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("macOS launch_app failed: {e}"))
+    }
+
     pub fn capture_external_foreground() {}
     pub fn start_foreground_tracker() {}
     pub fn last_external_hwnd() -> Option<isize> {
@@ -199,6 +307,27 @@ mod imp {
             .map_err(|e| format!("xdg-open failed: {e}"))
     }
 
+    pub fn launch_app_native(safe_app: &str) -> Result<(), String> {
+        let norm = safe_app
+            .replace('İ', "i")
+            .to_lowercase()
+            .replace('\u{307}', "");
+        let target = match norm.trim() {
+            "notepad" | "not defteri" => "gedit",
+            "calc" | "calculator" | "hesap makinesi" => "gnome-calculator",
+            "chrome" | "google chrome" => "google-chrome",
+            "firefox" => "firefox",
+            "vscode" | "vs code" | "code" | "visual studio code" => "code",
+            "explorer" | "dosya gezgini" => "xdg-open",
+            "spotify" => "spotify",
+            _ => safe_app,
+        };
+        Command::new(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Linux launch_app failed: {e}"))
+    }
+
     pub fn capture_external_foreground() {}
     pub fn start_foreground_tracker() {}
     pub fn last_external_hwnd() -> Option<isize> {
@@ -220,6 +349,12 @@ pub fn open_url_native(raw_url: &str) -> Result<String, String> {
     let safe_url = validate_safe_open_url(raw_url)?;
     imp::open_url_native(&safe_url)?;
     Ok(safe_url)
+}
+
+pub fn launch_app_native(raw_app: &str) -> Result<String, String> {
+    let safe_app = validate_safe_app_name(raw_app)?;
+    imp::launch_app_native(&safe_app)?;
+    Ok(safe_app)
 }
 
 pub fn capture_external_foreground() {
@@ -279,6 +414,28 @@ mod tests {
             assert!(
                 validate_safe_open_url(bad).is_err(),
                 "unsafe URL `{bad}` must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_safe_app_name_blocks_shell_metachars() {
+        assert_eq!(validate_safe_app_name("  paint ").unwrap(), "paint");
+        assert_eq!(validate_safe_app_name("Google Chrome").unwrap(), "Google Chrome");
+        for bad in [
+            "",
+            "   ",
+            "paint && calc.exe",
+            "notepad | whoami",
+            "paint;rm -rf /",
+            "calc`id`",
+            "$(whoami)",
+            "../cmd.exe",
+            "app\necho",
+        ] {
+            assert!(
+                validate_safe_app_name(bad).is_err(),
+                "unsafe app name `{bad}` must be rejected"
             );
         }
     }

@@ -202,6 +202,9 @@ pub enum AgentAction {
     OpenUrl {
         url: String,
     },
+    LaunchApp {
+        app: String,
+    },
     SetOverlayStyle {
         style: OverlayStyle,
     },
@@ -226,6 +229,7 @@ impl AgentAction {
             AgentAction::Scroll { .. } => "scroll",
             AgentAction::Wait { .. } => "wait",
             AgentAction::OpenUrl { .. } => "open_url",
+            AgentAction::LaunchApp { .. } => "launch_app",
             AgentAction::SetOverlayStyle { .. } => "set_overlay_style",
             AgentAction::AskConfirm { .. } => "ask_confirm",
         }
@@ -473,6 +477,27 @@ Let me know if you need anything else."#;
         assert!(matches!(
             &res.actions[0],
             AgentAction::OpenUrl { url } if url == "https://www.youtube.com"
+        ));
+        assert!(res.done);
+    }
+
+    #[test]
+    fn test_parse_launch_app_action() {
+        let raw = r#"{
+            "thought": "Open Paint directly",
+            "overlay_text": "Paint açılıyor...",
+            "annotations": [],
+            "actions": [
+                { "type": "launch_app", "app": "paint" }
+            ],
+            "requires_confirmation": false,
+            "done": true
+        }"#;
+        let res = parse_agent_response(raw).expect("launch_app parses");
+        assert_eq!(res.actions.len(), 1);
+        assert!(matches!(
+            &res.actions[0],
+            AgentAction::LaunchApp { app } if app == "paint"
         ));
         assert!(res.done);
     }

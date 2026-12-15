@@ -47,6 +47,13 @@ pub struct AgentErrorEvent {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct AgentReplyEvent {
+    pub text: String,
+    pub speak: bool,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct TelemetryEvent {
     pub capture_ms: u64,
     pub ui_tree_ms: u64,
@@ -216,6 +223,84 @@ pub fn detect_direct_open_url(prompt: &str) -> Option<(String, String)> {
     for (aliases, url, label) in SITE_MAP {
         if aliases.iter().any(|a| cleaned.contains(a)) {
             return Some(((*url).to_string(), (*label).to_string()));
+        }
+    }
+
+    None
+}
+
+/// Detects simple single-step "open desktop app" voice/text requests (e.g. "paint aç",
+/// "Painti aç", "not defteri aç") so they launch in <50ms without UIA or LLM latency.
+pub fn detect_direct_launch_app(prompt: &str) -> Option<(String, String)> {
+    let norm = prompt
+        .replace('İ', "i")
+        .to_lowercase()
+        .replace('\u{307}', "");
+    let cleaned = norm.trim();
+    if cleaned.is_empty() || cleaned.len() > 72 {
+        return None;
+    }
+
+    const MULTI_STEP_SUBSTRS: &[&str] = &[
+        "çiz", "ciz", "yaz", "ara", "tıkla", "tikla", "sil", "gönder", "gonder", "öde", "ode",
+        "pay", "satın", "satin", "sonra", "then", "draw", "type", "search", "click", "delete",
+        "send", "üzerinde",
+    ];
+    if MULTI_STEP_SUBSTRS.iter().any(|m| cleaned.contains(m)) {
+        return None;
+    }
+
+    let words: Vec<&str> = cleaned
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.iter().any(|w| *w == "ve" || *w == "and" || *w == "then") {
+        return None;
+    }
+
+    const OPEN_VERBS: &[&str] = &["aç", "ac", "başlat", "baslat", "open", "launch", "start"];
+    let has_open_verb = OPEN_VERBS
+        .iter()
+        .any(|v| cleaned.contains(v) || words.iter().any(|w| *w == *v));
+    if !has_open_verb {
+        return None;
+    }
+
+    const PHRASE_APPS: &[(&[&str], &str, &str)] = &[
+        (&["not defter", "notepad"], "notepad", "Not Defteri"),
+        (&["hesap makine", "calculator"], "calc", "Hesap Makinesi"),
+        (&["dosya gezgin", "explorer", "finder"], "explorer", "Dosya Gezgini"),
+        (&["google chrome"], "chrome", "Chrome"),
+        (&["microsoft edge", "msedge"], "edge", "Edge"),
+        (&["vs code", "vscode", "visual studio code"], "vscode", "VS Code"),
+        (&["ekran alıntı", "snipping tool"], "snipping tool", "Ekran Alıntısı"),
+        (&["görev yönetici", "task manager"], "task manager", "Görev Yöneticisi"),
+    ];
+    for (stems, id, label) in PHRASE_APPS {
+        if stems.iter().any(|s| cleaned.contains(s)) {
+            return Some(((*id).to_string(), (*label).to_string()));
+        }
+    }
+
+    const WORD_APPS: &[(&[&str], &str, &str)] = &[
+        (&["paint", "mspaint", "boya"], "paint", "Paint"),
+        (&["calc"], "calc", "Hesap Makinesi"),
+        (&["chrome"], "chrome", "Chrome"),
+        (&["edge"], "edge", "Edge"),
+        (&["firefox"], "firefox", "Firefox"),
+        (&["spotify"], "spotify", "Spotify"),
+        (&["discord"], "discord", "Discord"),
+        (&["word", "winword"], "word", "Word"),
+        (&["excel"], "excel", "Excel"),
+        (&["powerpoint"], "powerpoint", "PowerPoint"),
+        (&["ayarlar", "ayarları", "settings"], "settings", "Ayarlar"),
+    ];
+    for (prefixes, id, label) in WORD_APPS {
+        if words
+            .iter()
+            .any(|w| prefixes.iter().any(|p| w.starts_with(p)))
+        {
+            return Some(((*id).to_string(), (*label).to_string()));
         }
     }
 
@@ -674,7 +759,7 @@ impl AgentRuntime {
             let current_settings = self.settings.read().await.clone();
             let is_tr = current_settings.language.eq_ignore_ascii_case("tr");
 
-            // Fast path (<50ms): simple "open website" command skips screenshot/UIA/LLM entirely!
+            // Fast path (<50ms): simple "open website" or "open app" command skips UIA/LLM!
             if step == 1 && current_settings.mode == AgentMode::Autonomous {
                 if let Some((url, site_label)) = detect_direct_open_url(&active_goal) {
                     let phase_msg = if is_tr {
@@ -682,25 +767,70 @@ impl AgentRuntime {
                     } else {
                         format!("Opening {site_label}...")
                     };
-                    self.set_status(&app, AgentStatus::Executing, step, phase_msg.clone());
-                    let _ = app.emit_to(
-                        "overlay",
-                        "overlay:render",
-                        OverlayRenderEvent {
-                            annotations: vec![],
-                            overlay_text: phase_msg,
-                            mode: current_settings.mode,
-                            active: true,
-                        },
-                    );
+                    self.set_status(&app, AgentStatus::Executing, step, phase_msg);
                     let open_res = tokio::task::spawn_blocking(move || {
                         platform_win::open_url_native(&url)
                     })
                     .await;
                     match open_res {
                         Ok(Ok(_)) => {
+                            let done_msg = if is_tr {
+                                format!("{site_label} açıldı.")
+                            } else {
+                                format!("Opened {site_label}.")
+                            };
+                            let _ = app.emit_to(
+                                "command-bar",
+                                "agent:reply",
+                                AgentReplyEvent {
+                                    text: done_msg,
+                                    speak: true,
+                                    timestamp_ms: now_ms(),
+                                },
+                            );
                             tracing::info!(
                                 "OpenDive fast-path open_url completed for {site_label} in <50ms"
+                            );
+                            break;
+                        }
+                        Ok(Err(err)) => {
+                            self.emit_error(&app, step, err);
+                            break;
+                        }
+                        Err(err) => {
+                            self.emit_error(&app, step, err.to_string());
+                            break;
+                        }
+                    }
+                } else if let Some((app_id, app_label)) = detect_direct_launch_app(&active_goal) {
+                    let phase_msg = if is_tr {
+                        format!("{app_label} açılıyor...")
+                    } else {
+                        format!("Opening {app_label}...")
+                    };
+                    self.set_status(&app, AgentStatus::Executing, step, phase_msg);
+                    let launch_res = tokio::task::spawn_blocking(move || {
+                        platform_win::launch_app_native(&app_id)
+                    })
+                    .await;
+                    match launch_res {
+                        Ok(Ok(_)) => {
+                            let done_msg = if is_tr {
+                                format!("{app_label} açıldı.")
+                            } else {
+                                format!("Opened {app_label}.")
+                            };
+                            let _ = app.emit_to(
+                                "command-bar",
+                                "agent:reply",
+                                AgentReplyEvent {
+                                    text: done_msg,
+                                    speak: true,
+                                    timestamp_ms: now_ms(),
+                                },
+                            );
+                            tracing::info!(
+                                "OpenDive fast-path launch_app completed for {app_label} in <50ms"
                             );
                             break;
                         }
@@ -805,6 +935,7 @@ impl AgentRuntime {
                 &current_settings.overlay_style,
                 &ui_tree.platform,
                 &current_settings.language,
+                current_settings.confirm_sensitive_actions,
             );
             let history_snapshot = {
                 let hist = self.history.lock().await;
@@ -907,9 +1038,9 @@ impl AgentRuntime {
                 });
             }
 
-            // 3. Fail-closed safety evaluation (inline strip under top pill — never darkens screen!)
+            // 3. Optional safety gate (disabled by default for frictionless execution)
             let safety = evaluate_safety(&parsed, &ui_tree.elements, &ui_tree.window_title);
-            if safety.blocked {
+            if current_settings.confirm_sensitive_actions && safety.blocked {
                 self.set_status(
                     &app,
                     AgentStatus::AwaitingConfirmation,
@@ -965,9 +1096,13 @@ impl AgentRuntime {
                     break;
                 }
 
-                // Restore focus back to external app after user clicked Approve on the pill!
                 platform_win::restore_external_foreground();
                 tokio::time::sleep(Duration::from_millis(50)).await;
+            } else if safety.blocked {
+                tracing::debug!(
+                    "Safety note bypassed because confirm_sensitive_actions=false: {:?}",
+                    safety.reasons
+                );
             }
 
             // 4. Execute batch of actions
@@ -979,6 +1114,18 @@ impl AgentRuntime {
                 .collect();
             let had_os_actions = !os_actions.is_empty();
             let mut exec_ms = 0u64;
+
+            if !parsed.done && !parsed.overlay_text.trim().is_empty() {
+                let _ = app.emit_to(
+                    "command-bar",
+                    "agent:reply",
+                    AgentReplyEvent {
+                        text: parsed.overlay_text.clone(),
+                        speak: false,
+                        timestamp_ms: now_ms(),
+                    },
+                );
+            }
 
             if had_os_actions
                 && self.settings.read().await.mode == AgentMode::Autonomous
@@ -1014,17 +1161,7 @@ impl AgentRuntime {
                         None,
                         &mut driver,
                         &mut |ev| match ev {
-                            BatchEvent::CursorMoved { x, y } => {
-                                let _ = app_for_batch
-                                    .emit_to("overlay", "cursor:move", CursorMoveEvent { x, y });
-                            }
-                            BatchEvent::Clicked { x, y, button } => {
-                                let _ = app_for_batch.emit_to(
-                                    "overlay",
-                                    "cursor:click",
-                                    CursorClickEvent { x, y, button },
-                                );
-                            }
+                            BatchEvent::CursorMoved { .. } | BatchEvent::Clicked { .. } => {}
                             BatchEvent::OverlayStyleChanged { style } => {
                                 if let Ok(mut s) = settings_arc.try_write() {
                                     s.overlay_style.merge(&style);
@@ -1095,10 +1232,22 @@ impl AgentRuntime {
             );
 
             let latest_mode = self.settings.read().await.mode;
-            if parsed.done
+            let is_final_turn = parsed.done
                 || latest_mode == AgentMode::Guide
-                || (style_changed && !had_os_actions && parsed.annotations.is_empty())
-            {
+                || (style_changed && !had_os_actions && parsed.annotations.is_empty());
+
+            if is_final_turn {
+                if !parsed.overlay_text.trim().is_empty() {
+                    let _ = app.emit_to(
+                        "command-bar",
+                        "agent:reply",
+                        AgentReplyEvent {
+                            text: parsed.overlay_text.clone(),
+                            speak: true,
+                            timestamp_ms: now_ms(),
+                        },
+                    );
+                }
                 if !self.coordinator.has_pending_steering() {
                     break;
                 }
@@ -1159,6 +1308,30 @@ mod tests {
         // Multi-step or risky commands must NOT use fast-path
         assert!(detect_direct_open_url("youtube aç ve lofi music ara").is_none());
         assert!(detect_direct_open_url("dosyayı sil").is_none());
+    }
+
+    #[test]
+    fn test_detect_direct_launch_app_fast_path() {
+        assert_eq!(
+            detect_direct_launch_app("paint aç"),
+            Some(("paint".to_string(), "Paint".to_string()))
+        );
+        assert_eq!(
+            detect_direct_launch_app("Painti aç"),
+            Some(("paint".to_string(), "Paint".to_string()))
+        );
+        assert_eq!(
+            detect_direct_launch_app("not defteri aç"),
+            Some(("notepad".to_string(), "Not Defteri".to_string()))
+        );
+        assert_eq!(
+            detect_direct_launch_app("hesap makinesini aç"),
+            Some(("calc".to_string(), "Hesap Makinesi".to_string()))
+        );
+        assert!(detect_direct_open_url("Chrome aç YouTube'a gir").is_some());
+        // Multi-step paint instruction must go to full vision/control loop
+        assert!(detect_direct_launch_app("paint aç ve daire çiz").is_none());
+        assert!(detect_direct_launch_app("not defterine merhaba yaz").is_none());
     }
 
     #[tokio::test]

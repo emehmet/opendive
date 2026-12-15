@@ -25,9 +25,9 @@ const DEFAULT_SETTINGS: PublicSettings = {
   masked_keys: {},
   ollama_base_url: "http://127.0.0.1:11434/v1",
   openai_base_url: "https://api.openai.com/v1",
-  mode: "guide",
+  mode: "autonomous",
   mouse_speed: "normal",
-  voice_engine: "webspeech",
+  voice_engine: "auto",
   capture_format: "jpeg",
   language: "tr",
   overlay_style: {
@@ -41,6 +41,8 @@ const DEFAULT_SETTINGS: PublicSettings = {
     max_width: 580,
   },
   max_steps: 20,
+  confirm_sensitive_actions: false,
+  voice_reply_enabled: true,
 };
 
 const PROVIDER_META: Record<
@@ -99,6 +101,8 @@ export function SettingsWindow() {
       ...prev,
       mode: updated.mode,
       mouse_speed: updated.mouse_speed,
+      voice_reply_enabled: updated.voice_reply_enabled,
+      confirm_sensitive_actions: updated.confirm_sensitive_actions,
       configured_providers: updated.configured_providers,
       masked_keys: updated.masked_keys,
     }));
@@ -189,6 +193,8 @@ export function SettingsWindow() {
         language: draft.language,
         overlay_style: draft.overlay_style,
         max_steps: draft.max_steps,
+        confirm_sensitive_actions: draft.confirm_sensitive_actions,
+        voice_reply_enabled: draft.voice_reply_enabled,
       };
       const saved = await invokeCmd<PublicSettings>("save_settings_cmd", {
         settings: patch,
@@ -213,7 +219,7 @@ export function SettingsWindow() {
               {t.modeLabel}
             </label>
             <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-white/[0.04] border border-white/[0.08]">
-              {(["guide", "autonomous"] as AgentMode[]).map((m) => (
+              {(["autonomous", "guide"] as AgentMode[]).map((m) => (
                 <button
                   key={m}
                   type="button"
@@ -257,6 +263,53 @@ export function SettingsWindow() {
               ))}
             </div>
           </div>
+        </div>
+
+        {/* Behavior Switches: TTS Voice Replies + Optional Sensitive Confirmation */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <label className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2 cursor-pointer">
+            <div className="min-w-0">
+              <p className="text-xs font-medium text-white/90">
+                {t.voiceReplyLabel}
+              </p>
+              <p className="text-[10px] text-white/45 truncate">
+                {t.voiceReplyHint}
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={draft.voice_reply_enabled}
+              onChange={(e) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  voice_reply_enabled: e.target.checked,
+                }))
+              }
+              className="w-4 h-4 accent-white shrink-0"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2 cursor-pointer">
+            <div className="min-w-0">
+              <p className="text-xs font-medium text-white/90">
+                {t.confirmActionsLabel}
+              </p>
+              <p className="text-[10px] text-white/45 truncate">
+                {t.confirmActionsHint}
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={draft.confirm_sensitive_actions}
+              onChange={(e) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  confirm_sensitive_actions: e.target.checked,
+                }))
+              }
+              className="w-4 h-4 accent-white shrink-0"
+            />
+          </label>
         </div>
 
         {/* Provider Tabs */}
@@ -415,9 +468,10 @@ export function SettingsWindow() {
               }
               className="w-full rounded-xl border border-white/[0.1] bg-[#1e1e22] px-2.5 py-1.5 text-xs text-white"
             >
-              <option value="webspeech">Web Speech</option>
-              <option value="whisper">Whisper</option>
+              <option value="auto">{t.voiceAuto}</option>
               <option value="gemini">Gemini Audio</option>
+              <option value="whisper">OpenAI Whisper</option>
+              <option value="webspeech">Web Speech</option>
             </select>
           </div>
 

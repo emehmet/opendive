@@ -1,7 +1,7 @@
 export type ProviderKind = "gemini" | "openai" | "anthropic" | "ollama";
 export type AgentMode = "guide" | "autonomous";
 export type MouseSpeed = "slow" | "normal" | "ultra";
-export type VoiceEngine = "webspeech" | "whisper" | "gemini";
+export type VoiceEngine = "auto" | "webspeech" | "whisper" | "gemini";
 export type CaptureFormat = "jpeg" | "webp";
 export type UiLanguage = "tr" | "en";
 
@@ -22,6 +22,12 @@ export interface AgentSnapshot {
 
 export interface AgentErrorEvent {
   message: string;
+  timestamp_ms: number;
+}
+
+export interface AgentReplyEvent {
+  text: string;
+  speak: boolean;
   timestamp_ms: number;
 }
 
@@ -50,6 +56,8 @@ export interface PublicSettings {
   language: string;
   overlay_style: OverlayStyle;
   max_steps: number;
+  confirm_sensitive_actions: boolean;
+  voice_reply_enabled: boolean;
 }
 
 export interface OverlayPublicSettings {
@@ -94,6 +102,7 @@ export type AgentAction =
   | { type: "scroll"; x?: number; y?: number; dx?: number; dy?: number }
   | { type: "wait"; ms: number }
   | { type: "open_url"; url: string }
+  | { type: "launch_app"; app: string }
   | { type: "set_overlay_style"; style: OverlayStyle }
   | { type: "ask_confirm"; message: string; reason?: string };
 
@@ -130,17 +139,6 @@ export interface ConfirmationRequestEvent {
   matched_keywords: string[];
   actions: AgentAction[];
   overlay_text: string;
-}
-
-export interface CursorMoveEvent {
-  x: number;
-  y: number;
-}
-
-export interface CursorClickEvent {
-  x: number;
-  y: number;
-  button: string;
 }
 
 export interface BridgeStatus {

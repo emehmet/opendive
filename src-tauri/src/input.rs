@@ -48,6 +48,7 @@ pub trait InputDriver {
     fn type_text(&mut self, text: &str) -> Result<(), String>;
     fn press_hotkey(&mut self, keys: &[String]) -> Result<(), String>;
     fn open_url(&mut self, url: &str) -> Result<(), String>;
+    fn launch_app(&mut self, app: &str) -> Result<(), String>;
 }
 
 pub struct EnigoInputDriver {
@@ -145,6 +146,10 @@ impl InputDriver for EnigoInputDriver {
 
     fn open_url(&mut self, url: &str) -> Result<(), String> {
         crate::platform_win::open_url_native(url).map(|_| ())
+    }
+
+    fn launch_app(&mut self, app: &str) -> Result<(), String> {
+        crate::platform_win::launch_app_native(app).map(|_| ())
     }
 }
 
@@ -443,6 +448,13 @@ pub fn execute_batch(
                 let safe = crate::platform_win::validate_safe_open_url(url)?;
                 driver.open_url(&safe)?;
             }
+            AgentAction::LaunchApp { app } => {
+                if should_abort(cancel, is_autonomous) {
+                    return Ok(BatchOutcome::Cancelled { executed });
+                }
+                let safe = crate::platform_win::validate_safe_app_name(app)?;
+                driver.launch_app(&safe)?;
+            }
             AgentAction::SetOverlayStyle { style } => {
                 on_event(BatchEvent::OverlayStyleChanged {
                     style: style.clone(),
@@ -473,6 +485,7 @@ mod tests {
         Type(String),
         Hotkey(Vec<String>),
         OpenUrl(String),
+        LaunchApp(String),
     }
 
     struct MockInputDriver {
@@ -541,6 +554,10 @@ mod tests {
         }
         fn open_url(&mut self, url: &str) -> Result<(), String> {
             self.calls.push(MockCall::OpenUrl(url.to_string()));
+            Ok(())
+        }
+        fn launch_app(&mut self, app: &str) -> Result<(), String> {
+            self.calls.push(MockCall::LaunchApp(app.to_string()));
             Ok(())
         }
     }
