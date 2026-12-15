@@ -7,7 +7,9 @@
   &nbsp; · &nbsp; <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 
-**OpenDive is an open-source desktop assistant for Windows and macOS.** Speak or type a request while you work. In **Guide Mode**, OpenDive points to the next step on your screen. In **Autonomous Mode**, it can bring an open window forward, click controls and type for you.
+**OpenDive is an open-source desktop assistant for Windows and macOS.** Speak or type a request to switch between windows, find a file, fill out a form or get help with a setting in the app you’re using.
+
+**Guide Mode** highlights the next step on your screen. **Autonomous Mode** uses the mouse and keyboard. You can change the instructions or stop the task while it runs.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/guide-en.png">
@@ -16,20 +18,38 @@
 
 <sub>“How do I mute the voice?” &nbsp;·&nbsp; Guide Mode in OpenDive Settings, shown with a scripted response.</sub>
 
-## What if Paint is already open?
+## What we built into OpenDive
 
-Say “Open Paint” after switching away from a drawing. OpenDive checks the titles of open windows first. When it finds Paint, it brings that window forward. If Paint is still loading, a second request in the same task won’t launch another copy.
+OpenAI’s Skydive inspired the project. OpenDive is an independent desktop app built with Rust, Tauri and React, released under the [MIT license](LICENSE).
 
-With launch learning enabled, OpenDive measures how long each supported app takes to appear on your computer. After three successful launches, it uses those timings to decide how long to wait. You can inspect or clear the estimates in Settings.
+- **Model choice** · Bring an API key for OpenAI, Claude or Gemini, or run a local vision model with Ollama.
+- **Window reuse** · OpenDive looks for an existing window before starting an app and suppresses repeat launches within a task. With learning enabled, it adjusts the wait for each recognized app after three successful launches on your machine.
+- **Step timings** · Settings breaks down the last 20 steps by screen capture, accessibility lookup, model response and execution. You can see which part of a slow task took the most time.
 
-<details>
-<summary>How we tested repeated requests</summary>
+## Performance
 
-We simulated seven requests for YouTube and three for Paint. When matching windows were already visible, OpenDive made no launch calls. When the windows appeared after a delay, it made one call per target. This test checks the launch logic. It doesn’t measure how fast Paint opens on a particular PC.
+### Where does a faster pointer help?
 
-[Window matching and tests](src-tauri/src/launch.rs) · [Full test report in Turkish](docs/test-raporu.tr.md)
+Changing the pointer speed from **Normal** to **Ultra** cut the median time for a single click by **59%**. Filling three fields and submitting the form took **64% less time**.
 
-</details>
+![Median time on Normal and Ultra, respectively. Button click 150 and 61 ms. Form submission 629 and 225 ms.](docs/benchmarks/speed-en.svg)
+
+We ran each task 20 times per setting on a virtual Linux desktop. Timing starts with the input sequence and ends when the test app confirms the result. Speech recognition, model decisions and network latency are outside this measurement.
+
+### Everyday tasks on Windows
+
+| Task | Median time |
+| --- | ---: |
+| Read a cached 2 KiB text file | 0.58 ms |
+| Restore a minimized window and verify focus | 12.8 ms |
+| List 20 files in a folder | 377 ms |
+| Rank running processes by memory use | 380 ms |
+| List installed programs | 873 ms |
+| Read CPU, memory, drive and OS information | 1.71 s |
+
+We measured each action 20 times on a GitHub-hosted Windows machine. The five system queries took **72.6 seconds across 105 calls** including warm-ups. The window test verified that the same window returned to the foreground every time. These are tool execution times, excluding voice and model latency.
+
+[Method and raw data](docs/benchmarks/README.md) · [Release notes](docs/release.md) · [Windows timing tests](src-tauri/src/desktop_timing.rs)
 
 ## Getting started
 
@@ -38,14 +58,6 @@ We simulated seven requests for YouTube and three for Paint. When matching windo
 3. Click the dots to speak. To type, hold <kbd>Shift</kbd> and click. New installations start in Guide Mode.
 
 **To stop a task**, press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>X</kbd> on Windows or <kbd>⌘</kbd> + <kbd>Shift</kbd> + <kbd>X</kbd> on Mac.
-
-## Two things to try
-
-**Draw a clock in Paint** · On Windows, open a blank canvas, select the pencil and switch to Autonomous Mode. Ask “Draw a clock with numbers showing 10:10.” Check the drawing area before approving. OpenDive calculates the strokes locally, without writing a temporary image.
-
-**Ask about a YouTube Short** · In Chrome or Edge, open a Short with captions in another language and [share it with OpenDive](extension/README.md). Ask “Translate the current caption into English.” The extension shares the link, title, playback time and visible captions for up to two minutes. It stops when you switch tabs and never records audio.
-
-Both features are experimental. [See what changed in 0.5.0](docs/release.md).
 
 <details>
 <summary><strong>Shortcuts and permissions</strong></summary>

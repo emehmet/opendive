@@ -7,7 +7,9 @@
   &nbsp; · &nbsp; <a href="CONTRIBUTING.md">Katkıda bulun</a>
 </p>
 
-**OpenDive, Windows ve macOS için açık kaynaklı bir masaüstü asistanı.** Çalıştığınız uygulamadan ayrılmadan ne yapmak istediğinizi söyleyin ya da yazın. **Rehber Modu** nereye tıklayacağınızı ekranda gösterir. **Otonom Mod** açık bir pencereyi öne getirebilir, düğmelere tıklayabilir ve sizin için yazı yazabilir.
+**OpenDive, Windows ve macOS için açık kaynaklı bir masaüstü asistanı.** Sesli veya yazılı komutlarla pencereler arasında geçiş yapın, dosya bulun, form doldurun ya da kullandığınız uygulamada bir ayarın yerini sorun.
+
+**Rehber Modu** bir sonraki adımı ekranda işaretler. **Otonom Mod** fare ve klavyeyi kullanır. İşlem sürerken yeni bir talimat verebilir veya görevi durdurabilirsiniz.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/guide-tr.png">
@@ -16,20 +18,38 @@
 
 <sub>“Sesli yanıtı nasıl kapatırım?” &nbsp;·&nbsp; Bu örnekte OpenDive’ın ayarlar ekranı ve önceden hazırlanmış bir yanıt kullanıldı.</sub>
 
-## Paint zaten açıksa ne olur?
+## OpenDive’da neler geliştirdik?
 
-Bir çizimin ortasında başka bir pencereye geçtiniz. “Paint’i aç” dediğinizde OpenDive önce açık pencerelerin başlıklarını kontrol eder. Paint’i bulursa çiziminizi öne getirir. Paint hâlâ yükleniyorsa aynı görevde komutun tekrarlanması ikinci bir pencere açmaz.
+OpenAI’ın Skydive projesinden ilham aldık. OpenDive, Rust, Tauri ve React ile geliştirdiğimiz bağımsız bir uygulama. [Kaynak kodunu MIT lisansıyla paylaşıyoruz](LICENSE).
 
-İsterseniz OpenDive, tanıdığı uygulamaların ne kadar sürede açıldığını da ölçer. Üç başarılı açılıştan sonra her uygulama için bekleme süresini ayrı ayrı ayarlar. Kayıtları Ayarlar’dan görebilir veya silebilirsiniz.
+- **Model seçimi** · Gemini, OpenAI ve Claude arasında geçiş yapın. Yerel çalışmak için Ollama ile ekran görüntülerini okuyabilen bir model kullanın.
+- **Pencere yönetimi** · OpenDive bir uygulamayı başlatmadan önce açık pencereleri kontrol eder. Aynı görevde tekrarlanan açma isteklerini birleştirir. Öğrenmeyi açarsanız tanıdığı uygulamalar için üç başarılı açılıştan sonra bekleme süresini cihazınıza göre ayarlar.
+- **İşlem süreleri** · Ayarlar’da son 20 adımın ekran yakalama, arayüz okuma, model yanıtı ve işlem sürelerini ayrı ayrı görebilirsiniz. Gecikmenin hangi aşamada olduğunu buradan kontrol edebilirsiniz.
 
-<details>
-<summary>Tekrarlanan komutları nasıl test ettik?</summary>
+## Performans
 
-Masaüstünü simüle ettiğimiz testte YouTube için yedi, Paint için üç açma isteği gönderdik. Pencereler zaten görünüyorsa OpenDive hiçbirini yeniden açmadı. Pencereler gecikmeli göründüğünde her biri için tek açma komutu verdi. Bu test, komut tekrarlarını denetliyor. Gerçek bir bilgisayarda Paint’in açılış hızını ölçmüyor.
+### Fare hızını artırınca ne değişti?
 
-[Test raporu](docs/test-raporu.tr.md) · [Pencere seçimi ve test kodu](src-tauri/src/launch.rs)
+Fare hızını **Normal** ayarından **Ultra** ayarına aldığımızda tek tıklamanın ortanca süresi **%59**, üç alanı doldurup formu gönderme süresi **%64** kısaldı.
 
-</details>
+![Normal ve Ultra ayarlarında tıklama 150 ve 61 ms, üç alanlı form 629 ve 225 ms sürdü.](docs/benchmarks/speed-tr.svg)
+
+Her işlemi iki ayarda da 20 kez çalıştırdık. Ölçüm, sanal Linux masaüstünde ilk fare komutuyla başlar ve deneme uygulaması sonucu doğruladığında biter. Ses tanıma, modelin karar süresi ve internet gecikmesi bu ölçümün dışında.
+
+### Windows’ta günlük işlemler
+
+| İşlem | Ortanca süre |
+| --- | ---: |
+| Önbellekteki 2 KiB metin dosyasını okuma | 0,58 ms |
+| Küçültülmüş pencereyi geri getirip odağı doğrulama | 12,8 ms |
+| Bir klasördeki 20 dosyayı listeleme | 377 ms |
+| Çalışan işlemleri bellek kullanımına göre sıralama | 380 ms |
+| Kurulu programları listeleme | 873 ms |
+| İşlemci, bellek, disk ve işletim sistemi bilgilerini alma | 1,71 sn |
+
+GitHub’ın Windows test makinesinde her işlemi 20 kez ölçtük. Beş sistem sorgusu, ısınma turlarıyla birlikte toplam **105 çağrıda 72,6 saniye** sürdü. Pencere testinde her seferinde aynı pencerenin öne geldiğini doğruladık. Bu süreler OpenDive’ın ilgili aracı çalıştırdığı aşamayı kapsıyor.
+
+[Ölçüm yöntemi ve ham veriler](docs/benchmarks/README.md) · [0.5.0 sürüm notları](docs/release.md) · [Test raporu](docs/test-raporu.tr.md)
 
 ## İlk kullanım
 
@@ -38,14 +58,6 @@ Masaüstünü simüle ettiğimiz testte YouTube için yedi, Paint için üç aç
 3. Konuşmak için dört noktaya tıklayın. Yazmak için <kbd>Shift</kbd> tuşunu basılı tutarak tıklayın. İlk açılışta Rehber Modu etkindir.
 
 **Görevi durdurmak için** Windows’ta <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>X</kbd>, Mac’te <kbd>⌘</kbd> + <kbd>Shift</kbd> + <kbd>X</kbd> tuşlarına basın.
-
-## Deneyebileceğiniz iki komut
-
-**“Paint’te 10.10’u gösteren rakamlı bir saat çiz.”** Windows’ta boş bir tuval açın, kalemi seçin ve Otonom Mod’a geçin. Onay vermeden önce çizim alanını kontrol edin. OpenDive, çizgilerin konumunu bilgisayarınızda hesaplar. Geçici resim dosyası oluşturmaz.
-
-**“Şu anki altyazıyı Türkçeye çevir.”** Chrome veya Edge’de yabancı dilde altyazısı olan bir YouTube Short’u açıp [eklentiyle paylaşın](extension/README.md). Eklenti en fazla iki dakika boyunca bağlantıyı, başlığı, oynatma süresini ve görünen altyazıyı OpenDive’a iletir. Ses kaydetmez. Sekme değiştirdiğinizde paylaşım biter.
-
-Her iki özellik de deneme aşamasında. [0.5.0 sürüm notlarını okuyun](docs/release.md).
 
 <details>
 <summary><strong>Kısayollar ve izinler</strong></summary>

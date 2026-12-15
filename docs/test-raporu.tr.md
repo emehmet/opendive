@@ -1,6 +1,6 @@
-# OpenDive 0.5.0 · Yayın öncesi test raporu
+# OpenDive 0.5.0 · Test raporu
 
-Bu kayıt, 0.4.0 incelemesinin ardından hazırlanan geliştirme sürümünü kapsıyor. Test ortamı Linux, Chromium ve sanal ekranda WebKit kullanan Tauri. Kişisel YouTube hesabı ve ücretli model anahtarı kullanılmadı.
+Linux üzerinde Chromium ve sanal ekranda WebKit kullanan Tauri ile çalıştık. [Sürüm iş akışında](https://github.com/hasanyahsitr/opendive/actions/runs/49643351752) Windows ve macOS birim testleri ve paketleme adımları da geçti. Kişisel YouTube hesabı ve ücretli model anahtarı kullanılmadı.
 
 ## Doğrulanan davranışlar
 
@@ -16,6 +16,16 @@ Bu kayıt, 0.4.0 incelemesinin ardından hazırlanan geliştirme sürümünü ka
 | Yerel model | Ollama uyumlu deneme sunucusu biçim seçeneğini reddetti. İkinci istekte seçenek kaldırıldı, görüntü ve metin korundu, yanıt ayrıştırıldı. |
 
 **Sonuç** — 80 Rust birim testi, bir yerel HTTP entegrasyon testi ve iki Node.js testi geçti. TypeScript kontrolü, Vite derlemesi, Rust derleme ve biçim kontrolleri, uyarıları hata sayan Clippy ve Chromium arayüz senaryoları geçti.
+
+## Masaüstünde süre ölçümleri
+
+[Windows testinde](https://github.com/hasanyahsitr/opendive/actions/runs/49645490109) Not Defteri ilk açılışta 144,8 ms içinde öne geldi. Bu tek ölçüm, ilk açılış için performans tahmini vermeye yetmez. Ardından aynı pencereyi 20 kez küçültüp geri çağırdık. Her seferinde pencere kimliğini ve odağı doğruladık. Ortanca süre 12,8 ms, en yavaş ikinci ölçüm 13,6 ms oldu.
+
+Beş Windows sistem sorgusunun her biri için bir ısınma turu ve 20 ölçüm yaptık. Toplam 105 çağrı, doğrulamalarla birlikte 72,6 saniye sürdü. Klasör listeleme, işlem sıralama, kurulu programlar ve sistem bilgileri sorgularına PowerShell’in başlama süresi dahil. Metin okuma testi önbellekteki 2 KiB boyutunda bir dosyayla yapıldı.
+
+Ayrı bir Linux sanal masaüstünde gerçek fare ve klavye olaylarını kullanan deneme uygulamasında her işlem ve hız ayarı için 20 tekrar yaptık. Uygulama 80 sonucun tamamını doğruladı. Test, hazırlık ve ısınma dahil 23,15 saniye sürdü. Formu doldurup gönderme süresinin ortanca değeri Normal ayarda 628,8 ms, Ultra’da 225,5 ms oldu. Tıklama süreleri sırasıyla 150,4 ms ve 61,2 ms idi.
+
+Bu ölçümler ses tanımayı, model yanıtını veya kullanıcı onayını kapsamıyor. Skydive ile karşılaştırmalı bir test yapılmadı. [Windows verileri](benchmarks/windows.csv) · [Form verileri](benchmarks/form.csv) · [Ölçüm yöntemi](benchmarks/README.md)
 
 ## Gerçek cihazda kalan kabul testleri
 
