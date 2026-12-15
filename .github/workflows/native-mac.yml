@@ -34,7 +34,8 @@ jobs:
         if: success() || failure()
         run: |
           set -o pipefail
-          app/scripts/test.sh 2>&1 | tee "$RUNNER_TEMP/swift.log" || {
+          # AppKit and the drawing queue share the main actor on the runner.
+          app/scripts/test.sh --no-parallel 2>&1 | tee "$RUNNER_TEMP/swift.log" || {
             echo "::error::$(grep -E 'error:|failed|recorded an issue' "$RUNNER_TEMP/swift.log" | head -c 2400 | tr '\n' ' ')"
             exit 1
           }
