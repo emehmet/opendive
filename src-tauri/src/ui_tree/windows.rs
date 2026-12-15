@@ -9,11 +9,11 @@ use crate::coords::{rect_to_normalized, MonitorBounds};
 use crate::platform_win;
 use crate::ui_tree::{point_in_bounds, redact_sensitive_text, UiElementSummary, UiTreeSnapshot};
 
-const MAX_NODES_VISITED: usize = 220;
-const MAX_COLLECTED: usize = 60;
+const MAX_NODES_VISITED: usize = 160;
+const MAX_COLLECTED: usize = 48;
 const MAX_DEPTH: usize = 4;
-const LOOP_DEADLINE_MS: u64 = 380;
-const HARD_TIMEOUT_MS: u64 = 400;
+const LOOP_DEADLINE_MS: u64 = 180;
+const HARD_TIMEOUT_MS: u64 = 210;
 
 fn is_interactive_control(ct: ControlType) -> Option<&'static str> {
     match ct {

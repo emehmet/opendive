@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Check, Copy, KeyRound, ShieldCheck, Trash2 } from "lucide-react";
+import { Check, Copy, KeyRound, RotateCcw, ShieldCheck, Trash2 } from "lucide-react";
 import { invokeCmd, isTauriRuntime, useTauriEvent } from "../hooks/useTauriEvents";
 import { getCopy } from "../i18n";
 import type {
   AgentMode,
   BridgeStatus,
   CaptureFormat,
+  ModelSpeed,
   MouseSpeed,
   ProviderKind,
   PublicSettings,
@@ -27,6 +28,8 @@ const DEFAULT_SETTINGS: PublicSettings = {
   openai_base_url: "https://api.openai.com/v1",
   mode: "autonomous",
   mouse_speed: "normal",
+  model_speed: "balanced",
+  custom_instructions: "",
   voice_engine: "auto",
   capture_format: "jpeg",
   language: "tr",
@@ -80,6 +83,7 @@ export function SettingsWindow() {
   const [keyBusy, setKeyBusy] = useState(false);
   const [keyError, setKeyError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [memoryReset, setMemoryReset] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
@@ -102,6 +106,7 @@ export function SettingsWindow() {
       ...prev,
       mode: updated.mode,
       mouse_speed: updated.mouse_speed,
+      model_speed: updated.model_speed,
       voice_reply_enabled: updated.voice_reply_enabled,
       hands_free_steering: updated.hands_free_steering,
       confirm_sensitive_actions: updated.confirm_sensitive_actions,
@@ -179,6 +184,13 @@ export function SettingsWindow() {
     setTimeout(() => setCopied(false), 1800);
   };
 
+  const handleResetMemory = async () => {
+    if (!isTauriRuntime()) return;
+    await invokeCmd("clear_session").catch(() => {});
+    setMemoryReset(true);
+    setTimeout(() => setMemoryReset(false), 2000);
+  };
+
   const handleSave = async () => {
     setSaving(true);
     setSaveError(null);
@@ -190,6 +202,8 @@ export function SettingsWindow() {
         openai_base_url: draft.openai_base_url,
         mode: draft.mode,
         mouse_speed: draft.mouse_speed,
+        model_speed: draft.model_speed,
+        custom_instructions: draft.custom_instructions,
         voice_engine: draft.voice_engine,
         capture_format: draft.capture_format,
         language: draft.language,
@@ -479,8 +493,8 @@ export function SettingsWindow() {
           </div>
         )}
 
-        {/* Voice, Speed, Format */}
-        <div className="grid grid-cols-3 gap-2.5">
+        {/* Voice, Model Speed, Mouse Speed, Capture Format */}
+        <div className="grid grid-cols-2 gap-2.5">
           <div className="space-y-1">
             <label className="text-[10px] text-white/55">{t.voiceEngine}</label>
             <select
@@ -501,6 +515,23 @@ export function SettingsWindow() {
           </div>
 
           <div className="space-y-1">
+            <label className="text-[10px] text-white/55">{t.modelSpeed}</label>
+            <select
+              value={draft.model_speed}
+              onChange={(e) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  model_speed: e.target.value as ModelSpeed,
+                }))
+              }
+              className="w-full rounded-xl border border-white/[0.1] bg-[#1e1e22] px-2.5 py-1.5 text-xs text-white"
+            >
+              <option value="balanced">{t.modelSpeedBalanced}</option>
+              <option value="fastest">{t.modelSpeedFastest}</option>
+            </select>
+          </div>
+
+          <div className="space-y-1">
             <label className="text-[10px] text-white/55">{t.speed}</label>
             <select
               value={draft.mouse_speed}
@@ -514,6 +545,7 @@ export function SettingsWindow() {
             >
               <option value="slow">{t.speedSlow}</option>
               <option value="normal">{t.speedNormal}</option>
+              <option value="fast">{t.speedFast}</option>
               <option value="ultra">{t.speedUltra}</option>
             </select>
           </div>
@@ -536,6 +568,26 @@ export function SettingsWindow() {
               <option value="webp">WebP</option>
             </select>
           </div>
+        </div>
+
+        {/* Skydive Custom Instructions */}
+        <div className="space-y-1.5">
+          <label className="text-[11px] font-medium text-white/60">
+            {t.customInstructions}
+          </label>
+          <textarea
+            rows={2}
+            maxLength={1500}
+            value={draft.custom_instructions}
+            onChange={(e) =>
+              setDraft((prev) => ({
+                ...prev,
+                custom_instructions: e.target.value,
+              }))
+            }
+            placeholder={t.customInstructionsPlaceholder}
+            className="w-full rounded-xl border border-white/[0.1] bg-black/35 px-3 py-2 text-xs text-white placeholder:text-white/30 focus:outline-none focus:border-white/30 resize-none"
+          />
         </div>
 
         {/* Overlay Appearance */}
@@ -642,22 +694,41 @@ export function SettingsWindow() {
       </div>
 
       {/* Footer Actions */}
-      <div className="border-t border-white/[0.08] bg-[#121215] px-5 py-3 flex justify-end gap-2">
+      <div className="border-t border-white/[0.08] bg-[#121215] px-5 py-3 flex items-center justify-between gap-2">
         <button
           type="button"
-          onClick={() => void hideWindow()}
-          className="px-3.5 py-1.5 rounded-full border border-white/[0.12] text-xs text-white/75 hover:bg-white/[0.06] transition"
+          onClick={() => void handleResetMemory()}
+          className="flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-white/[0.1] bg-white/[0.03] text-xs text-white/75 hover:text-white hover:bg-white/[0.08] transition"
         >
-          {t.close}
+          {memoryReset ? (
+            <>
+              <Check className="w-3.5 h-3.5 text-emerald-400" />
+              <span className="text-emerald-300">{t.memoryResetDone}</span>
+            </>
+          ) : (
+            <>
+              <RotateCcw className="w-3.5 h-3.5 text-white/65" />
+              <span>{t.resetMemory}</span>
+            </>
+          )}
         </button>
-        <button
-          type="button"
-          disabled={saving}
-          onClick={() => void handleSave()}
-          className="px-5 py-1.5 rounded-full bg-white text-[#111113] text-xs font-semibold hover:bg-white/90 transition disabled:opacity-50"
-        >
-          {t.save}
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void hideWindow()}
+            className="px-3.5 py-1.5 rounded-full border border-white/[0.12] text-xs text-white/75 hover:bg-white/[0.06] transition"
+          >
+            {t.close}
+          </button>
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => void handleSave()}
+            className="px-5 py-1.5 rounded-full bg-white text-[#111113] text-xs font-semibold hover:bg-white/90 transition disabled:opacity-50"
+          >
+            {t.save}
+          </button>
+        </div>
       </div>
     </div>
   );

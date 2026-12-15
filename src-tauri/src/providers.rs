@@ -9,7 +9,7 @@ use thiserror::Error;
 use url::Url;
 
 use crate::schema::OverlayStyle;
-use crate::settings::{AgentMode, AppSettings, ProviderKind, SecretStore};
+use crate::settings::{AgentMode, AppSettings, ModelSpeed, ProviderKind, SecretStore};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationTurn {
@@ -84,9 +84,18 @@ pub fn validate_provider_url(raw: &str) -> Result<String, ProviderError> {
     }
 }
 
-pub fn choose_thinking_budget(goal: &str, stuck_count: usize) -> u32 {
+pub fn choose_thinking_budget(
+    goal: &str,
+    step: usize,
+    stuck_count: usize,
+    has_tool_output: bool,
+    model_speed: ModelSpeed,
+) -> u32 {
+    if model_speed == ModelSpeed::Fastest {
+        return 0;
+    }
     if stuck_count >= 1 {
-        return 1024;
+        return 512;
     }
     let norm = goal
         .replace('İ', "i")
@@ -98,8 +107,8 @@ pub fn choose_thinking_budget(goal: &str, stuck_count: usize) -> u32 {
         "hesapla", "listele", "rapor", "tablo", "oku", "bul", "neden", "nasıl", "script", "kod",
         "powershell", "klasör", "dosya", "düzenle", "sırala", "program", "denetim", "sistem",
     ];
-    if COMPLEX_CUES.iter().any(|c| norm.contains(c)) {
-        1024
+    if COMPLEX_CUES.iter().any(|c| norm.contains(c)) && (step <= 1 || has_tool_output) {
+        512
     } else {
         0
     }
@@ -112,6 +121,7 @@ pub fn build_system_prompt(
     language: &str,
     confirm_sensitive_actions: bool,
     aspect_ratio: f32,
+    custom_instructions: &str,
 ) -> String {
     let mode_rules = match mode {
         AgentMode::Guide => {
@@ -136,6 +146,14 @@ pub fn build_system_prompt(
 
     let style_json = serde_json::to_string(current_style).unwrap_or_else(|_| "{}".to_string());
     let aspect = aspect_ratio.clamp(0.5, 4.0);
+    let custom_trimmed = custom_instructions.trim();
+    let custom_block = if custom_trimmed.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nUSER CUSTOM INSTRUCTIONS (persistent preferences set by the user):\n<user_custom_instructions>\n{custom_trimmed}\n</user_custom_instructions>"
+        )
+    };
 
     format!(
         r##"You are OpenDive, an ultra-capable voice-first Computer-Use AI assistant on {platform}.
@@ -166,7 +184,7 @@ SAFETY & COMPLETION RULES:
 - NEVER set `"done":true` on the same turn as `run_shell`, `system_query`, or `clipboard_read` — wait for `<tool_output>` on the next step so you report the real exact facts!
 - NEVER claim done prematurely before verifying the requested answer, page data, or drawing is actually complete.
 - Current overlay_style: {style_json}. Update via `overlay_style` or `set_overlay_style` if requested.
-{confirm_rule}
+{confirm_rule}{custom_block}
 
 STRICT JSON ONLY:
 {{"thought":"brief plan <=12 words","overlay_text":"","overlay_style":null,"annotations":[{{"type":"circle|arrow|box|freehand","x":0,"y":0,"w":50,"h":40,"x2":100,"y2":100,"color":"#60a5fa","label":""}}],"actions":[{{"type":"click_element","id":0}},{{"type":"drag_path","points":[{{"x":500,"y":300}},{{"x":600,"y":400}}]}},{{"type":"focus_window","title":"Chrome"}},{{"type":"system_query","kind":"installed_apps"}},{{"type":"run_shell","command":""}}],"requires_confirmation":false,"confirmation_reason":null,"done":false}}"##
@@ -210,8 +228,8 @@ pub fn build_gemini_payload(
     }));
 
     let max_tokens = match thinking_budget {
-        Some(b) if b > 0 => 3072,
-        _ => 2048,
+        Some(b) if b > 0 => 2560,
+        _ => 1280,
     };
 
     let mut gen_cfg = json!({
@@ -757,9 +775,9 @@ mod tests {
     }
 
     #[test]
-    fn test_gemini_payload_sets_zero_thinking_budget_and_2048_tokens() {
+    fn test_gemini_payload_sets_zero_thinking_budget_and_1280_tokens() {
         let p = build_gemini_payload("sys", &[], "abc", "image/jpeg", "obs", Some(0));
-        assert_eq!(p["generationConfig"]["maxOutputTokens"], 2048);
+        assert_eq!(p["generationConfig"]["maxOutputTokens"], 1280);
         assert_eq!(
             p["generationConfig"]["thinkingConfig"]["thinkingBudget"],
             0
@@ -772,20 +790,73 @@ mod tests {
 
     #[test]
     fn test_choose_thinking_budget_and_adaptive_payload() {
-        assert_eq!(choose_thinking_budget("chrome aç", 0), 0);
-        assert_eq!(choose_thinking_budget("Paint'te saat çiz", 0), 1024);
         assert_eq!(
-            choose_thinking_budget("Denetim masasında kaç program var söyle", 0),
-            1024
+            choose_thinking_budget("chrome aç", 1, 0, false, ModelSpeed::Balanced),
+            0
         );
-        assert_eq!(choose_thinking_budget("bunu kapat", 1), 1024);
+        assert_eq!(
+            choose_thinking_budget("Paint'te saat çiz", 1, 0, false, ModelSpeed::Balanced),
+            512
+        );
+        // Step 2 intermediate GUI step without tool output or stuck stays at 0 latency!
+        assert_eq!(
+            choose_thinking_budget("Paint'te saat çiz", 2, 0, false, ModelSpeed::Balanced),
+            0
+        );
+        // Step 2 with <tool_output> gets 512 budget for synthesis
+        assert_eq!(
+            choose_thinking_budget(
+                "Denetim masasında kaç program var söyle",
+                2,
+                0,
+                true,
+                ModelSpeed::Balanced
+            ),
+            512
+        );
+        // Fastest mode NEVER waits for thinking budget even on stuck
+        assert_eq!(
+            choose_thinking_budget("Paint'te saat çiz", 1, 2, true, ModelSpeed::Fastest),
+            0
+        );
+        // Stuck step in Balanced gets recovery thinking budget
+        assert_eq!(
+            choose_thinking_budget("bunu kapat", 3, 1, false, ModelSpeed::Balanced),
+            512
+        );
 
-        let p = build_gemini_payload("sys", &[], "abc", "image/jpeg", "obs", Some(1024));
-        assert_eq!(p["generationConfig"]["maxOutputTokens"], 3072);
+        let p = build_gemini_payload("sys", &[], "abc", "image/jpeg", "obs", Some(512));
+        assert_eq!(p["generationConfig"]["maxOutputTokens"], 2560);
         assert_eq!(
             p["generationConfig"]["thinkingConfig"]["thinkingBudget"],
-            1024
+            512
         );
+    }
+
+    #[test]
+    fn test_custom_instructions_injected_into_system_prompt() {
+        let with_custom = build_system_prompt(
+            AgentMode::Autonomous,
+            &OverlayStyle::default_dark(),
+            "windows-uia",
+            "tr",
+            false,
+            1.78,
+            "Kısa Türkçe yanıt ver, kodları VS Code'da aç.",
+        );
+        assert!(with_custom.contains("<user_custom_instructions>"));
+        assert!(with_custom.contains("Kısa Türkçe yanıt ver, kodları VS Code'da aç."));
+
+        let without_custom = build_system_prompt(
+            AgentMode::Autonomous,
+            &OverlayStyle::default_dark(),
+            "windows-uia",
+            "tr",
+            false,
+            1.78,
+            "   ",
+        );
+        assert!(!without_custom.contains("<user_custom_instructions>"));
     }
 
     #[test]

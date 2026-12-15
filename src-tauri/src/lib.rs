@@ -32,14 +32,16 @@ use crate::coords::MouseSpeed;
 use crate::providers::validate_provider_url;
 use crate::schema::{Annotation, AnnotationType, OverlayStyle};
 use crate::settings::{
-    fallback_settings_path, load_settings, save_settings, AgentMode, AppSettings, OsKeyringStore,
-    OverlayPublicSettings, ProviderKind, PublicSettings, PublicSettingsPatch, SecretStore,
+    fallback_settings_path, load_settings, save_settings, AgentMode, AppSettings, ModelSpeed,
+    OsKeyringStore, OverlayPublicSettings, ProviderKind, PublicSettings, PublicSettingsPatch,
+    SecretStore,
 };
 use crate::ws_bridge::{start_ws_bridge, BridgeStatus, WsBridge, DEFAULT_BRIDGE_PORT};
 
 pub struct TrayControls {
     pub guide_item: CheckMenuItem<tauri::Wry>,
     pub auto_item: CheckMenuItem<tauri::Wry>,
+    pub fast_model_item: CheckMenuItem<tauri::Wry>,
     pub tts_item: CheckMenuItem<tauri::Wry>,
     pub barge_item: CheckMenuItem<tauri::Wry>,
     pub confirm_item: CheckMenuItem<tauri::Wry>,
@@ -68,6 +70,7 @@ fn require_window(window: &WebviewWindow, allowed: &[&str]) -> Result<(), String
 fn sync_tray_checks(
     tray: &TrayControls,
     mode: AgentMode,
+    model_speed: ModelSpeed,
     voice_reply_enabled: bool,
     hands_free_steering: bool,
     confirm_sensitive_actions: bool,
@@ -75,6 +78,9 @@ fn sync_tray_checks(
     let is_guide = mode == AgentMode::Guide;
     let _ = tray.guide_item.set_checked(is_guide);
     let _ = tray.auto_item.set_checked(!is_guide);
+    let _ = tray
+        .fast_model_item
+        .set_checked(model_speed == ModelSpeed::Fastest);
     let _ = tray.tts_item.set_checked(voice_reply_enabled);
     let _ = tray.barge_item.set_checked(hands_free_steering);
     let _ = tray.confirm_item.set_checked(confirm_sensitive_actions);
@@ -113,7 +119,7 @@ async fn save_settings_cmd(
     let prev_mode = state.settings.read().await.mode;
     let new_mode = settings.mode;
 
-    let (pub_dto, overlay_pub, style, voice_reply, hands_free, confirm_actions) = {
+    let (pub_dto, overlay_pub, style, model_speed, voice_reply, hands_free, confirm_actions) = {
         let mut guard = state.settings.write().await;
         settings.apply_into(&mut guard);
         save_settings(&state.settings_path, &guard)?;
@@ -121,6 +127,7 @@ async fn save_settings_cmd(
             guard.to_public(state.secrets.as_ref()),
             guard.to_overlay_public(),
             guard.overlay_style.clone(),
+            guard.model_speed,
             guard.voice_reply_enabled,
             guard.hands_free_steering,
             guard.confirm_sensitive_actions,
@@ -139,6 +146,7 @@ async fn save_settings_cmd(
     sync_tray_checks(
         &state.tray,
         new_mode,
+        model_speed,
         voice_reply,
         hands_free,
         confirm_actions,
@@ -265,13 +273,14 @@ async fn apply_mode_change(
     state: &AppState,
     mode: AgentMode,
 ) -> Result<PublicSettings, String> {
-    let (pub_dto, overlay_pub, voice_reply, hands_free, confirm_actions) = {
+    let (pub_dto, overlay_pub, model_speed, voice_reply, hands_free, confirm_actions) = {
         let mut guard = state.settings.write().await;
         guard.mode = mode;
         save_settings(&state.settings_path, &guard)?;
         (
             guard.to_public(state.secrets.as_ref()),
             guard.to_overlay_public(),
+            guard.model_speed,
             guard.voice_reply_enabled,
             guard.hands_free_steering,
             guard.confirm_sensitive_actions,
@@ -289,6 +298,7 @@ async fn apply_mode_change(
     sync_tray_checks(
         &state.tray,
         mode,
+        model_speed,
         voice_reply,
         hands_free,
         confirm_actions,
@@ -437,20 +447,30 @@ async fn get_agent_snapshot(
 #[tauri::command]
 fn resize_command_bar(window: WebviewWindow, width: f64, height: f64) -> Result<(), String> {
     require_window(&window, &["command-bar"])?;
-    let clamped_w = width.clamp(100.0, 460.0);
-    let clamped_h = height.clamp(100.0, 360.0);
+    let clamped_w = width.clamp(120.0, 460.0);
+    let clamped_h = height.clamp(120.0, 360.0);
     let scale = window.scale_factor().unwrap_or(1.0).max(1.0);
     let prev_pos = window.outer_position().ok();
     let prev_size = window.outer_size().ok();
+    let new_w_px = (clamped_w * scale).round() as i32;
+    let new_h_px = (clamped_h * scale).round() as i32;
+
+    if let (Some(pos), Some(sz)) = (prev_pos, prev_size) {
+        let center_x = pos.x + (sz.width as i32 / 2);
+        let next_x = center_x - (new_w_px / 2);
+        if platform_win::set_window_bounds_atomic(&window, next_x, pos.y, new_w_px, new_h_px) {
+            return Ok(());
+        }
+        window
+            .set_size(LogicalSize::new(clamped_w, clamped_h))
+            .map_err(|e| e.to_string())?;
+        let _ = window.set_position(PhysicalPosition::new(next_x, pos.y));
+        return Ok(());
+    }
+
     window
         .set_size(LogicalSize::new(clamped_w, clamped_h))
         .map_err(|e| e.to_string())?;
-    if let (Some(pos), Some(sz)) = (prev_pos, prev_size) {
-        let new_w_px = (clamped_w * scale).round() as i32;
-        let center_x = pos.x + (sz.width as i32 / 2);
-        let next_x = center_x - (new_w_px / 2);
-        let _ = window.set_position(PhysicalPosition::new(next_x, pos.y));
-    }
     Ok(())
 }
 
@@ -518,7 +538,7 @@ fn position_windows_on_startup(app: &AppHandle) -> bool {
             let pos = mon.position();
             let size = mon.size();
             let scale = mon.scale_factor().max(1.0);
-            let orb_w_px = (120.0 * scale).round() as i32;
+            let orb_w_px = (136.0 * scale).round() as i32;
             let top_margin = (10.0 * scale).round() as i32;
             let x = pos.x + ((size.width as i32 - orb_w_px) / 2);
             let y = pos.y + top_margin;
@@ -570,6 +590,7 @@ pub fn run() {
             let initial_settings = load_settings(&settings_path, secrets.as_ref());
             let initial_mode = initial_settings.mode;
             let initial_autonomous = initial_mode == AgentMode::Autonomous;
+            let initial_model_speed = initial_settings.model_speed;
             let initial_tts = initial_settings.voice_reply_enabled;
             let initial_barge = initial_settings.hands_free_steering;
             let initial_confirm = initial_settings.confirm_sensitive_actions;
@@ -627,6 +648,14 @@ pub fn run() {
                 initial_mode == AgentMode::Guide,
                 None::<&str>,
             )?;
+            let fast_model_item = CheckMenuItem::with_id(
+                app,
+                "tray_fast_model",
+                "Hız: En Hızlı (Sıfır Bekleme)",
+                true,
+                initial_model_speed == ModelSpeed::Fastest,
+                None::<&str>,
+            )?;
             let tts_item = CheckMenuItem::with_id(
                 app,
                 "tray_tts",
@@ -651,6 +680,13 @@ pub fn run() {
                 initial_confirm,
                 None::<&str>,
             )?;
+            let clear_memory_item = MenuItem::with_id(
+                app,
+                "tray_clear_memory",
+                "Belleği Sıfırla",
+                true,
+                None::<&str>,
+            )?;
             let sep2 = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "tray_quit", "Çıkış", true, None::<&str>)?;
 
@@ -663,9 +699,11 @@ pub fn run() {
                     &sep1,
                     &auto_item,
                     &guide_item,
+                    &fast_model_item,
                     &tts_item,
                     &barge_item,
                     &confirm_item,
+                    &clear_memory_item,
                     &sep2,
                     &quit_item,
                 ],
@@ -692,14 +730,29 @@ pub fn run() {
                                 let _ = apply_mode_change(&handle, &state, target_mode).await;
                             });
                         }
-                        "tray_tts" | "tray_barge" | "tray_confirm" => {
+                        "tray_fast_model" | "tray_tts" | "tray_barge" | "tray_confirm" => {
                             let kind = id.to_string();
                             let handle = app_handle.clone();
                             tauri::async_runtime::spawn(async move {
                                 let state = handle.state::<AppState>();
-                                let (pub_dto, mode, voice_reply, hands_free, confirm_actions) = {
+                                let (
+                                    pub_dto,
+                                    mode,
+                                    model_speed,
+                                    voice_reply,
+                                    hands_free,
+                                    confirm_actions,
+                                ) = {
                                     let mut guard = state.settings.write().await;
                                     match kind.as_str() {
+                                        "tray_fast_model" => {
+                                            guard.model_speed =
+                                                if guard.model_speed == ModelSpeed::Fastest {
+                                                    ModelSpeed::Balanced
+                                                } else {
+                                                    ModelSpeed::Fastest
+                                                };
+                                        }
                                         "tray_tts" => {
                                             guard.voice_reply_enabled = !guard.voice_reply_enabled;
                                         }
@@ -715,6 +768,7 @@ pub fn run() {
                                     (
                                         guard.to_public(state.secrets.as_ref()),
                                         guard.mode,
+                                        guard.model_speed,
                                         guard.voice_reply_enabled,
                                         guard.hands_free_steering,
                                         guard.confirm_sensitive_actions,
@@ -723,12 +777,43 @@ pub fn run() {
                                 sync_tray_checks(
                                     &state.tray,
                                     mode,
+                                    model_speed,
                                     voice_reply,
                                     hands_free,
                                     confirm_actions,
                                 );
                                 let _ = handle.emit_to("command-bar", "settings:updated", pub_dto.clone());
                                 let _ = handle.emit_to("settings", "settings:updated", pub_dto);
+                            });
+                        }
+                        "tray_clear_memory" => {
+                            let handle = app_handle.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let state = handle.state::<AppState>();
+                                state.runtime.clear_history().await;
+                                let _ = handle.emit("overlay:clear", ());
+                                let is_tr = state
+                                    .settings
+                                    .read()
+                                    .await
+                                    .language
+                                    .eq_ignore_ascii_case("tr");
+                                let _ = handle.emit_to(
+                                    "command-bar",
+                                    "agent:reply",
+                                    crate::agent::AgentReplyEvent {
+                                        text: if is_tr {
+                                            "Bellek sıfırlandı.".to_string()
+                                        } else {
+                                            "Memory cleared.".to_string()
+                                        },
+                                        speak: false,
+                                        timestamp_ms: std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_millis() as u64)
+                                            .unwrap_or(0),
+                                    },
+                                );
                             });
                         }
                         "tray_quit" => {
@@ -767,6 +852,7 @@ pub fn run() {
                 tray: TrayControls {
                     guide_item,
                     auto_item,
+                    fast_model_item,
                     tts_item,
                     barge_item,
                     confirm_item,

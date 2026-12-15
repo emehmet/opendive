@@ -58,6 +58,14 @@ pub enum VoiceEngine {
     Gemini,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelSpeed {
+    Fastest,
+    #[default]
+    Balanced,
+}
+
 pub trait SecretStore: Send + Sync {
     fn get_key(&self, provider: ProviderKind) -> Result<Option<String>, String>;
     fn set_key(&self, provider: ProviderKind, value: &str) -> Result<(), String>;
@@ -160,6 +168,10 @@ pub struct AppSettings {
     pub openai_base_url: String,
     pub mode: AgentMode,
     pub mouse_speed: MouseSpeed,
+    #[serde(default)]
+    pub model_speed: ModelSpeed,
+    #[serde(default)]
+    pub custom_instructions: String,
     pub voice_engine: VoiceEngine,
     pub capture_format: CaptureFormat,
     pub language: String,
@@ -192,6 +204,8 @@ impl Default for AppSettings {
             openai_base_url: "https://api.openai.com/v1".to_string(),
             mode: AgentMode::Autonomous,
             mouse_speed: MouseSpeed::Normal,
+            model_speed: ModelSpeed::Balanced,
+            custom_instructions: String::new(),
             voice_engine: VoiceEngine::Auto,
             capture_format: CaptureFormat::Jpeg,
             language: "tr".to_string(),
@@ -242,6 +256,8 @@ impl AppSettings {
             openai_base_url: self.openai_base_url.clone(),
             mode: self.mode,
             mouse_speed: self.mouse_speed,
+            model_speed: self.model_speed,
+            custom_instructions: self.custom_instructions.clone(),
             voice_engine: self.voice_engine,
             capture_format: self.capture_format,
             language: self.language.clone(),
@@ -273,6 +289,8 @@ pub struct PublicSettings {
     pub openai_base_url: String,
     pub mode: AgentMode,
     pub mouse_speed: MouseSpeed,
+    pub model_speed: ModelSpeed,
+    pub custom_instructions: String,
     pub voice_engine: VoiceEngine,
     pub capture_format: CaptureFormat,
     pub language: String,
@@ -299,6 +317,10 @@ pub struct PublicSettingsPatch {
     pub openai_base_url: String,
     pub mode: AgentMode,
     pub mouse_speed: MouseSpeed,
+    #[serde(default)]
+    pub model_speed: ModelSpeed,
+    #[serde(default)]
+    pub custom_instructions: String,
     pub voice_engine: VoiceEngine,
     pub capture_format: CaptureFormat,
     pub language: String,
@@ -321,6 +343,13 @@ impl PublicSettingsPatch {
         target.openai_base_url = self.openai_base_url;
         target.mode = self.mode;
         target.mouse_speed = self.mouse_speed;
+        target.model_speed = self.model_speed;
+        target.custom_instructions = self
+            .custom_instructions
+            .trim()
+            .chars()
+            .take(1500)
+            .collect();
         target.voice_engine = self.voice_engine;
         target.capture_format = self.capture_format;
         target.language = self.language;
@@ -484,6 +513,44 @@ mod tests {
         let reloaded = load_settings(&file, &store);
         assert_eq!(reloaded.schema_version, 2);
         assert_eq!(reloaded.mode, AgentMode::Autonomous);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_model_speed_and_custom_instructions_roundtrip() {
+        let store = MemorySecretStore::default();
+        let dir = std::env::temp_dir().join("opendive_test_skydive_settings");
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join("settings.json");
+        fs::write(&file, r#"{"active_provider":"gemini"}"#).unwrap();
+
+        let mut loaded = load_settings(&file, &store);
+        assert_eq!(loaded.model_speed, ModelSpeed::Balanced);
+        assert!(loaded.custom_instructions.is_empty());
+
+        let long_instructions = "  ".to_string() + &"a".repeat(1700) + "  ";
+        let patch = PublicSettingsPatch {
+            active_provider: ProviderKind::Gemini,
+            models: loaded.models.clone(),
+            ollama_base_url: loaded.ollama_base_url.clone(),
+            openai_base_url: loaded.openai_base_url.clone(),
+            mode: loaded.mode,
+            mouse_speed: MouseSpeed::Fast,
+            model_speed: ModelSpeed::Fastest,
+            custom_instructions: long_instructions,
+            voice_engine: loaded.voice_engine,
+            capture_format: loaded.capture_format,
+            language: loaded.language.clone(),
+            overlay_style: loaded.overlay_style.clone(),
+            max_steps: loaded.max_steps,
+            confirm_sensitive_actions: loaded.confirm_sensitive_actions,
+            voice_reply_enabled: loaded.voice_reply_enabled,
+            hands_free_steering: loaded.hands_free_steering,
+        };
+        patch.apply_into(&mut loaded);
+        assert_eq!(loaded.model_speed, ModelSpeed::Fastest);
+        assert_eq!(loaded.mouse_speed, MouseSpeed::Fast);
+        assert_eq!(loaded.custom_instructions.chars().count(), 1500);
         let _ = fs::remove_dir_all(&dir);
     }
 }

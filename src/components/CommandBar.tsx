@@ -29,6 +29,8 @@ const DEFAULT_SETTINGS: PublicSettings = {
   openai_base_url: "https://api.openai.com/v1",
   mode: "autonomous",
   mouse_speed: "normal",
+  model_speed: "balanced",
+  custom_instructions: "",
   voice_engine: "auto",
   capture_format: "jpeg",
   language: "tr",
@@ -48,6 +50,47 @@ const DEFAULT_SETTINGS: PublicSettings = {
   hands_free_steering: true,
 };
 
+function buildWaveRingPath(
+  cx: number,
+  cy: number,
+  baseR: number,
+  bands: [number, number, number, number],
+  audioLevel: number,
+  phase: number,
+  amplitudeScale: number
+): string {
+  const n = 24;
+  const pts: [number, number][] = [];
+  const activeEnergy = 0.22 + audioLevel * 1.05;
+  for (let i = 0; i < n; i++) {
+    const theta = (i / n) * Math.PI * 2;
+    const bA = bands[i % 4];
+    const bB = bands[(i + 1) % 4];
+    const bandBlend = bA * 0.65 + bB * 0.35;
+    const wave =
+      Math.sin(theta * 3 + phase) * 0.55 + Math.cos(theta * 2 - phase) * 0.45;
+    const radius =
+      baseR +
+      activeEnergy * amplitudeScale * (0.35 + bandBlend * 1.15) * (0.65 + 0.35 * wave);
+    pts.push([cx + Math.cos(theta) * radius, cy + Math.sin(theta) * radius]);
+  }
+  let d = "";
+  for (let i = 0; i < n; i++) {
+    const curr = pts[i];
+    const next = pts[(i + 1) % n];
+    const midX = (curr[0] + next[0]) / 2;
+    const midY = (curr[1] + next[1]) / 2;
+    if (i === 0) {
+      const prev = pts[n - 1];
+      const startX = (prev[0] + curr[0]) / 2;
+      const startY = (prev[1] + curr[1]) / 2;
+      d += `M ${startX.toFixed(1)} ${startY.toFixed(1)} `;
+    }
+    d += `Q ${curr[0].toFixed(1)} ${curr[1].toFixed(1)} ${midX.toFixed(1)} ${midY.toFixed(1)} `;
+  }
+  return `${d}Z`;
+}
+
 export function CommandBar() {
   const [settings, setSettings] = useState<PublicSettings>(DEFAULT_SETTINGS);
   const [status, setStatus] = useState<AgentStatus>("idle");
@@ -65,6 +108,7 @@ export function CommandBar() {
   const confirmationRef = useRef<ConfirmationRequestEvent | null>(null);
   confirmationRef.current = confirmation;
   const lastEscRef = useRef<number>(0);
+  const shrinkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dragRef = useRef<{ x: number; y: number; dragged: boolean } | null>(
     null
   );
@@ -166,22 +210,35 @@ export function CommandBar() {
 
   const isLongReply = Boolean(replyText && replyText.length > 90 && !active);
 
-  // Resize transparent host window smoothly while keeping the orb horizontally centered
+  // Instant expand + 200ms debounced shrink so handoffs between listening -> transcribing -> working never flicker
   useEffect(() => {
     if (!isTauriRuntime()) return;
+    if (shrinkTimerRef.current) {
+      clearTimeout(shrinkTimerRef.current);
+      shrinkTimerRef.current = null;
+    }
     if (hasUnderlayCard) {
-      const width = isLongReply ? 430 : 368;
-      const height = confirmation ? 228 : isLongReply ? 320 : 210;
+      const width = isLongReply ? 436 : 380;
+      const height = confirmation ? 236 : isLongReply ? 330 : 224;
       void invokeCmd("resize_command_bar", {
         width,
         height,
       }).catch(() => {});
     } else {
-      void invokeCmd("resize_command_bar", {
-        width: 120,
-        height: 120,
-      }).catch(() => {});
+      shrinkTimerRef.current = setTimeout(() => {
+        shrinkTimerRef.current = null;
+        void invokeCmd("resize_command_bar", {
+          width: 136,
+          height: 136,
+        }).catch(() => {});
+      }, 200);
     }
+    return () => {
+      if (shrinkTimerRef.current) {
+        clearTimeout(shrinkTimerRef.current);
+        shrinkTimerRef.current = null;
+      }
+    };
   }, [hasUnderlayCard, confirmation, isLongReply]);
 
   // Auto-clear transient errors after 8s
@@ -311,7 +368,7 @@ export function CommandBar() {
         return;
       }
       const now = Date.now();
-      if (now - lastEscRef.current < 420 && activeRef.current) {
+      if (now - lastEscRef.current < 850 && activeRef.current) {
         e.preventDefault();
         void handleStop();
       }
@@ -366,45 +423,86 @@ export function CommandBar() {
     : "";
 
   const accentBorder = listening
-    ? "border-sky-400/75 shadow-[0_0_28px_rgba(56,189,248,0.42),0_12px_32px_rgba(0,0,0,0.62)]"
+    ? "border-sky-400/80 shadow-[0_0_28px_rgba(56,189,248,0.48),0_12px_32px_rgba(0,0,0,0.62)]"
     : speaking
-      ? "border-blue-300/65 shadow-[0_0_24px_rgba(96,165,250,0.34),0_12px_32px_rgba(0,0,0,0.62)]"
+      ? "border-blue-300/70 shadow-[0_0_24px_rgba(96,165,250,0.36),0_12px_32px_rgba(0,0,0,0.62)]"
       : isWorking
         ? "border-white/35 shadow-[0_0_24px_rgba(255,255,255,0.22),0_12px_32px_rgba(0,0,0,0.62)]"
         : "border-white/20 hover:border-white/40 shadow-[0_12px_32px_rgba(0,0,0,0.58)]";
 
+  const innerWavePath = listening
+    ? buildWaveRingPath(62, 62, 33, bands, audioLevel, 0.4, 5.2)
+    : "";
+  const outerWavePath = listening
+    ? buildWaveRingPath(62, 62, 41, bands, audioLevel, 2.2, 8.2)
+    : "";
+
   return (
     <div className="w-full h-full flex flex-col items-center justify-start pt-0.5 px-2 bg-transparent text-[#f5f5f7] select-none">
-      {/* Floating Skydive / Dots Voice Orb + Concentric Acoustic Waves */}
-      <div className="relative w-[106px] h-[106px] flex items-center justify-center shrink-0">
-        {/* Reactive microphone sound waves around orb */}
+      {/* Floating Skydive Animated Dots Orb + Reactive Surrounding Voice Listening Effect */}
+      <div className="relative w-[124px] h-[124px] flex items-center justify-center shrink-0">
+        {/* Surrounding Skydive Voice Aura & Concentric Sound Waves (Listening) */}
         {listening && (
           <>
+            {/* Ambient diffused sky glow aura behind orb */}
             <span
               style={{
-                transform: `scale(${1 + audioLevel * 0.42})`,
-                opacity: 0.35 + audioLevel * 0.45,
+                transform: `scale(${1 + audioLevel * 0.46})`,
+                opacity: 0.34 + audioLevel * 0.5,
               }}
-              className="pointer-events-none absolute w-[64px] h-[64px] rounded-full border border-sky-400/70 transition-transform duration-75"
+              className="pointer-events-none absolute w-[72px] h-[72px] rounded-full blur-md bg-gradient-to-tr from-sky-500/45 via-cyan-300/35 to-blue-500/40 transition-transform duration-75"
             />
+            {/* Spinning gradient rim right around the orb */}
+            <svg
+              viewBox="0 0 72 72"
+              className="pointer-events-none absolute w-[70px] h-[70px] opendive-aura-spin"
+            >
+              <defs>
+                <linearGradient id="opendiveAuraGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                  <stop offset="0%" stopColor="rgba(125,211,252,0.92)" />
+                  <stop offset="50%" stopColor="rgba(255,255,255,0.75)" />
+                  <stop offset="100%" stopColor="rgba(56,189,248,0.08)" />
+                </linearGradient>
+              </defs>
+              <circle
+                cx="36"
+                cy="36"
+                r="33.5"
+                fill="none"
+                stroke="url(#opendiveAuraGrad)"
+                strokeWidth="1.8"
+                strokeDasharray="138 74"
+                strokeLinecap="round"
+              />
+            </svg>
+            {/* Frequency-driven organic SVG wave rings around the orb */}
+            <svg
+              viewBox="0 0 124 124"
+              className="pointer-events-none absolute inset-0 w-[124px] h-[124px]"
+            >
+              <path
+                d={outerWavePath}
+                fill="none"
+                stroke="rgba(56,189,248,0.34)"
+                strokeWidth="1.25"
+              />
+              <path
+                d={innerWavePath}
+                fill="none"
+                stroke="rgba(186,230,253,0.68)"
+                strokeWidth="1.5"
+              />
+            </svg>
+            {/* Staggered expanding sonar ripples around the orb */}
+            <span className="pointer-events-none absolute w-[60px] h-[60px] rounded-full border border-sky-400/55 opendive-listen-wave" />
             <span
-              style={{
-                transform: `scale(${1.15 + audioLevel * 0.65})`,
-                opacity: 0.2 + audioLevel * 0.38,
-              }}
-              className="pointer-events-none absolute w-[64px] h-[64px] rounded-full border border-sky-300/50 transition-transform duration-75"
-            />
-            <span
-              style={{
-                transform: `scale(${1.32 + audioLevel * 0.85})`,
-                opacity: 0.1 + audioLevel * 0.25,
-              }}
-              className="pointer-events-none absolute w-[64px] h-[64px] rounded-full border border-white/30 transition-transform duration-75"
+              style={{ animationDelay: "800ms" }}
+              className="pointer-events-none absolute w-[60px] h-[60px] rounded-full border border-cyan-300/40 opendive-listen-wave"
             />
           </>
         )}
 
-        {/* Expanding concentric ripples while thinking/executing or speaking TTS */}
+        {/* Subtle sonar ripples while thinking/executing or speaking TTS */}
         {!listening && (speaking || isWorking) && (
           <>
             <span
@@ -448,34 +546,42 @@ export function CommandBar() {
             <span className="pointer-events-none absolute inset-[-2px] rounded-full border border-transparent border-t-sky-300/80 border-r-white/40 opendive-orb-spin" />
           )}
 
-          {/* 4 Signature Dots -> Reactive Acoustic Bars */}
+          {/* ALWAYS 4 Crisp Animated Circular Dots Inside Orb */}
           {listening ? (
-            <div className="pointer-events-none flex items-center gap-[4px] h-7">
-              {bands.map((val, idx) => (
-                <span
-                  key={idx}
-                  style={{ height: `${Math.round(6 + val * 22)}px` }}
-                  className="w-[3.5px] rounded-full bg-gradient-to-b from-white to-sky-300 transition-[height] duration-75"
-                />
-              ))}
+            <div className="pointer-events-none flex items-center gap-[5px]">
+              {bands.map((band, idx) => {
+                const offsetY = Math.round(
+                  -(band * 8 + (idx % 2 === 0 ? 1 : -1) * audioLevel * 2)
+                );
+                const dotScale = (0.95 + band * 0.52).toFixed(2);
+                return (
+                  <span
+                    key={idx}
+                    style={{
+                      transform: `translate3d(0, ${offsetY}px, 0) scale(${dotScale})`,
+                    }}
+                    className="w-[5.5px] h-[5.5px] rounded-full bg-white shadow-[0_0_8px_rgba(125,211,252,0.85)] transition-transform duration-75"
+                  />
+                );
+              })}
             </div>
           ) : speaking ? (
-            <div className="pointer-events-none flex items-center gap-[4px] h-6">
-              {[0, 140, 280, 90].map((delay, idx) => (
+            <div className="pointer-events-none flex items-center gap-[5px]">
+              {[0, 120, 240, 360].map((delay, idx) => (
                 <span
                   key={idx}
                   style={{ animationDelay: `${delay}ms` }}
-                  className="w-[3.5px] h-4 rounded-full bg-sky-200 opendive-dot-speak"
+                  className="w-[5px] h-[5px] rounded-full bg-sky-200 opendive-dot-speak-orb"
                 />
               ))}
             </div>
           ) : isWorking ? (
-            <div className="pointer-events-none flex items-center gap-[4px] h-6">
-              {[0, 130, 260, 90].map((delay, idx) => (
+            <div className="pointer-events-none flex items-center gap-[5px]">
+              {[0, 110, 220, 330].map((delay, idx) => (
                 <span
                   key={idx}
                   style={{ animationDelay: `${delay}ms` }}
-                  className="w-[3.5px] h-3.5 rounded-full bg-white/90 opendive-wave-bar"
+                  className="w-[5px] h-[5px] rounded-full bg-white opendive-dot-work"
                 />
               ))}
             </div>

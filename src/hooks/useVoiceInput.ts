@@ -227,7 +227,15 @@ export function useVoiceInput({
             ? "audio/webm"
             : "audio/mp4";
 
-        const rec = new MediaRecorder(stream, { mimeType });
+        let rec: MediaRecorder;
+        try {
+          rec = new MediaRecorder(stream, {
+            mimeType,
+            audioBitsPerSecond: 24000,
+          });
+        } catch {
+          rec = new MediaRecorder(stream, { mimeType });
+        }
         recorderRef.current = rec;
 
         rec.ondataavailable = (ev) => {
@@ -271,7 +279,7 @@ export function useVoiceInput({
           }
         };
 
-        // Adaptive noise-floor + hysteresis VAD on fixed 45ms timer (never throttled when blurred)
+        // Adaptive noise-floor + hysteresis VAD on fixed 40ms timer (never throttled when blurred)
         const AudioCtx = getAudioContextCtor();
         if (AudioCtx) {
           const ctx = new AudioCtx();
@@ -289,8 +297,11 @@ export function useVoiceInput({
           let lastTickAt = startedAt;
           let lastLoudAt = startedAt;
           let speechAccumMs = 0;
+          let totalSpeechMs = preDetectedSpeech ? 350 : 0;
           let noiseFloor = 0.005;
           let calibSamples = 0;
+          let smoothLevel = 0;
+          let smoothBands: [number, number, number, number] = [0, 0, 0, 0];
 
           vadIntervalRef.current = setInterval(() => {
             if (!recorderRef.current || recorderRef.current.state !== "recording") {
@@ -329,6 +340,7 @@ export function useVoiceInput({
                 lastLoudAt = now;
                 if (speechAccumMs >= 160) {
                   speechDetectedRef.current = true;
+                  totalSpeechMs += speechAccumMs;
                 }
               } else if (now - startedAt >= 12000) {
                 idleCancelledRef.current = true;
@@ -338,30 +350,44 @@ export function useVoiceInput({
             } else {
               if (rms >= continueThreshold) {
                 lastLoudAt = now;
+                totalSpeechMs += dt;
               }
-              const silenceLimit = preDetectedSpeech ? 2200 : 2600;
+              const silenceLimit = preDetectedSpeech
+                ? totalSpeechMs >= 650
+                  ? 1150
+                  : 1750
+                : totalSpeechMs >= 800
+                  ? 1400
+                  : 2150;
               if (now - lastLoudAt >= silenceLimit) {
                 recorderRef.current.stop();
                 return;
               }
             }
 
-            const level = Math.min(1, rms * 8.0);
+            const rawLevel = Math.min(1, rms * 8.2);
             const avgRange = (start: number, end: number) => {
               let s = 0;
               for (let idx = start; idx <= end; idx++) {
                 s += freqBins[idx] ?? 0;
               }
-              return Math.min(1, s / ((end - start + 1) * 165));
+              return Math.min(1, s / ((end - start + 1) * 160));
             };
-            setAudioLevel(level);
-            setBands([
-              avgRange(2, 5),
-              avgRange(6, 11),
-              avgRange(12, 20),
-              avgRange(21, 34),
-            ]);
-          }, 45);
+            const b0 = avgRange(2, 5);
+            const b1 = avgRange(6, 11);
+            const b2 = avgRange(12, 20);
+            const b3 = avgRange(21, 34);
+
+            smoothLevel = smoothLevel * 0.42 + rawLevel * 0.58;
+            smoothBands = [
+              smoothBands[0] * 0.42 + b0 * 0.58,
+              smoothBands[1] * 0.42 + b1 * 0.58,
+              smoothBands[2] * 0.42 + b2 * 0.58,
+              smoothBands[3] * 0.42 + b3 * 0.58,
+            ];
+            setAudioLevel(smoothLevel);
+            setBands(smoothBands);
+          }, 40);
         }
 
         maxTimerRef.current = setTimeout(() => {
@@ -549,13 +575,15 @@ export function useVoiceInput({
 
       clearWsTimer();
       if (combined) {
+        const wordCount = combined.split(/\s+/).filter(Boolean).length;
+        const wsLimit = wordCount >= 2 ? 1500 : 2200;
         wsSilenceTimerRef.current = setTimeout(() => {
           try {
             rec.stop();
           } catch {
             // ignore
           }
-        }, 2600);
+        }, wsLimit);
       }
     };
 

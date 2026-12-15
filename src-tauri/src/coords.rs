@@ -27,23 +27,26 @@ pub enum MouseSpeed {
     Slow,
     #[default]
     Normal,
+    Fast,
     Ultra,
 }
 
 impl MouseSpeed {
     pub fn total_duration_ms(self) -> u64 {
         match self {
-            MouseSpeed::Slow => 360,
-            MouseSpeed::Normal => 160,
-            MouseSpeed::Ultra => 35,
+            MouseSpeed::Slow => 280,
+            MouseSpeed::Normal => 105,
+            MouseSpeed::Fast => 58,
+            MouseSpeed::Ultra => 20,
         }
     }
 
     pub fn step_count(self) -> usize {
         match self {
-            MouseSpeed::Slow => 36,
-            MouseSpeed::Normal => 18,
-            MouseSpeed::Ultra => 5,
+            MouseSpeed::Slow => 28,
+            MouseSpeed::Normal => 13,
+            MouseSpeed::Fast => 8,
+            MouseSpeed::Ultra => 4,
         }
     }
 
@@ -210,14 +213,17 @@ mod tests {
 
         let slow = interpolate_mouse_path(start, end, MouseSpeed::Slow);
         let normal = interpolate_mouse_path(start, end, MouseSpeed::Normal);
+        let fast = interpolate_mouse_path(start, end, MouseSpeed::Fast);
         let ultra = interpolate_mouse_path(start, end, MouseSpeed::Ultra);
 
         assert_eq!(slow.len(), MouseSpeed::Slow.step_count());
         assert_eq!(normal.len(), MouseSpeed::Normal.step_count());
+        assert_eq!(fast.len(), MouseSpeed::Fast.step_count());
         assert_eq!(ultra.len(), MouseSpeed::Ultra.step_count());
 
         assert_eq!(*slow.last().unwrap(), end);
         assert_eq!(*normal.last().unwrap(), end);
+        assert_eq!(*fast.last().unwrap(), end);
         assert_eq!(*ultra.last().unwrap(), end);
         assert_eq!(interpolate_mouse_path(end, end, MouseSpeed::Normal), vec![end]);
     }

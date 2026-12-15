@@ -40,6 +40,36 @@ pub enum BatchEvent {
 pub enum BatchOutcome {
     Completed { executed: usize },
     Cancelled { executed: usize },
+    UserTakeover { executed: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MoveStatus {
+    Reached,
+    Cancelled,
+    UserTakeover,
+}
+
+#[inline]
+fn chebyshev_dist(a: (i32, i32), b: (i32, i32)) -> i32 {
+    (a.0 - b.0).abs().max((a.1 - b.1).abs())
+}
+
+fn check_human_takeover(
+    driver: &dyn InputDriver,
+    last_injected: Option<(i32, i32)>,
+    start: (i32, i32),
+    prev_injected: Option<(i32, i32)>,
+) -> bool {
+    let Some(expected) = last_injected else {
+        return false;
+    };
+    let Ok(actual) = driver.cursor_location() else {
+        return false;
+    };
+    chebyshev_dist(actual, expected) > 55
+        && chebyshev_dist(actual, start) > 35
+        && prev_injected.map_or(true, |prev| chebyshev_dist(actual, prev) > 35)
 }
 
 pub trait InputDriver {
@@ -185,6 +215,7 @@ fn should_abort(cancel: &AtomicBool, is_autonomous: &AtomicBool) -> bool {
     cancel.load(Ordering::SeqCst) || !is_autonomous.load(Ordering::SeqCst)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn smooth_move(
     driver: &mut dyn InputDriver,
     target_nx: u16,
@@ -195,9 +226,9 @@ fn smooth_move(
     is_autonomous: &AtomicBool,
     step_delay_override_ms: Option<u64>,
     on_event: &mut dyn FnMut(BatchEvent),
-) -> Result<bool, String> {
+) -> Result<MoveStatus, String> {
     if should_abort(cancel, is_autonomous) {
-        return Ok(false);
+        return Ok(MoveStatus::Cancelled);
     }
 
     let start = driver
@@ -207,11 +238,19 @@ fn smooth_move(
     let path = interpolate_mouse_path(start, end, speed);
     let delay = step_delay_override_ms.unwrap_or_else(|| speed.step_delay_ms());
 
+    let mut prev_injected: Option<(i32, i32)> = None;
+    let mut last_injected: Option<(i32, i32)> = None;
+
     for (px, py) in path {
         if should_abort(cancel, is_autonomous) {
-            return Ok(false);
+            return Ok(MoveStatus::Cancelled);
+        }
+        if check_human_takeover(driver, last_injected, start, prev_injected) {
+            return Ok(MoveStatus::UserTakeover);
         }
         driver.move_mouse_abs(px, py)?;
+        prev_injected = last_injected;
+        last_injected = Some((px, py));
         let (nx, ny) = screen_to_normalized(px, py, bounds);
         on_event(BatchEvent::CursorMoved { x: nx, y: ny });
         if delay > 0 {
@@ -219,8 +258,14 @@ fn smooth_move(
         }
     }
 
-    // Re-check after the final movement/sleep so cancellation at the end of move blocks clicks!
-    Ok(!should_abort(cancel, is_autonomous))
+    // Re-check after the final movement/sleep so cancellation or takeover blocks clicks!
+    if should_abort(cancel, is_autonomous) {
+        return Ok(MoveStatus::Cancelled);
+    }
+    if check_human_takeover(driver, last_injected, start, prev_injected) {
+        return Ok(MoveStatus::UserTakeover);
+    }
+    Ok(MoveStatus::Reached)
 }
 
 fn sleep_cancellable(
@@ -265,7 +310,7 @@ pub fn execute_batch(
 
         match action {
             AgentAction::Move { x, y } => {
-                if !smooth_move(
+                match smooth_move(
                     driver,
                     *x,
                     *y,
@@ -276,11 +321,15 @@ pub fn execute_batch(
                     step_delay_override_ms,
                     on_event,
                 )? {
-                    return Ok(BatchOutcome::Cancelled { executed });
+                    MoveStatus::Reached => {}
+                    MoveStatus::Cancelled => return Ok(BatchOutcome::Cancelled { executed }),
+                    MoveStatus::UserTakeover => {
+                        return Ok(BatchOutcome::UserTakeover { executed })
+                    }
                 }
             }
             AgentAction::Click { x, y, button, .. } => {
-                if !smooth_move(
+                match smooth_move(
                     driver,
                     *x,
                     *y,
@@ -291,7 +340,11 @@ pub fn execute_batch(
                     step_delay_override_ms,
                     on_event,
                 )? {
-                    return Ok(BatchOutcome::Cancelled { executed });
+                    MoveStatus::Reached => {}
+                    MoveStatus::Cancelled => return Ok(BatchOutcome::Cancelled { executed }),
+                    MoveStatus::UserTakeover => {
+                        return Ok(BatchOutcome::UserTakeover { executed })
+                    }
                 }
                 if should_abort(cancel, is_autonomous) {
                     return Ok(BatchOutcome::Cancelled { executed });
@@ -309,7 +362,7 @@ pub fn execute_batch(
                 });
             }
             AgentAction::DoubleClick { x, y, .. } => {
-                if !smooth_move(
+                match smooth_move(
                     driver,
                     *x,
                     *y,
@@ -320,7 +373,11 @@ pub fn execute_batch(
                     step_delay_override_ms,
                     on_event,
                 )? {
-                    return Ok(BatchOutcome::Cancelled { executed });
+                    MoveStatus::Reached => {}
+                    MoveStatus::Cancelled => return Ok(BatchOutcome::Cancelled { executed }),
+                    MoveStatus::UserTakeover => {
+                        return Ok(BatchOutcome::UserTakeover { executed })
+                    }
                 }
                 if should_abort(cancel, is_autonomous) {
                     return Ok(BatchOutcome::Cancelled { executed });
@@ -345,7 +402,7 @@ pub fn execute_batch(
                 });
             }
             AgentAction::RightClick { x, y, .. } => {
-                if !smooth_move(
+                match smooth_move(
                     driver,
                     *x,
                     *y,
@@ -356,7 +413,11 @@ pub fn execute_batch(
                     step_delay_override_ms,
                     on_event,
                 )? {
-                    return Ok(BatchOutcome::Cancelled { executed });
+                    MoveStatus::Reached => {}
+                    MoveStatus::Cancelled => return Ok(BatchOutcome::Cancelled { executed }),
+                    MoveStatus::UserTakeover => {
+                        return Ok(BatchOutcome::UserTakeover { executed })
+                    }
                 }
                 if should_abort(cancel, is_autonomous) {
                     return Ok(BatchOutcome::Cancelled { executed });
@@ -375,7 +436,7 @@ pub fn execute_batch(
                 to_y,
                 ..
             } => {
-                if !smooth_move(
+                match smooth_move(
                     driver,
                     *from_x,
                     *from_y,
@@ -386,7 +447,11 @@ pub fn execute_batch(
                     step_delay_override_ms,
                     on_event,
                 )? {
-                    return Ok(BatchOutcome::Cancelled { executed });
+                    MoveStatus::Reached => {}
+                    MoveStatus::Cancelled => return Ok(BatchOutcome::Cancelled { executed }),
+                    MoveStatus::UserTakeover => {
+                        return Ok(BatchOutcome::UserTakeover { executed })
+                    }
                 }
                 if should_abort(cancel, is_autonomous) {
                     return Ok(BatchOutcome::Cancelled { executed });
@@ -404,13 +469,18 @@ pub fn execute_batch(
                     step_delay_override_ms,
                     on_event,
                 );
-                // GUARANTEED release cleanup across Ok, Cancelled, AND Err paths!
+                // GUARANTEED release cleanup across Reached, Cancelled, UserTakeover, AND Err paths!
                 let release_res = driver.mouse_button(MouseBtn::Left, PressDir::Release);
                 match (move_res, release_res) {
                     (Err(e), _) => return Err(e),
                     (Ok(_), Err(e)) => return Err(e),
-                    (Ok(false), Ok(())) => return Ok(BatchOutcome::Cancelled { executed }),
-                    (Ok(true), Ok(())) => {}
+                    (Ok(MoveStatus::Cancelled), Ok(())) => {
+                        return Ok(BatchOutcome::Cancelled { executed })
+                    }
+                    (Ok(MoveStatus::UserTakeover), Ok(())) => {
+                        return Ok(BatchOutcome::UserTakeover { executed })
+                    }
+                    (Ok(MoveStatus::Reached), Ok(())) => {}
                 }
                 on_event(BatchEvent::Clicked {
                     x: *to_x,
@@ -420,7 +490,7 @@ pub fn execute_batch(
             }
             AgentAction::DragPath { points, .. } => {
                 if points.len() >= 2 {
-                    if !smooth_move(
+                    match smooth_move(
                         driver,
                         points[0].x,
                         points[0].y,
@@ -431,7 +501,11 @@ pub fn execute_batch(
                         step_delay_override_ms,
                         on_event,
                     )? {
-                        return Ok(BatchOutcome::Cancelled { executed });
+                        MoveStatus::Reached => {}
+                        MoveStatus::Cancelled => return Ok(BatchOutcome::Cancelled { executed }),
+                        MoveStatus::UserTakeover => {
+                            return Ok(BatchOutcome::UserTakeover { executed })
+                        }
                     }
                     if should_abort(cancel, is_autonomous) {
                         return Ok(BatchOutcome::Cancelled { executed });
@@ -439,42 +513,97 @@ pub fn execute_batch(
 
                     driver.mouse_button(MouseBtn::Left, PressDir::Press)?;
                     let mut seg_err: Option<String> = None;
-                    let mut cancelled = false;
-                    let path_speed = if points.len() > 4 {
-                        MouseSpeed::Ultra
-                    } else {
-                        speed
-                    };
-                    for pt in &points[1..] {
-                        match smooth_move(
-                            driver,
-                            pt.x,
-                            pt.y,
-                            bounds,
-                            path_speed,
-                            cancel,
-                            is_autonomous,
-                            step_delay_override_ms,
-                            on_event,
-                        ) {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                cancelled = true;
-                                break;
+                    let mut early_outcome: Option<BatchOutcome> = None;
+
+                    if points.len() > 4 {
+                        let drag_start = driver
+                            .cursor_location()
+                            .unwrap_or_else(|_| normalized_to_screen(points[0].x, points[0].y, bounds));
+                        let mut prev_pt = drag_start;
+                        let mut prev_injected: Option<(i32, i32)> = None;
+                        let mut last_injected: Option<(i32, i32)> = None;
+                        let seg_delay = step_delay_override_ms.unwrap_or(3);
+
+                        'curve: for pt in &points[1..] {
+                            let target = normalized_to_screen(pt.x, pt.y, bounds);
+                            let mid = ((prev_pt.0 + target.0) / 2, (prev_pt.1 + target.1) / 2);
+                            let substeps: Vec<(i32, i32)> = if prev_pt == target {
+                                vec![target]
+                            } else if mid == prev_pt || mid == target {
+                                vec![target]
+                            } else {
+                                vec![mid, target]
+                            };
+
+                            for (px, py) in substeps {
+                                if should_abort(cancel, is_autonomous) {
+                                    early_outcome = Some(BatchOutcome::Cancelled { executed });
+                                    break 'curve;
+                                }
+                                if check_human_takeover(
+                                    driver,
+                                    last_injected,
+                                    drag_start,
+                                    prev_injected,
+                                ) {
+                                    early_outcome = Some(BatchOutcome::UserTakeover { executed });
+                                    break 'curve;
+                                }
+                                match driver.move_mouse_abs(px, py) {
+                                    Ok(()) => {
+                                        prev_injected = last_injected;
+                                        last_injected = Some((px, py));
+                                        let (nx, ny) = screen_to_normalized(px, py, bounds);
+                                        on_event(BatchEvent::CursorMoved { x: nx, y: ny });
+                                        if seg_delay > 0 {
+                                            thread::sleep(Duration::from_millis(seg_delay));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        seg_err = Some(e);
+                                        break 'curve;
+                                    }
+                                }
                             }
-                            Err(e) => {
-                                seg_err = Some(e);
-                                break;
+                            prev_pt = target;
+                        }
+                    } else {
+                        for pt in &points[1..] {
+                            match smooth_move(
+                                driver,
+                                pt.x,
+                                pt.y,
+                                bounds,
+                                speed,
+                                cancel,
+                                is_autonomous,
+                                step_delay_override_ms,
+                                on_event,
+                            ) {
+                                Ok(MoveStatus::Reached) => {}
+                                Ok(MoveStatus::Cancelled) => {
+                                    early_outcome = Some(BatchOutcome::Cancelled { executed });
+                                    break;
+                                }
+                                Ok(MoveStatus::UserTakeover) => {
+                                    early_outcome = Some(BatchOutcome::UserTakeover { executed });
+                                    break;
+                                }
+                                Err(e) => {
+                                    seg_err = Some(e);
+                                    break;
+                                }
                             }
                         }
                     }
+
                     let release_res = driver.mouse_button(MouseBtn::Left, PressDir::Release);
                     if let Some(e) = seg_err {
                         return Err(e);
                     }
                     release_res?;
-                    if cancelled {
-                        return Ok(BatchOutcome::Cancelled { executed });
+                    if let Some(early) = early_outcome {
+                        return Ok(early);
                     }
                     if let Some(last) = points.last() {
                         on_event(BatchEvent::Clicked {
@@ -521,7 +650,7 @@ pub fn execute_batch(
             }
             AgentAction::Scroll { x, y, dx, dy } => {
                 if let (Some(tx), Some(ty)) = (x, y) {
-                    if !smooth_move(
+                    match smooth_move(
                         driver,
                         *tx,
                         *ty,
@@ -532,7 +661,11 @@ pub fn execute_batch(
                         step_delay_override_ms,
                         on_event,
                     )? {
-                        return Ok(BatchOutcome::Cancelled { executed });
+                        MoveStatus::Reached => {}
+                        MoveStatus::Cancelled => return Ok(BatchOutcome::Cancelled { executed }),
+                        MoveStatus::UserTakeover => {
+                            return Ok(BatchOutcome::UserTakeover { executed })
+                        }
                     }
                 }
                 if should_abort(cancel, is_autonomous) {
@@ -607,6 +740,8 @@ mod tests {
         fail_on_move_step: Option<usize>,
         cancel_on_move_step: Option<(usize, std::sync::Arc<AtomicBool>)>,
         cancel_on_type_call: Option<(usize, std::sync::Arc<AtomicBool>)>,
+        simulate_user_move_on_step: Option<(usize, (i32, i32))>,
+        freeze_cursor_at_start: bool,
         move_counter: usize,
         type_counter: usize,
     }
@@ -619,6 +754,8 @@ mod tests {
                 fail_on_move_step: None,
                 cancel_on_move_step: None,
                 cancel_on_type_call: None,
+                simulate_user_move_on_step: None,
+                freeze_cursor_at_start: false,
                 move_counter: 0,
                 type_counter: 0,
             }
@@ -631,8 +768,15 @@ mod tests {
             if Some(self.move_counter) == self.fail_on_move_step {
                 return Err("Simulated move driver error".to_string());
             }
-            self.pos = (x, y);
+            if !self.freeze_cursor_at_start {
+                self.pos = (x, y);
+            }
             self.calls.push(MockCall::Move(x, y));
+            if let Some((step, new_pos)) = self.simulate_user_move_on_step {
+                if self.move_counter == step {
+                    self.pos = new_pos;
+                }
+            }
             if let Some((step, flag)) = &self.cancel_on_move_step {
                 if self.move_counter == *step {
                     flag.store(true, Ordering::SeqCst);
@@ -977,6 +1121,111 @@ mod tests {
             err_driver.calls.last(),
             Some(&MockCall::Btn(MouseBtn::Left, PressDir::Release)),
             "drag_path must ALWAYS release mouse button on driver error"
+        );
+    }
+
+    #[test]
+    fn test_user_mouse_takeover_yields_batch_without_clicking() {
+        let bounds = MonitorBounds::default();
+        let cancel = AtomicBool::new(false);
+        let autonomous = AtomicBool::new(true);
+        let mut driver = MockInputDriver::new((0, 0));
+        // User physically jerks cursor far away after step 2 of Ultra (4 steps total)
+        driver.simulate_user_move_on_step = Some((2, (1750, 950)));
+
+        let actions = vec![AgentAction::Click {
+            x: 500,
+            y: 500,
+            button: None,
+            label: Some("Target".to_string()),
+        }];
+        let outcome = execute_batch(
+            &actions,
+            &bounds,
+            MouseSpeed::Ultra,
+            &cancel,
+            &autonomous,
+            Some(0),
+            &mut driver,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(outcome, BatchOutcome::UserTakeover { executed: 0 });
+        assert!(
+            !driver.calls.iter().any(|c| matches!(c, MockCall::Btn(_, _))),
+            "Click must NEVER fire after user mouse takeover"
+        );
+    }
+
+    #[test]
+    fn test_user_mouse_takeover_during_drag_releases_button() {
+        let bounds = MonitorBounds::default();
+        let cancel = AtomicBool::new(false);
+        let autonomous = AtomicBool::new(true);
+        let mut driver = MockInputDriver::new((0, 0));
+        // Reach `from` (4 Ultra steps), press button, then user takes over on step 6 during drag
+        driver.simulate_user_move_on_step = Some((MouseSpeed::Ultra.step_count() + 2, (100, 950)));
+
+        let actions = vec![AgentAction::DragDrop {
+            from_x: 100,
+            from_y: 100,
+            to_x: 800,
+            to_y: 800,
+            label: None,
+        }];
+        let outcome = execute_batch(
+            &actions,
+            &bounds,
+            MouseSpeed::Ultra,
+            &cancel,
+            &autonomous,
+            Some(0),
+            &mut driver,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(outcome, BatchOutcome::UserTakeover { executed: 0 });
+        assert_eq!(
+            driver.calls.last(),
+            Some(&MockCall::Btn(MouseBtn::Left, PressDir::Release)),
+            "DragDrop MUST release left mouse button on UserTakeover"
+        );
+    }
+
+    #[test]
+    fn test_uipi_frozen_cursor_does_not_false_trigger_takeover() {
+        let bounds = MonitorBounds::default();
+        let cancel = AtomicBool::new(false);
+        let autonomous = AtomicBool::new(true);
+        let mut driver = MockInputDriver::new((100, 100));
+        driver.freeze_cursor_at_start = true;
+
+        let actions = vec![AgentAction::Click {
+            x: 800,
+            y: 800,
+            button: None,
+            label: None,
+        }];
+        let outcome = execute_batch(
+            &actions,
+            &bounds,
+            MouseSpeed::Fast,
+            &cancel,
+            &autonomous,
+            Some(0),
+            &mut driver,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(outcome, BatchOutcome::Completed { executed: 1 });
+        assert!(
+            driver
+                .calls
+                .contains(&MockCall::Btn(MouseBtn::Left, PressDir::Click)),
+            "UIPI-frozen cursor must NOT false-trigger UserTakeover"
         );
     }
 }

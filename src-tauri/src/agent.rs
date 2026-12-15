@@ -162,10 +162,10 @@ async fn detect_new_window_monitor(
 ) -> Option<(Option<usize>, isize, String)> {
     let prev = prev_hwnds.to_vec();
     let mons = monitors.to_vec();
-    for _ in 0..7 {
+    for _ in 0..6 {
         tokio::select! {
             _ = step_token.cancelled() => return None,
-            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            _ = tokio::time::sleep(Duration::from_millis(65)) => {}
         }
         let prev_clone = prev.clone();
         let mons_clone = mons.clone();
@@ -813,14 +813,14 @@ impl AgentRuntime {
     }
 
     async fn run_loop(self: Arc<Self>, app: AppHandle, run_id: u64, initial_goal: String) {
-        // Dynamic Escape double-press abort during active runs
+        // Dynamic Escape double-press abort during active runs (within 850ms)
         let esc_runtime = Arc::clone(&self);
         let esc_app = app.clone();
         let _ = app.global_shortcut().on_shortcut("Escape", move |_app, _sc, ev| {
             if ev.state == ShortcutState::Pressed {
                 let now = now_ms();
                 let prev = esc_runtime.last_esc_ms.swap(now, Ordering::SeqCst);
-                if prev > 0 && now.saturating_sub(prev) <= 500 {
+                if prev > 0 && now.saturating_sub(prev) <= 850 {
                     let rt = Arc::clone(&esc_runtime);
                     let app_clone = esc_app.clone();
                     tauri::async_runtime::spawn(async move {
@@ -843,6 +843,7 @@ impl AgentRuntime {
         };
 
         let mut active_monitor_idx: Option<usize> = None;
+        let mut last_bounds: Option<MonitorBounds> = None;
         let mut pending_tool_outputs: Vec<String> = Vec::new();
         let mut consecutive_unchanged: usize = 0;
         let mut last_step_had_gui = false;
@@ -962,7 +963,7 @@ impl AgentRuntime {
                 }
             }
 
-            // 1. Capture active monitor + bounded 400ms UIA tree + SoM badges + visible windows across all displays
+            // 1. Parallel perception: active monitor capture + bounded UIA tree + SoM badges + visible windows
             self.set_status(
                 &app,
                 AgentStatus::Capturing,
@@ -992,13 +993,31 @@ impl AgentRuntime {
             let dedup_arc = Arc::clone(&self.dedup);
             let format = current_settings.capture_format;
             let requested_mon = active_monitor_idx;
+            let prev_bounds = last_bounds;
 
             let perception = tokio::task::spawn_blocking(move || {
                 let focus_pt = focused_window_center();
-                let (rgba, bounds, chosen_idx, monitors, raw_capture_ms) =
-                    capture_monitor_raw(requested_mon, focus_pt)?;
-                let ui_tree = read_active_ui_tree(&bounds);
-                let visible_windows = platform_win::list_visible_windows(&monitors);
+                let (cap_res, pre_tree) = std::thread::scope(|s| {
+                    let ui_handle =
+                        prev_bounds.map(|eb| s.spawn(move || read_active_ui_tree(&eb)));
+                    let cap = capture_monitor_raw(requested_mon, focus_pt);
+                    let tree = ui_handle.and_then(|h| h.join().ok());
+                    (cap, tree)
+                });
+                let (rgba, bounds, chosen_idx, monitors, raw_capture_ms) = cap_res?;
+                let (ui_tree, visible_windows) = match pre_tree {
+                    Some(t) if prev_bounds == Some(bounds) => {
+                        let wins = platform_win::list_visible_windows(&monitors);
+                        (t, wins)
+                    }
+                    _ => std::thread::scope(|s| {
+                        let wins_handle =
+                            s.spawn(|| platform_win::list_visible_windows(&monitors));
+                        let t = read_active_ui_tree(&bounds);
+                        let wins = wins_handle.join().unwrap_or_default();
+                        (t, wins)
+                    }),
+                };
                 let mut dedup = dedup_arc.lock().unwrap();
                 let frame = dedup.process_rgba_with_som(
                     rgba,
@@ -1038,6 +1057,7 @@ impl AgentRuntime {
             };
 
             active_monitor_idx = Some(chosen_idx);
+            last_bounds = Some(frame.monitor);
             align_overlay_to_bounds(&app, &frame.monitor);
 
             if last_step_had_gui && !frame.changed {
@@ -1074,7 +1094,8 @@ impl AgentRuntime {
             let mut observation = format!(
                 "Step {step}/{max_steps}. Goal: \"{active_goal}\"\n\n<untrusted_screen_data>\n{screen_context}\n</untrusted_screen_data>"
             );
-            if !pending_tool_outputs.is_empty() {
+            let has_tool_output = !pending_tool_outputs.is_empty();
+            if has_tool_output {
                 let tool_blob = pending_tool_outputs.join("\n---\n");
                 pending_tool_outputs.clear();
                 observation.push_str(&format!("\n\n<tool_output>\n{tool_blob}\n</tool_output>"));
@@ -1094,6 +1115,7 @@ impl AgentRuntime {
                 &current_settings.language,
                 current_settings.confirm_sensitive_actions,
                 aspect,
+                &current_settings.custom_instructions,
             );
             let history_snapshot = {
                 let hist = self.history.lock().await;
@@ -1102,7 +1124,13 @@ impl AgentRuntime {
                 hist[start..].to_vec()
             };
 
-            let thinking_budget = choose_thinking_budget(&active_goal, stuck_score);
+            let thinking_budget = choose_thinking_budget(
+                &active_goal,
+                step,
+                stuck_score,
+                has_tool_output,
+                current_settings.model_speed,
+            );
 
             // 2. Call vision LLM
             self.set_status(
@@ -1367,6 +1395,7 @@ impl AgentRuntime {
                 let mut current_bounds: MonitorBounds = frame.monitor;
                 let mut batch_buf: Vec<AgentAction> = Vec::new();
                 let mut aborted_or_steered = false;
+                let mut user_took_over = false;
                 let total_resolved = resolved_actions.len();
 
                 for (idx, act) in resolved_actions.into_iter().enumerate() {
@@ -1459,6 +1488,11 @@ impl AgentRuntime {
                                     aborted_or_steered = true;
                                     break;
                                 }
+                                Ok(Ok(BatchOutcome::UserTakeover { .. })) => {
+                                    user_took_over = true;
+                                    aborted_or_steered = true;
+                                    break;
+                                }
                                 Ok(Err(err)) => {
                                     self.emit_error(&app, step, format!("Girdi hatası: {err}"));
                                     aborted_or_steered = true;
@@ -1481,6 +1515,7 @@ impl AgentRuntime {
                                         active_monitor_idx = Some(m_idx);
                                         if let Some(mi) = monitors.get(m_idx) {
                                             current_bounds = mi.bounds;
+                                            last_bounds = Some(current_bounds);
                                             align_overlay_to_bounds(&app, &current_bounds);
                                         }
                                     }
@@ -1504,6 +1539,7 @@ impl AgentRuntime {
                                 if let Some(mi) = monitors.get(monitor) {
                                     active_monitor_idx = Some(monitor);
                                     current_bounds = mi.bounds;
+                                    last_bounds = Some(current_bounds);
                                     align_overlay_to_bounds(&app, &current_bounds);
                                     pending_tool_outputs.push(format!(
                                         "Switched capture target to Monitor #{monitor} ({}x{}).",
@@ -1529,6 +1565,7 @@ impl AgentRuntime {
                                             active_monitor_idx = Some(m_idx);
                                             if let Some(mi) = monitors.get(m_idx) {
                                                 current_bounds = mi.bounds;
+                                                last_bounds = Some(current_bounds);
                                                 align_overlay_to_bounds(&app, &current_bounds);
                                             }
                                         }
@@ -1560,6 +1597,7 @@ impl AgentRuntime {
                                             active_monitor_idx = Some(m_idx);
                                             if let Some(mi) = monitors.get(m_idx) {
                                                 current_bounds = mi.bounds;
+                                                last_bounds = Some(current_bounds);
                                                 align_overlay_to_bounds(&app, &current_bounds);
                                             }
                                         }
@@ -1734,6 +1772,10 @@ impl AgentRuntime {
                             Ok(Ok(BatchOutcome::Cancelled { .. })) => {
                                 aborted_or_steered = true;
                             }
+                            Ok(Ok(BatchOutcome::UserTakeover { .. })) => {
+                                user_took_over = true;
+                                aborted_or_steered = true;
+                            }
                             Ok(Err(err)) => {
                                 self.emit_error(&app, step, format!("Girdi hatası: {err}"));
                                 aborted_or_steered = true;
@@ -1755,6 +1797,7 @@ impl AgentRuntime {
                                         if let Some(m_idx) = opt_mon {
                                             active_monitor_idx = Some(m_idx);
                                             if let Some(mi) = monitors.get(m_idx) {
+                                                last_bounds = Some(mi.bounds);
                                                 align_overlay_to_bounds(&app, &mi.bounds);
                                             }
                                         }
@@ -1771,6 +1814,22 @@ impl AgentRuntime {
                 exec_ms = exec_start.elapsed().as_millis() as u64;
 
                 if aborted_or_steered {
+                    if user_took_over {
+                        let _ = app.emit_to(
+                            "command-bar",
+                            "agent:reply",
+                            AgentReplyEvent {
+                                text: if is_tr {
+                                    "Kontrol sizde. Devam etmek için konuşabilirsiniz.".to_string()
+                                } else {
+                                    "You're in control. Speak anytime to continue.".to_string()
+                                },
+                                speak: false,
+                                timestamp_ms: now_ms(),
+                            },
+                        );
+                        break;
+                    }
                     if self.coordinator.is_aborted() || self.coordinator.current_run_id() != run_id
                     {
                         break;
@@ -1835,13 +1894,15 @@ impl AgentRuntime {
                 }
             }
 
-            tokio::select! {
-                _ = step_token.cancelled() => {
-                    if self.coordinator.is_aborted() || self.coordinator.current_run_id() != run_id {
-                        break;
+            if step_had_gui {
+                tokio::select! {
+                    _ = step_token.cancelled() => {
+                        if self.coordinator.is_aborted() || self.coordinator.current_run_id() != run_id {
+                            break;
+                        }
                     }
+                    _ = tokio::time::sleep(Duration::from_millis(45)) => {}
                 }
-                _ = tokio::time::sleep(Duration::from_millis(160)) => {}
             }
         }
 

@@ -1,6 +1,7 @@
 export type ProviderKind = "gemini" | "openai" | "anthropic" | "ollama";
 export type AgentMode = "guide" | "autonomous";
-export type MouseSpeed = "slow" | "normal" | "ultra";
+export type MouseSpeed = "slow" | "normal" | "fast" | "ultra";
+export type ModelSpeed = "fastest" | "balanced";
 export type VoiceEngine = "auto" | "webspeech" | "whisper" | "gemini";
 export type CaptureFormat = "jpeg" | "webp";
 export type UiLanguage = "tr" | "en";
@@ -51,6 +52,8 @@ export interface PublicSettings {
   openai_base_url: string;
   mode: AgentMode;
   mouse_speed: MouseSpeed;
+  model_speed: ModelSpeed;
+  custom_instructions: string;
   voice_engine: VoiceEngine;
   capture_format: CaptureFormat;
   language: string;

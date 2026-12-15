@@ -170,8 +170,9 @@ mod imp {
         GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
         GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
         MoveWindow, PostMessageW, SetCursorPos, SetForegroundWindow, SetWindowDisplayAffinity,
-        SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-        SW_SHOWNORMAL, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WS_EX_NOACTIVATE,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOZORDER,
+        SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE,
+        WS_EX_NOACTIVATE,
     };
 
     use super::{find_matching_window_index, point_in_bounds, MonitorInfo, WindowInfo};
@@ -642,6 +643,30 @@ mod imp {
             }
         }
     }
+
+    pub fn set_window_bounds_atomic(
+        win: &WebviewWindow,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> bool {
+        let Ok(raw_hwnd) = win.hwnd() else {
+            return false;
+        };
+        let hwnd = raw_hwnd.0 as *mut c_void as HWND;
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                width.max(1),
+                height.max(1),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            ) != 0
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -852,6 +877,15 @@ mod imp {
         win.set_content_protected(true).is_ok()
     }
     pub fn set_window_no_activate(_win: &WebviewWindow, _enable: bool) {}
+    pub fn set_window_bounds_atomic(
+        _win: &WebviewWindow,
+        _x: i32,
+        _y: i32,
+        _width: i32,
+        _height: i32,
+    ) -> bool {
+        false
+    }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -929,6 +963,15 @@ mod imp {
         false
     }
     pub fn set_window_no_activate(_win: &WebviewWindow, _enable: bool) {}
+    pub fn set_window_bounds_atomic(
+        _win: &WebviewWindow,
+        _x: i32,
+        _y: i32,
+        _width: i32,
+        _height: i32,
+    ) -> bool {
+        false
+    }
 }
 
 pub fn open_url_native(raw_url: &str) -> Result<String, String> {
@@ -998,6 +1041,16 @@ pub fn exclude_window_from_capture(win: &WebviewWindow) -> bool {
 
 pub fn set_window_no_activate(win: &WebviewWindow, enable: bool) {
     imp::set_window_no_activate(win, enable);
+}
+
+pub fn set_window_bounds_atomic(
+    win: &WebviewWindow,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> bool {
+    imp::set_window_bounds_atomic(win, x, y, width, height)
 }
 
 #[cfg(test)]
