@@ -38,9 +38,10 @@ jobs:
           }
           OPENDIVE_NATIVE_WINDOWS_E2E=0 run_tests --workspace
           run_tests -p opendive-windows --test e2e_windows -- --list --format terse
-          sed -n 's/: test$//p' test.log > cases
+          tr -d '\r' < test.log | sed -n 's/: test$//p' > cases
           test -s cases
           while read -r name; do
             run_tests -p opendive-windows --test e2e_windows -- --exact "$name" --test-threads=1 --nocapture
+            grep -Fq "test result: ok. 1 passed" test.log
             echo "::notice::Passed $name"
           done < cases

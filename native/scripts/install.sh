@@ -99,8 +99,8 @@ step "Ready in $((END - START)) s"
 if [ "$APP_BUILD" = 1 ]; then
   echo "    open app/build/OpenDiveNative.app     the app starts its brain by itself"
 fi
-echo "    make doctor                     check permissions and keys, with fixes in plain words"
-echo "    make brain                      run the brain by hand (for the CLI or another client)"
+echo "    .venv/bin/python -m freefall.cli doctor"
+echo "    .venv/bin/python -m freefall.cli serve --host 127.0.0.1 --port 18765"
 if [ "$OPEN" = 1 ] && [ "$APP_BUILD" = 1 ]; then
   open "$ROOT/app/build/OpenDiveNative.app"
 fi
