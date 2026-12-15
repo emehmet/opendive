@@ -20,3 +20,9 @@ Thumbs.db
 *.swo
 .vscode/
 .idea/
+
+# Native session logs can include typed text and local user configuration.
+/runs/
+/native/runs/
+/freefall.toml
+/native/freefall.toml

@@ -1,0 +1,82 @@
+# OpenDive 0.6.0-1 ile ilk deneme
+
+Bu sürümün [test paketleri](https://github.com/hasanyahsitr/opendive/actions/runs/49657612155) GitHub Actions sayfasında. GitHub oturumu gerekebilir. Windows için `opendive-windows`, macOS için `opendive-macos-universal` arşivini seçin. Windows arşivindeki EXE veya MSI kurucularından birini kullanın. macOS paketi Tauri sürümüdür.
+
+> Test paketleri önceki OpenDive ile aynı uygulama kimliğini kullanır. Mevcut kurulumun ve ayarların etkilenmemesi için ayrı bir deneme bilgisayarı veya sanal makine kullanın. Beta paketlerinde yayıncı imzası ve Apple noter onayı yok. İlk denemede özel pencereleri kapatın ve Rehber Modu’nu seçin.
+
+## ChatGPT hesabıyla çalıştırma
+
+1. [Resmî Codex CLI](https://developers.openai.com/codex/cli/) kurulumunu tamamlayın. Node.js ve npm yüklüyse aşağıdaki komutları kullanabilirsiniz. Windows’ta OpenDive ile **aynı Windows hesabında** çalıştırın. WSL içindeki kurulum Windows programından ayrı kalır.
+2. Girişte **Sign in with ChatGPT** seçin. Son komutun çıktısında `Logged in using ChatGPT` yazmalı.
+
+```sh
+npm install -g @openai/codex@0.177.4
+codex login
+codex login status
+```
+
+3. OpenDive’ı yeniden başlatın. Balona sağ tıklayıp **Ayarlar → ChatGPT → Oturumu kontrol et** yolunu izleyin. Modeli `auto` olarak bırakın ve ayarları kaydedin.
+4. Boş bir metin düzenleyici açın. Balona Shift ile tıklayın ve “Bu pencerede yazı boyutunu nereden değiştiririm?” yazın. Rehberin doğru pencereyi tarif ettiğini kontrol edin. Gerektiğinde Windows’ta Ctrl+Shift+X, Mac’te Cmd+Shift+X ile durdurun.
+
+Oturumu Codex yönetir. OpenDive parola veya oturum dosyası istemez. Model çağrısında görev, yakın konuşma geçmişi, arayüz bilgileri ve ekran görüntüsü Codex’e gider. Görüntü, işlem süresince geçici klasörde tutulur. Codex erişimi ve kullanım kotası hesabınıza bağlıdır. API anahtarıyla açılmış Codex oturumu bu seçenekte reddedilir. Ses tanıma ve seslendirme ayrı ayarlanır. İlk denemeyi yazılı yapın.
+
+CLI bulunamazsa güncel bir yerel kurulum kullanın. Gerekirse `OPENDIVE_CODEX_BIN` ortam değişkenini güvendiğiniz gerçek çalıştırılabilir dosyanın mutlak yoluna ayarlayıp uygulamayı yeniden açın. Windows’ta dosya adı `codex.exe` olmalıdır. PowerShell ve CMD başlatıcıları desteklenmez. Bu kurulumdaki Codex daha yeni bir sürüme güncellenirse seçenekler ve çıktı biçimi değişebilir.
+
+## Hızlı kararları nasıl kontrol ederim?
+
+**En Hızlı (Anlık)** seçeneğini açın. Kişisel talimatlar boşken ilk adımda aşağıdaki karar yolları denenir. Tanılama kaydında görev numarasının yanında hangi yolun kullanıldığını görebilirsiniz.
+
+| Kayıt | Ne zaman seçilir? | Ne yapar? |
+|---|---|---|
+| `local` | Otonom modda “aşağı kaydır” veya arayüz ağacında tek bir etkin “İleri” düğmesi varken “İleri tıkla” | Bu karar için model çağrısını atlar. Rehber modunda tıklama hedefini işaretler. |
+| `decider` | Kısa bir tıklama talebinde tam eşleşme yoksa ve ikinci bir model seçilmişse | Aynı sağlayıcının hızlı modeli en fazla 48 görünür seçenekten bir kimlik seçebilir. Otonom tıklama öncesi onay gerekir. |
+| `planner` | Çok adımlı iş, uygun hedef bulunamaması, geçersiz seçim veya zaman aşımı | Ana model görevi mevcut kurallarla planlar. |
+
+**Hızlı karar modeli** alanını boş bırakmak yerel kuralları korur. Ayrı bir model seçerseniz ekran bilgileri bu modele de gönderilebilir. İkinci modelin bekleme sınırı 1,6 saniyedir. Bu süre aşılırsa ana modele dönülür ve toplam süre uzayabilir. Tıklama öncesi kontrolün yeri, adı, rolü veya pencere başlığı değişmişse işlem durur. Yerel kararın atladığı kısım model çağrısıdır. Ekran okuma ve giriş süreleri devam eder.
+
+## Yerel MCP bağlantısı
+
+MCP, haricî bir istemcinin OpenDive’a istek göndermesini sağlar. Model hesabının aboneliğini aktarmaz. ChatGPT bağlantısını kullanmak için MCP’yi açmanız gerekmez. Claude, Gemini veya Grok hesabının tek başına OpenDive’a model erişimi verdiği varsayılmamalıdır.
+
+1. Ayarlarda **MCP → Bu oturumda aç** seçin. Her oturum yeni bir adres ve gizli anahtar üretir.
+2. Güvendiğiniz yerel istemcide Streamable HTTP bağlantısı seçin. **Adresi kopyala** ile URL’yi alın. **Anahtarı kopyala** ile aldığınız değeri yalnızca istemcinin Bearer alanına girin. Panoyu temizleyin. Anahtarı sohbete, kaynak koda veya ekran görüntüsüne eklemeyin.
+3. Örneğin Codex CLI’yi ayrı bir MCP istemcisi olarak kullanmak için PowerShell’de önce adresi, sonra anahtarı kopyalayıp ilgili satırları çalıştırın. Bu adım istemcinin yerel yapılandırmasına sunucu kaydı ekler.
+
+```powershell
+# Adresi kopyaladıktan sonra
+$odUrl = (Get-Clipboard -Raw).Trim()
+# Anahtarı kopyaladıktan sonra
+$env:OPENDIVE_MCP_TOKEN = (Get-Clipboard -Raw).Trim()
+Set-Clipboard -Value ""
+codex mcp add opendive --url $odUrl --bearer-token-env-var OPENDIVE_MCP_TOKEN
+codex
+```
+
+4. İstemciden önce `opendive_status` çağırmasını isteyin. Sonra `opendive_observe` çağrısını OpenDive’da reddederek ekran paylaşılmadığını kontrol edin. Bağlantıyı kapatınca eski anahtar kullanılamaz. Çalışan bir görevi ayrıca durdurun. Codex’ten çıktıktan sonra kaydı ve oturum değişkenini kaldırabilirsiniz.
+
+```powershell
+codex mcp remove opendive
+Remove-Item Env:OPENDIVE_MCP_TOKEN
+```
+
+| Araç | Yetki |
+|---|---|
+| `opendive_status` | Mod, durum ve adım numarasını verir. |
+| `opendive_stop` | Çalışan görevi durdurur ve bekleyen onayı iptal eder. |
+| `opendive_run_task` | Yerel onayla seçili modda yeni bir görev başlatır. Kabul yanıtı, görevin tamamlandığı anlamına gelmez. |
+| `opendive_observe` | Her çağrıda ayrı onayla birincil ekranın **tam görüntüsünü** istemciye gönderir. Bildirimler ve başka pencereler de görünebilir. |
+
+Onay bekleme süresi 45 saniyedir. Bağlantı yalnızca 127.0.0.1 üzerindedir. Uzak bir sohbet sitesinin bu adrese erişmesi beklenmez. Bağlantıyı internete açmayın. Onay verdiğiniz masaüstü görevi, OpenDive’ın kendi sağlayıcısına ekran bilgisi gönderebilir.
+
+## Yerel Swift ve Windows istemcilerini denemek
+
+[OpenDive Native](../native/README.md) ayrıca kurulur. Aynı anda tek masaüstü denetleyicisi çalıştırın. macOS 14 ve üzeri için Swift 6, Command Line Tools ve Python 3.12 ile depo kökünde aşağıdaki komutları kullanın.
+
+```sh
+cd native
+./scripts/install.sh --open
+```
+
+Swift sürümünde tek uygulama seçimi, arka plan komutları, canlı oturum, uygulama notları ve görev geçmişi bulunur. Native MCP sunucusu için yerel istemcinize `native/.venv/bin/python` dosyasının tam yolunu ve `-m freefall.cli mcp` argümanlarını verin. Bu sürüm daha geniş yetkili dokuz araca sahiptir. Tauri sürümünün dört araçlı onay modeli bu sunucu için geçerli değildir. Yalnızca güvendiğiniz bir istemci kullanın ve önce dry-run modunu seçin.
+
+Windows Native deneysel komut satırı sürümü [kurulum örneğinde](../native/README.md#experimental-windows-client) anlatılıyor. Tam ekran yerine tek uygulamayı paylaşmak için `--private` kullanın. Arayüzü ve ChatGPT seçeneğini birlikte denemek için üstteki Windows paketini kullanın.

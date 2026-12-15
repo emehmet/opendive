@@ -7,6 +7,10 @@
   &nbsp; · &nbsp; <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 
+> **Testing 0.6.0-1** · [Windows & macOS test builds](https://github.com/hasanyahsitr/opendive/actions/runs/49657612155) · [Setup](docs/desktop-integrations.md) · [Optional native clients](native/README.md)
+>
+> Try ChatGPT through the official Codex CLI, connect a local MCP client or let OpenDive handle simple clicks and scrolling without a model call. These builds share the stable app identity. Use an isolated machine for testing. The download above is the stable release.
+
 **OpenDive is an open-source desktop assistant for Windows and macOS.** Speak or type a request to switch between windows, find a file, fill out a form or get help with a setting in the app you’re using.
 
 **Guide Mode** highlights the next step on your screen. **Autonomous Mode** uses the mouse and keyboard. You can change the instructions or stop the task while it runs.

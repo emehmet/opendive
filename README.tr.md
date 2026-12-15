@@ -7,6 +7,10 @@
   &nbsp; · &nbsp; <a href="CONTRIBUTING.md">Katkıda bulun</a>
 </p>
 
+> **0.6.0-1 deneme sürümü** · [Windows ve macOS paketleri](https://github.com/hasanyahsitr/opendive/actions/runs/49657612155) · [Kurulum](docs/desktop-integrations.tr.md) · [Freefall karşılaştırması](docs/freefall-inceleme.tr.md)
+>
+> ChatGPT hesabınızla Codex üzerinden görev verin, yerel bir MCP istemcisi bağlayın veya basit tıklama ve kaydırma işlemlerinde model çağrısını atlayın. Deneme ve kararlı sürüm aynı uygulama kimliğini kullanır. Ayrı bir test bilgisayarı öneriyoruz. Üstteki indirme bağlantısı kararlı sürümü açar.
+
 **OpenDive, Windows ve macOS için açık kaynaklı bir masaüstü asistanı.** Sesli veya yazılı komutlarla pencereler arasında geçiş yapın, dosya bulun, form doldurun ya da kullandığınız uygulamada bir ayarın yerini sorun.
 
 **Rehber Modu** bir sonraki adımı ekranda işaretler. **Otonom Mod** fare ve klavyeyi kullanır. İşlem sürerken yeni bir talimat verebilir veya görevi durdurabilirsiniz.
