@@ -7,28 +7,45 @@
   &nbsp; · &nbsp; <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 
-OpenDive is an open-source desktop assistant. Ask where a setting is and it highlights the control in the app you’re using. If you’d like it to do the clicking and typing, switch from **Guide Mode** to **Autonomous Mode** in the tray menu.
+**OpenDive is an open-source desktop assistant for Windows and macOS.** Speak or type a request while you work. In **Guide Mode**, OpenDive points to the next step on your screen. In **Autonomous Mode**, it can bring an open window forward, click controls and type for you.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/guide-en.png">
   <img alt="Guide Mode points to the Spoken Replies checkbox in OpenDive Settings." src="docs/guide-en.gif" width="100%">
 </picture>
 
-<sub>Guide Mode in the OpenDive interface. This demo uses a scripted reply.</sub>
+<sub>“How do I mute the voice?” &nbsp;·&nbsp; Guide Mode in OpenDive Settings, shown with a scripted response.</sub>
+
+## What if Paint is already open?
+
+Say “Open Paint” after switching away from a drawing. OpenDive checks the titles of open windows first. When it finds Paint, it brings that window forward. If Paint is still loading, a second request in the same task won’t launch another copy.
+
+With launch learning enabled, OpenDive measures how long each supported app takes to appear on your computer. After three successful launches, it uses those timings to decide how long to wait. You can inspect or clear the estimates in Settings.
+
+<details>
+<summary>How we tested repeated requests</summary>
+
+We simulated seven requests for YouTube and three for Paint. When matching windows were already visible, OpenDive made no launch calls. When the windows appeared after a delay, it made one call per target. This test checks the launch logic. It doesn’t measure how fast Paint opens on a particular PC.
+
+[Window matching and tests](src-tauri/src/launch.rs) · [Full test report in Turkish](docs/test-raporu.tr.md)
+
+</details>
 
 ## Getting started
 
 1. [Install OpenDive](https://github.com/hasanyahsitr/opendive/releases/latest). Choose the **x64 setup.exe** for Windows or the **universal.dmg** for Mac. Builds are unsigned. Check the download against `SHA256SUMS.txt`.
-2. Right-click the **four dots** and open **Settings**. Choose Gemini, OpenAI or Claude and save your API key. For local use, select Ollama with a vision model.
+2. Right-click the **four dots** and open **Settings**. Save your own Gemini, OpenAI or Anthropic API key. For local use, select Ollama with a vision model.
 3. Click the dots to speak. To type, hold <kbd>Shift</kbd> and click. New installations start in Guide Mode.
 
 **To stop a task**, press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>X</kbd> on Windows or <kbd>⌘</kbd> + <kbd>Shift</kbd> + <kbd>X</kbd> on Mac.
 
-## Working with an open window
+## Two things to try
 
-Say **“Open Paint”** while you have a drawing in progress. OpenDive looks for a matching window and brings it forward. If Paint is still starting, another request in the same task won’t launch a second copy.
+**Draw a clock in Paint** · On Windows, open a blank canvas, select the pencil and switch to Autonomous Mode. Ask “Draw a clock with numbers showing 10:10.” Check the drawing area before approving. OpenDive calculates the strokes locally, without writing a temporary image.
 
-For a YouTube Short, open the clip in Chrome or Edge and use the [optional browser extension](extension/README.md). It shares the current clip’s link, title, playback time and visible captions for up to two minutes. It doesn’t record audio. Switching tabs ends sharing.
+**Ask about a YouTube Short** · In Chrome or Edge, open a Short with captions in another language and [share it with OpenDive](extension/README.md). Ask “Translate the current caption into English.” The extension shares the link, title, playback time and visible captions for up to two minutes. It stops when you switch tabs and never records audio.
+
+Both features are experimental. [See what changed in 0.5.0](docs/release.md).
 
 <details>
 <summary><strong>Shortcuts and permissions</strong></summary>

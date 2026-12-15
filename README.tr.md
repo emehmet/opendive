@@ -7,14 +7,29 @@
   &nbsp; · &nbsp; <a href="CONTRIBUTING.md">Katkıda bulun</a>
 </p>
 
-OpenDive, sesle veya yazıyla kullanabileceğiniz açık kaynaklı bir masaüstü asistanı. Bir ayarı bulamadığınızda nerede olduğunu sorun. **Rehber Modu** ilgili düğmeyi ekranınızda işaretler. Fare ve klavyeyi OpenDive’ın kullanmasını isterseniz sistem tepsisinden **Otonom Mod**’u açın.
+**OpenDive, Windows ve macOS için açık kaynaklı bir masaüstü asistanı.** Çalıştığınız uygulamadan ayrılmadan ne yapmak istediğinizi söyleyin ya da yazın. **Rehber Modu** nereye tıklayacağınızı ekranda gösterir. **Otonom Mod** açık bir pencereyi öne getirebilir, düğmelere tıklayabilir ve sizin için yazı yazabilir.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/guide-tr.png">
   <img alt="Rehber Modu, Ayarlar penceresinde Sesli Yanıt kutusunu işaretliyor." src="docs/guide-tr.gif" width="100%">
 </picture>
 
-<sub>Bu örnekte OpenDive’ın kendi arayüzü ve önceden hazırlanmış bir yanıt kullanıldı.</sub>
+<sub>“Sesli yanıtı nasıl kapatırım?” &nbsp;·&nbsp; Bu örnekte OpenDive’ın ayarlar ekranı ve önceden hazırlanmış bir yanıt kullanıldı.</sub>
+
+## Paint zaten açıksa ne olur?
+
+Bir çizimin ortasında başka bir pencereye geçtiniz. “Paint’i aç” dediğinizde OpenDive önce açık pencerelerin başlıklarını kontrol eder. Paint’i bulursa çiziminizi öne getirir. Paint hâlâ yükleniyorsa aynı görevde komutun tekrarlanması ikinci bir pencere açmaz.
+
+İsterseniz OpenDive, tanıdığı uygulamaların ne kadar sürede açıldığını da ölçer. Üç başarılı açılıştan sonra her uygulama için bekleme süresini ayrı ayrı ayarlar. Kayıtları Ayarlar’dan görebilir veya silebilirsiniz.
+
+<details>
+<summary>Tekrarlanan komutları nasıl test ettik?</summary>
+
+Masaüstünü simüle ettiğimiz testte YouTube için yedi, Paint için üç açma isteği gönderdik. Pencereler zaten görünüyorsa OpenDive hiçbirini yeniden açmadı. Pencereler gecikmeli göründüğünde her biri için tek açma komutu verdi. Bu test, komut tekrarlarını denetliyor. Gerçek bir bilgisayarda Paint’in açılış hızını ölçmüyor.
+
+[Test raporu](docs/test-raporu.tr.md) · [Pencere seçimi ve test kodu](src-tauri/src/launch.rs)
+
+</details>
 
 ## İlk kullanım
 
@@ -24,11 +39,13 @@ OpenDive, sesle veya yazıyla kullanabileceğiniz açık kaynaklı bir masaüst�
 
 **Görevi durdurmak için** Windows’ta <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>X</kbd>, Mac’te <kbd>⌘</kbd> + <kbd>Shift</kbd> + <kbd>X</kbd> tuşlarına basın.
 
-## Kaldığınız yerden devam edin
+## Deneyebileceğiniz iki komut
 
-Paint’te bir çizim açıkken **“Paint aç”** dediğinizde OpenDive mevcut pencereyi bulup öne getirir. Paint henüz açılıyorsa aynı görevde gelen ikinci istek yeni bir pencere başlatmaz.
+**“Paint’te 10.10’u gösteren rakamlı bir saat çiz.”** Windows’ta boş bir tuval açın, kalemi seçin ve Otonom Mod’a geçin. Onay vermeden önce çizim alanını kontrol edin. OpenDive, çizgilerin konumunu bilgisayarınızda hesaplar. Geçici resim dosyası oluşturmaz.
 
-Bir YouTube Short’unu incelemek için videoyu Chrome veya Edge’de açıp [tarayıcı eklentisiyle](extension/README.md) paylaşabilirsiniz. Eklenti en fazla iki dakika boyunca videonun bağlantısını, başlığını, oynatma süresini ve ekranda görünen altyazıyı iletir. Ses kaydetmez. Sekme değiştirdiğinizde paylaşım biter.
+**“Şu anki altyazıyı Türkçeye çevir.”** Chrome veya Edge’de yabancı dilde altyazısı olan bir YouTube Short’u açıp [eklentiyle paylaşın](extension/README.md). Eklenti en fazla iki dakika boyunca bağlantıyı, başlığı, oynatma süresini ve görünen altyazıyı OpenDive’a iletir. Ses kaydetmez. Sekme değiştirdiğinizde paylaşım biter.
+
+Her iki özellik de deneme aşamasında. [0.5.0 sürüm notlarını okuyun](docs/release.md).
 
 <details>
 <summary><strong>Kısayollar ve izinler</strong></summary>
