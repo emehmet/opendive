@@ -1,9 +1,9 @@
 pub mod agent;
 pub mod capture;
 mod clock;
+pub mod coords;
 #[cfg(all(test, target_os = "windows"))]
 mod desktop_timing;
-pub mod coords;
 pub mod input;
 pub mod keys;
 mod launch;
