@@ -1,17 +1,24 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, RwLock};
-use tokio_tungstenite::accept_hdr_async;
+use tokio_tungstenite::accept_hdr_async_with_config;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::Response as HttpResponse;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
 pub const DEFAULT_BRIDGE_PORT: u16 = 47821;
+const MAX_CLIENTS: usize = 4;
+const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const DOM_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DomElement {
@@ -35,6 +42,12 @@ pub struct DomSnapshot {
     pub title: String,
     #[serde(default)]
     pub elements: Vec<DomElement>,
+}
+
+#[derive(Debug, Clone)]
+struct TimedDomSnapshot {
+    snapshot: DomSnapshot,
+    captured_at: Instant,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,8 +81,73 @@ pub struct WsBridge {
     pub port: u16,
     pub token: String,
     pub connected_clients: AtomicUsize,
-    pub latest_dom_snapshot: RwLock<Option<DomSnapshot>>,
+    latest_dom_snapshot: RwLock<Option<TimedDomSnapshot>>,
     pub cmd_tx: broadcast::Sender<String>,
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars {
+        s.to_string()
+    } else {
+        chars[..max_chars].iter().collect()
+    }
+}
+
+fn constant_time_token_eq(provided: &str, expected: &str) -> bool {
+    let a = provided.as_bytes();
+    let b = expected.as_bytes();
+    a.len() == b.len() && bool::from(a.ct_eq(b))
+}
+
+fn is_allowed_origin(origin: Option<&str>) -> bool {
+    match origin.map(str::trim) {
+        // Non-browser native tools / local extension workers may omit Origin.
+        None | Some("") => true,
+        Some(orig) => {
+            let lower = orig.to_ascii_lowercase();
+            lower.starts_with("chrome-extension://")
+                || lower.starts_with("moz-extension://")
+                || lower.starts_with("safari-web-extension://")
+                || lower.starts_with("extension://")
+        }
+    }
+}
+
+/// Rejects `?token=` query params so session tokens never leak into logs/URLs.
+/// Accepts `Authorization: Bearer <TOKEN>`, `X-OpenDive-Token: <TOKEN>`, or
+/// `Sec-WebSocket-Protocol: opendive-token.<TOKEN>`.
+fn extract_header_token(req: &Request) -> (Option<String>, Option<String>) {
+    if let Some(hdr) = req.headers().get("x-opendive-token") {
+        if let Ok(s) = hdr.to_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return (Some(trimmed.to_string()), None);
+            }
+        }
+    }
+    if let Some(auth) = req.headers().get("authorization") {
+        if let Ok(s) = auth.to_str() {
+            if let Some(token) = s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")) {
+                let trimmed = token.trim();
+                if !trimmed.is_empty() {
+                    return (Some(trimmed.to_string()), None);
+                }
+            }
+        }
+    }
+    if let Some(proto) = req.headers().get("sec-websocket-protocol") {
+        if let Ok(s) = proto.to_str() {
+            for item in s.split(',').map(str::trim) {
+                if let Some(tok) = item.strip_prefix("opendive-token.") {
+                    if !tok.is_empty() {
+                        return (Some(tok.to_string()), Some(item.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    (None, None)
 }
 
 impl WsBridge {
@@ -88,7 +166,12 @@ impl WsBridge {
     }
 
     pub async fn status(&self) -> BridgeStatus {
-        let has_dom = self.latest_dom_snapshot.read().await.is_some();
+        let has_dom = {
+            let guard = self.latest_dom_snapshot.read().await;
+            guard
+                .as_ref()
+                .is_some_and(|t| t.captured_at.elapsed() <= DOM_TTL)
+        };
         BridgeStatus {
             port: self.port,
             url: format!("ws://127.0.0.1:{}", self.port),
@@ -98,17 +181,31 @@ impl WsBridge {
         }
     }
 
+    pub async fn clear_dom_snapshot(&self) {
+        *self.latest_dom_snapshot.write().await = None;
+    }
+
     pub async fn format_dom_for_llm(&self) -> Option<String> {
         let guard = self.latest_dom_snapshot.read().await;
-        let snap = guard.as_ref()?;
+        let timed = guard.as_ref()?;
+        if timed.captured_at.elapsed() > DOM_TTL {
+            return None;
+        }
+        let snap = &timed.snapshot;
         let mut out = format!(
             "Chrome/Edge Extension DOM Bridge: \"{}\" ({})",
-            snap.title, snap.url
+            truncate_str(&snap.title, 120),
+            truncate_str(&snap.url, 200)
         );
         for (idx, el) in snap.elements.iter().take(40).enumerate() {
             out.push_str(&format!(
                 "\n- dom#{} <{}> \"{}\" ({}) @ ({},{})",
-                idx, el.tag, el.text, el.selector, el.x, el.y
+                idx,
+                truncate_str(&el.tag, 24),
+                truncate_str(&el.text, 80),
+                truncate_str(&el.selector, 80),
+                el.x.min(1000),
+                el.y.min(1000)
             ));
         }
         Some(out)
@@ -151,49 +248,66 @@ pub async fn start_ws_bridge(port: u16) -> Result<(Arc<WsBridge>, u16), String> 
     Ok((bridge, bound_port))
 }
 
-fn extract_token_from_request(req: &Request) -> Option<String> {
-    if let Some(query) = req.uri().query() {
-        for pair in query.split('&') {
-            if let Some(val) = pair.strip_prefix("token=") {
-                if !val.is_empty() {
-                    return Some(val.to_string());
-                }
-            }
-        }
-    }
-    if let Some(hdr) = req.headers().get("x-opendive-token") {
-        if let Ok(s) = hdr.to_str() {
-            return Some(s.trim().to_string());
-        }
-    }
-    if let Some(auth) = req.headers().get("authorization") {
-        if let Ok(s) = auth.to_str() {
-            if let Some(token) = s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")) {
-                return Some(token.trim().to_string());
-            }
-        }
-    }
-    None
-}
-
 async fn handle_connection(bridge: Arc<WsBridge>, stream: TcpStream) -> Result<(), String> {
+    if bridge.connected_clients.load(Ordering::SeqCst) >= MAX_CLIENTS {
+        return Err("Max WS bridge clients reached".to_string());
+    }
+
     let expected_token = bridge.token.clone();
-    let callback = |req: &Request, response: Response| -> Result<Response, ErrorResponse> {
-        let provided = extract_token_from_request(req);
-        if provided.as_deref() == Some(expected_token.as_str()) {
-            Ok(response)
-        } else {
-            let err = HttpResponse::builder()
-                .status(401)
-                .body(Some("Unauthorized: invalid or missing OpenDive bridge token".to_string()))
-                .unwrap();
-            Err(err)
+    let active_count = bridge.connected_clients.load(Ordering::SeqCst);
+
+    let callback = |req: &Request, mut response: Response| -> Result<Response, ErrorResponse> {
+        if active_count >= MAX_CLIENTS {
+            return Err(HttpResponse::builder()
+                .status(429)
+                .body(Some("Too Many Connections".to_string()))
+                .unwrap());
         }
+
+        let origin = req
+            .headers()
+            .get("origin")
+            .and_then(|v| v.to_str().ok());
+        if !is_allowed_origin(origin) {
+            return Err(HttpResponse::builder()
+                .status(403)
+                .body(Some("Forbidden: disallowed Origin".to_string()))
+                .unwrap());
+        }
+
+        let (provided, matched_proto) = extract_header_token(req);
+        let valid = provided
+            .as_deref()
+            .is_some_and(|tok| constant_time_token_eq(tok, &expected_token));
+
+        if !valid {
+            return Err(HttpResponse::builder()
+                .status(401)
+                .body(Some(
+                    "Unauthorized: missing or invalid header token".to_string(),
+                ))
+                .unwrap());
+        }
+
+        if let Some(proto) = matched_proto {
+            if let Ok(val) = proto.parse() {
+                response.headers_mut().append("Sec-WebSocket-Protocol", val);
+            }
+        }
+        Ok(response)
     };
 
-    let mut ws = accept_hdr_async(stream, callback)
-        .await
-        .map_err(|e| format!("WS handshake rejected: {e}"))?;
+    let mut ws_cfg = WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(MAX_MESSAGE_BYTES);
+    ws_cfg.max_frame_size = Some(MAX_MESSAGE_BYTES);
+
+    let mut ws = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        accept_hdr_async_with_config(stream, callback, Some(ws_cfg)),
+    )
+    .await
+    .map_err(|_| "WS handshake timed out".to_string())?
+    .map_err(|e| format!("WS handshake rejected: {e}"))?;
 
     bridge.connected_clients.fetch_add(1, Ordering::SeqCst);
     let mut cmd_rx = bridge.cmd_tx.subscribe();
@@ -213,13 +327,24 @@ async fn handle_connection(bridge: Arc<WsBridge>, stream: TcpStream) -> Result<(
                                     let reply = serde_json::json!({
                                         "type": "welcome",
                                         "protocol": "opendive-bridge/1.0",
-                                        "client": client
+                                        "client": truncate_str(&client, 64)
                                     });
                                     let _ = ws.send(Message::Text(reply.to_string().into())).await;
                                 }
-                                Ok(BridgeIncoming::DomSnapshot { url, title, elements }) => {
+                                Ok(BridgeIncoming::DomSnapshot { url, title, mut elements }) => {
+                                    if elements.len() > 40 {
+                                        elements.truncate(40);
+                                    }
+                                    let snap = DomSnapshot {
+                                        url: truncate_str(&url, 200),
+                                        title: truncate_str(&title, 120),
+                                        elements,
+                                    };
                                     let mut guard = bridge.latest_dom_snapshot.write().await;
-                                    *guard = Some(DomSnapshot { url, title, elements });
+                                    *guard = Some(TimedDomSnapshot {
+                                        snapshot: snap,
+                                        captured_at: Instant::now(),
+                                    });
                                     let _ = ws.send(Message::Text(r#"{"type":"ack"}"#.into())).await;
                                 }
                                 Err(err) => {
@@ -246,6 +371,9 @@ async fn handle_connection(bridge: Arc<WsBridge>, stream: TcpStream) -> Result<(
     }
 
     bridge.connected_clients.fetch_sub(1, Ordering::SeqCst);
+    if bridge.connected_clients.load(Ordering::SeqCst) == 0 {
+        bridge.clear_dom_snapshot().await;
+    }
     Ok(())
 }
 
@@ -253,19 +381,42 @@ async fn handle_connection(bridge: Arc<WsBridge>, stream: TcpStream) -> Result<(
 mod tests {
     use super::*;
     use tokio_tungstenite::connect_async;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
     #[tokio::test]
-    async fn test_ws_bridge_auth_ping_and_dom_snapshot() {
+    async fn test_ws_bridge_rejects_query_token_and_bad_origin_and_accepts_header() {
         let (bridge, port) = start_ws_bridge(0).await.expect("bind ephemeral ws port");
         assert_eq!(bridge.token.len(), 64);
 
-        // 1. Unauthenticated connection must fail with HTTP 401
-        let unauth = connect_async(format!("ws://127.0.0.1:{port}/?token=wrong-token")).await;
-        assert!(unauth.is_err(), "unauthenticated client must be rejected");
+        // 1. Query parameter ?token= MUST be rejected (P1-03)
+        let query_res =
+            connect_async(format!("ws://127.0.0.1:{port}/?token={}", bridge.token)).await;
+        assert!(query_res.is_err(), "query param tokens must be rejected");
 
-        // 2. Authenticated connection succeeds
-        let url = format!("ws://127.0.0.1:{port}/?token={}", bridge.token);
-        let (mut client, _) = connect_async(url).await.expect("valid token should connect");
+        // 2. Malicious web Origin MUST be rejected with 403
+        let mut bad_orig_req = format!("ws://127.0.0.1:{port}/").into_client_request().unwrap();
+        bad_orig_req.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {}", bridge.token).parse().unwrap(),
+        );
+        bad_orig_req
+            .headers_mut()
+            .insert("Origin", "https://evil.example".parse().unwrap());
+        assert!(connect_async(bad_orig_req).await.is_err());
+
+        // 3. Valid extension Origin + header token succeeds
+        let mut ok_req = format!("ws://127.0.0.1:{port}/").into_client_request().unwrap();
+        ok_req.headers_mut().insert(
+            "X-OpenDive-Token",
+            bridge.token.parse().unwrap(),
+        );
+        ok_req
+            .headers_mut()
+            .insert("Origin", "chrome-extension://abcdef123456".parse().unwrap());
+
+        let (mut client, _) = connect_async(ok_req)
+            .await
+            .expect("valid header token + extension origin should connect");
 
         client
             .send(Message::Text(r#"{"type":"ping"}"#.into()))
@@ -274,7 +425,7 @@ mod tests {
         let pong = client.next().await.unwrap().unwrap();
         assert!(pong.to_text().unwrap().contains(r#""type":"pong""#));
 
-        // 3. DOM snapshot ingestion
+        // 4. DOM snapshot ingestion + clear
         let snap = serde_json::json!({
             "type": "dom_snapshot",
             "url": "https://example.com",
@@ -296,5 +447,8 @@ mod tests {
             .expect("dom snapshot stored");
         assert!(dom_text.contains("Example Page"));
         assert!(dom_text.contains("Sign In"));
+
+        bridge.clear_dom_snapshot().await;
+        assert!(bridge.format_dom_for_llm().await.is_none());
     }
 }

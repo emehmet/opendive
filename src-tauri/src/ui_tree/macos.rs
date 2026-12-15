@@ -4,7 +4,7 @@ use std::ptr;
 use std::time::Instant;
 
 use crate::coords::{rect_to_normalized, MonitorBounds};
-use crate::ui_tree::{UiElementSummary, UiTreeSnapshot};
+use crate::ui_tree::{point_in_bounds, redact_sensitive_text, UiElementSummary, UiTreeSnapshot};
 
 type CFTypeRef = *const c_void;
 type CFStringRef = *const c_void;
@@ -254,7 +254,9 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
     };
 
     let focused_win = copy_ax_attr(focused_app.as_ptr(), "AXFocusedWindow").unwrap_or(focused_app);
-    let window_title = get_ax_string(focused_win.as_ptr(), "AXTitle").unwrap_or_default();
+    let window_title = redact_sensitive_text(
+        &get_ax_string(focused_win.as_ptr(), "AXTitle").unwrap_or_default(),
+    );
 
     let mut elements = Vec::new();
     let mut queue = VecDeque::new();
@@ -269,36 +271,46 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
 
         if depth > 0 {
             if let Some(role_raw) = get_ax_string(node.as_ptr(), "AXRole") {
+                // Skip secure password fields completely (P1-10)
+                if role_raw == "AXSecureTextField" {
+                    continue;
+                }
                 if let Some(role) = is_interactive_role(&role_raw) {
                     if let Some((l, t, r, b)) = get_ax_rect(node.as_ptr()) {
-                        let name = get_ax_string(node.as_ptr(), "AXTitle")
-                            .filter(|s| !s.trim().is_empty())
-                            .or_else(|| get_ax_string(node.as_ptr(), "AXDescription"))
-                            .or_else(|| get_ax_string(node.as_ptr(), "AXValue"))
-                            .unwrap_or_default()
-                            .trim()
-                            .to_string();
+                        let cx = l + (r - l) / 2;
+                        let cy = t + (b - t) / 2;
+                        if point_in_bounds(cx, cy, bounds) {
+                            // Never read AXValue (may contain typed passwords/PII); read label metadata only.
+                            let raw_name = get_ax_string(node.as_ptr(), "AXTitle")
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| get_ax_string(node.as_ptr(), "AXDescription"))
+                                .or_else(|| get_ax_string(node.as_ptr(), "AXPlaceholderValue"))
+                                .unwrap_or_default()
+                                .trim()
+                                .to_string();
+                            let name = redact_sensitive_text(&raw_name);
 
-                        if !name.is_empty()
-                            || matches!(
-                                role_raw.as_str(),
-                                "AXTextField" | "AXTextArea" | "AXSearchField"
-                            )
-                        {
-                            let (x, y, w, h) = rect_to_normalized(l, t, r, b, bounds);
-                            let enabled = get_ax_bool(node.as_ptr(), "AXEnabled").unwrap_or(true);
-                            let focused = get_ax_bool(node.as_ptr(), "AXFocused").unwrap_or(false);
-                            elements.push(UiElementSummary {
-                                id: elements.len(),
-                                role: role.to_string(),
-                                name,
-                                x,
-                                y,
-                                w,
-                                h,
-                                enabled,
-                                focused,
-                            });
+                            if !name.is_empty()
+                                || matches!(
+                                    role_raw.as_str(),
+                                    "AXTextField" | "AXTextArea" | "AXSearchField"
+                                )
+                            {
+                                let (x, y, w, h) = rect_to_normalized(l, t, r, b, bounds);
+                                let enabled = get_ax_bool(node.as_ptr(), "AXEnabled").unwrap_or(true);
+                                let focused = get_ax_bool(node.as_ptr(), "AXFocused").unwrap_or(false);
+                                elements.push(UiElementSummary {
+                                    id: elements.len(),
+                                    role: role.to_string(),
+                                    name,
+                                    x,
+                                    y,
+                                    w,
+                                    h,
+                                    enabled,
+                                    focused,
+                                });
+                            }
                         }
                     }
                 }
@@ -333,4 +345,20 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
         capture_ms: started.elapsed().as_millis() as u64,
         permission_warning: None,
     }
+}
+
+/// Returns the focused window center coordinates on macOS so capture targets the same monitor.
+pub fn focused_window_center() -> Option<(i32, i32)> {
+    if unsafe { AXIsProcessTrusted() == 0 } {
+        return None;
+    }
+    let sys_raw = unsafe { AXUIElementCreateSystemWide() };
+    if sys_raw.is_null() {
+        return None;
+    }
+    let sys = CfOwned(sys_raw);
+    let app = copy_ax_attr(sys.as_ptr(), "AXFocusedApplication")?;
+    let win = copy_ax_attr(app.as_ptr(), "AXFocusedWindow").unwrap_or(app);
+    let (l, t, r, b) = get_ax_rect(win.as_ptr())?;
+    Some((l + (r - l) / 2, t + (b - t) / 2))
 }

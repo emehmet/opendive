@@ -31,17 +31,63 @@ pub struct UiTreeSnapshot {
     pub permission_warning: Option<String>,
 }
 
+pub fn point_in_bounds(cx: i32, cy: i32, bounds: &MonitorBounds) -> bool {
+    let max_x = bounds.origin_x.saturating_add(bounds.width as i32);
+    let max_y = bounds.origin_y.saturating_add(bounds.height as i32);
+    cx >= bounds.origin_x && cx < max_x && cy >= bounds.origin_y && cy < max_y
+}
+
+/// Redacts common secret formats, bearer tokens, and card-like long digit sequences
+/// before UI strings are included in model prompts.
+pub fn redact_sensitive_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len().min(96));
+    for word in input.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let lower = word.to_ascii_lowercase();
+        let looks_like_secret = lower.starts_with("sk-")
+            || lower.starts_with("aiza")
+            || lower.starts_with("ghp_")
+            || lower.starts_with("gho_")
+            || lower.starts_with("xoxb-")
+            || lower.starts_with("bearer");
+        let digit_count = word.chars().filter(|c| c.is_ascii_digit()).count();
+        let looks_like_card = (13..=19).contains(&digit_count)
+            && word
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '-' || c == ' ');
+
+        if looks_like_secret || looks_like_card {
+            out.push_str("[REDACTED]");
+        } else {
+            out.push_str(word);
+        }
+
+        if out.chars().count() >= 80 {
+            break;
+        }
+    }
+
+    let chars: Vec<char> = out.chars().collect();
+    if chars.len() > 80 {
+        let mut s: String = chars[..79].into_iter().collect();
+        s.push('…');
+        s
+    } else {
+        out
+    }
+}
+
 impl UiTreeSnapshot {
     pub fn format_for_llm(&self) -> String {
-        let mut out = format!(
-            "Active Window [{}]: \"{}\"",
-            self.platform,
-            if self.window_title.is_empty() {
-                "Unknown"
-            } else {
-                &self.window_title
-            }
-        );
+        let safe_title = redact_sensitive_text(if self.window_title.is_empty() {
+            "Unknown"
+        } else {
+            &self.window_title
+        });
+
+        let mut out = format!("Active Window [{}]: \"{}\"", self.platform, safe_title);
 
         if let Some(warn) = &self.permission_warning {
             out.push_str(&format!("\nAccessibility warning: {warn}"));
@@ -56,7 +102,7 @@ impl UiTreeSnapshot {
         for el in self.elements.iter().take(60) {
             let focus_tag = if el.focused { " [FOCUSED]" } else { "" };
             let disabled_tag = if !el.enabled { " [DISABLED]" } else { "" };
-            let clean_name = el.name.replace('\n', " ");
+            let clean_name = redact_sensitive_text(&el.name.replace('\n', " "));
             out.push_str(&format!(
                 "\n- #{} [{}] \"{}\" @ ({},{}) {}x{}{}{}",
                 el.id, el.role, clean_name, el.x, el.y, el.w, el.h, focus_tag, disabled_tag
@@ -79,6 +125,21 @@ pub fn read_active_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         linux::read_ui_tree(bounds)
+    }
+}
+
+pub fn focused_window_center() -> Option<(i32, i32)> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::focused_window_center()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::focused_window_center()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        linux::focused_window_center()
     }
 }
 
@@ -130,5 +191,12 @@ mod tests {
         let text = snap.format_for_llm();
         assert!(text.contains("Accessibility warning: Enable Accessibility permission"));
         assert!(text.contains("rely on screenshot vision"));
+    }
+
+    #[test]
+    fn test_redact_sensitive_text_masks_keys_and_cards() {
+        assert_eq!(redact_sensitive_text("Key sk-proj-1234567890"), "Key [REDACTED]");
+        assert_eq!(redact_sensitive_text("Card 4111-1111-1111-1234"), "Card [REDACTED]");
+        assert_eq!(redact_sensitive_text("Settings Button"), "Settings Button");
     }
 }

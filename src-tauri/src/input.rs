@@ -5,7 +5,10 @@ use std::time::Duration;
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use serde::{Deserialize, Serialize};
 
-use crate::coords::{interpolate_mouse_path, normalized_to_screen, screen_to_normalized, MonitorBounds, MouseSpeed};
+use crate::coords::{
+    interpolate_mouse_path, normalized_to_screen, screen_to_normalized, MonitorBounds, MouseSpeed,
+};
+use crate::keys::{canonical_to_enigo, parse_canonical_key};
 use crate::schema::{AgentAction, OverlayStyle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,76 +58,6 @@ impl EnigoInputDriver {
         let enigo = Enigo::new(&Settings::default())
             .map_err(|e| format!("Failed to initialize OS input driver: {e}"))?;
         Ok(Self { enigo })
-    }
-}
-
-fn map_key_name(raw: &str) -> Result<Key, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Empty key name".to_string());
-    }
-    let lower = trimmed.to_lowercase();
-    match lower.as_str() {
-        "ctrl" | "control" | "lctrl" => Ok(Key::Control),
-        "rctrl" => Ok(Key::RControl),
-        "shift" | "lshift" => Ok(Key::Shift),
-        "rshift" => Ok(Key::RShift),
-        "alt" => Ok(Key::Alt),
-        "option" | "opt" => Ok(Key::Option),
-        "cmd" | "command" | "meta" | "super" | "win" | "windows" => Ok(Key::Meta),
-        "mod" => {
-            #[cfg(target_os = "macos")]
-            {
-                Ok(Key::Meta)
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                Ok(Key::Control)
-            }
-        }
-        "enter" | "return" => Ok(Key::Return),
-        "esc" | "escape" => Ok(Key::Escape),
-        "tab" => Ok(Key::Tab),
-        "space" | " " => Ok(Key::Space),
-        "backspace" | "bksp" => Ok(Key::Backspace),
-        "delete" | "del" => Ok(Key::Delete),
-        "capslock" => Ok(Key::CapsLock),
-        "home" => Ok(Key::Home),
-        "end" => Ok(Key::End),
-        "pageup" | "pgup" => Ok(Key::PageUp),
-        "pagedown" | "pgdn" => Ok(Key::PageDown),
-        "up" | "uparrow" | "arrowup" => Ok(Key::UpArrow),
-        "down" | "downarrow" | "arrowdown" => Ok(Key::DownArrow),
-        "left" | "leftarrow" | "arrowleft" => Ok(Key::LeftArrow),
-        "right" | "rightarrow" | "arrowright" => Ok(Key::RightArrow),
-        "f1" => Ok(Key::F1),
-        "f2" => Ok(Key::F2),
-        "f3" => Ok(Key::F3),
-        "f4" => Ok(Key::F4),
-        "f5" => Ok(Key::F5),
-        "f6" => Ok(Key::F6),
-        "f7" => Ok(Key::F7),
-        "f8" => Ok(Key::F8),
-        "f9" => Ok(Key::F9),
-        "f10" => Ok(Key::F10),
-        "f11" => Ok(Key::F11),
-        "f12" => Ok(Key::F12),
-        "f13" => Ok(Key::F13),
-        "f14" => Ok(Key::F14),
-        "f15" => Ok(Key::F15),
-        "f16" => Ok(Key::F16),
-        "f17" => Ok(Key::F17),
-        "f18" => Ok(Key::F18),
-        "f19" => Ok(Key::F19),
-        "f20" => Ok(Key::F20),
-        _ => {
-            let mut chars = trimmed.chars();
-            if let (Some(c), None) = (chars.next(), chars.next()) {
-                Ok(Key::Unicode(c.to_ascii_lowercase()))
-            } else {
-                Err(format!("Unsupported key: {trimmed}"))
-            }
-        }
     }
 }
 
@@ -180,26 +113,39 @@ impl InputDriver for EnigoInputDriver {
     }
 
     fn press_hotkey(&mut self, keys: &[String]) -> Result<(), String> {
-        let mapped: Vec<Key> = keys
+        let canonical: Vec<_> = keys
             .iter()
-            .map(|k| map_key_name(k))
+            .map(|k| parse_canonical_key(k))
             .collect::<Result<Vec<_>, _>>()?;
-        if mapped.is_empty() {
+        if canonical.is_empty() {
             return Ok(());
         }
 
+        let mapped: Vec<Key> = canonical.into_iter().map(canonical_to_enigo).collect();
         let (modifiers, final_key) = mapped.split_at(mapped.len() - 1);
+        let mut pressed: Vec<Key> = Vec::with_capacity(modifiers.len());
+
         for &m in modifiers {
-            self.enigo
-                .key(m, Direction::Press)
-                .map_err(|e| e.to_string())?;
+            if let Err(err) = self.enigo.key(m, Direction::Press) {
+                for &held in pressed.iter().rev() {
+                    let _ = self.enigo.key(held, Direction::Release);
+                }
+                return Err(err.to_string());
+            }
+            pressed.push(m);
         }
+
         let res = self.enigo.key(final_key[0], Direction::Click);
-        for &m in modifiers.iter().rev() {
-            let _ = self.enigo.key(m, Direction::Release);
+        for &held in pressed.iter().rev() {
+            let _ = self.enigo.key(held, Direction::Release);
         }
         res.map_err(|e| e.to_string())
     }
+}
+
+#[inline]
+fn should_abort(cancel: &AtomicBool, is_autonomous: &AtomicBool) -> bool {
+    cancel.load(Ordering::SeqCst) || !is_autonomous.load(Ordering::SeqCst)
 }
 
 fn smooth_move(
@@ -209,10 +155,11 @@ fn smooth_move(
     bounds: &MonitorBounds,
     speed: MouseSpeed,
     cancel: &AtomicBool,
+    is_autonomous: &AtomicBool,
     step_delay_override_ms: Option<u64>,
     on_event: &mut dyn FnMut(BatchEvent),
 ) -> Result<bool, String> {
-    if cancel.load(Ordering::SeqCst) {
+    if should_abort(cancel, is_autonomous) {
         return Ok(false);
     }
 
@@ -224,7 +171,7 @@ fn smooth_move(
     let delay = step_delay_override_ms.unwrap_or_else(|| speed.step_delay_ms());
 
     for (px, py) in path {
-        if cancel.load(Ordering::SeqCst) {
+        if should_abort(cancel, is_autonomous) {
             return Ok(false);
         }
         driver.move_mouse_abs(px, py)?;
@@ -235,31 +182,39 @@ fn smooth_move(
         }
     }
 
-    Ok(true)
+    // Re-check after the final movement/sleep so cancellation at the end of move blocks clicks!
+    Ok(!should_abort(cancel, is_autonomous))
 }
 
-fn sleep_cancellable(ms: u64, cancel: &AtomicBool, step_delay_override_ms: Option<u64>) -> bool {
+fn sleep_cancellable(
+    ms: u64,
+    cancel: &AtomicBool,
+    is_autonomous: &AtomicBool,
+    step_delay_override_ms: Option<u64>,
+) -> bool {
     let actual_ms = step_delay_override_ms.unwrap_or(ms);
     if actual_ms == 0 {
-        return !cancel.load(Ordering::SeqCst);
+        return !should_abort(cancel, is_autonomous);
     }
     let mut remaining = actual_ms;
     while remaining > 0 {
-        if cancel.load(Ordering::SeqCst) {
+        if should_abort(cancel, is_autonomous) {
             return false;
         }
-        let chunk = remaining.min(20);
+        let chunk = remaining.min(15);
         thread::sleep(Duration::from_millis(chunk));
         remaining -= chunk;
     }
-    !cancel.load(Ordering::SeqCst)
+    !should_abort(cancel, is_autonomous)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn execute_batch(
     actions: &[AgentAction],
     bounds: &MonitorBounds,
     speed: MouseSpeed,
     cancel: &AtomicBool,
+    is_autonomous: &AtomicBool,
     step_delay_override_ms: Option<u64>,
     driver: &mut dyn InputDriver,
     on_event: &mut dyn FnMut(BatchEvent),
@@ -267,7 +222,7 @@ pub fn execute_batch(
     let mut executed = 0usize;
 
     for (index, action) in actions.iter().enumerate() {
-        if cancel.load(Ordering::SeqCst) {
+        if should_abort(cancel, is_autonomous) {
             return Ok(BatchOutcome::Cancelled { executed });
         }
 
@@ -280,6 +235,7 @@ pub fn execute_batch(
                     bounds,
                     speed,
                     cancel,
+                    is_autonomous,
                     step_delay_override_ms,
                     on_event,
                 )? {
@@ -294,9 +250,13 @@ pub fn execute_batch(
                     bounds,
                     speed,
                     cancel,
+                    is_autonomous,
                     step_delay_override_ms,
                     on_event,
                 )? {
+                    return Ok(BatchOutcome::Cancelled { executed });
+                }
+                if should_abort(cancel, is_autonomous) {
                     return Ok(BatchOutcome::Cancelled { executed });
                 }
                 let (btn, btn_name) = match button.as_deref().map(str::to_lowercase).as_deref() {
@@ -319,9 +279,13 @@ pub fn execute_batch(
                     bounds,
                     speed,
                     cancel,
+                    is_autonomous,
                     step_delay_override_ms,
                     on_event,
                 )? {
+                    return Ok(BatchOutcome::Cancelled { executed });
+                }
+                if should_abort(cancel, is_autonomous) {
                     return Ok(BatchOutcome::Cancelled { executed });
                 }
                 driver.mouse_button(MouseBtn::Left, PressDir::Click)?;
@@ -330,7 +294,10 @@ pub fn execute_batch(
                     y: *y,
                     button: "left".to_string(),
                 });
-                if !sleep_cancellable(45, cancel, step_delay_override_ms) {
+                if !sleep_cancellable(45, cancel, is_autonomous, step_delay_override_ms) {
+                    return Ok(BatchOutcome::Cancelled { executed });
+                }
+                if should_abort(cancel, is_autonomous) {
                     return Ok(BatchOutcome::Cancelled { executed });
                 }
                 driver.mouse_button(MouseBtn::Left, PressDir::Click)?;
@@ -348,9 +315,13 @@ pub fn execute_batch(
                     bounds,
                     speed,
                     cancel,
+                    is_autonomous,
                     step_delay_override_ms,
                     on_event,
                 )? {
+                    return Ok(BatchOutcome::Cancelled { executed });
+                }
+                if should_abort(cancel, is_autonomous) {
                     return Ok(BatchOutcome::Cancelled { executed });
                 }
                 driver.mouse_button(MouseBtn::Right, PressDir::Click)?;
@@ -374,26 +345,35 @@ pub fn execute_batch(
                     bounds,
                     speed,
                     cancel,
+                    is_autonomous,
                     step_delay_override_ms,
                     on_event,
                 )? {
                     return Ok(BatchOutcome::Cancelled { executed });
                 }
+                if should_abort(cancel, is_autonomous) {
+                    return Ok(BatchOutcome::Cancelled { executed });
+                }
+
                 driver.mouse_button(MouseBtn::Left, PressDir::Press)?;
-                let moved = smooth_move(
+                let move_res = smooth_move(
                     driver,
                     *to_x,
                     *to_y,
                     bounds,
                     speed,
                     cancel,
+                    is_autonomous,
                     step_delay_override_ms,
                     on_event,
-                )?;
-                // Always release mouse button even if cancelled mid-drag!
-                driver.mouse_button(MouseBtn::Left, PressDir::Release)?;
-                if !moved {
-                    return Ok(BatchOutcome::Cancelled { executed });
+                );
+                // GUARANTEED release cleanup across Ok, Cancelled, AND Err paths!
+                let release_res = driver.mouse_button(MouseBtn::Left, PressDir::Release);
+                match (move_res, release_res) {
+                    (Err(e), _) => return Err(e),
+                    (Ok(_), Err(e)) => return Err(e),
+                    (Ok(false), Ok(())) => return Ok(BatchOutcome::Cancelled { executed }),
+                    (Ok(true), Ok(())) => {}
                 }
                 on_event(BatchEvent::Clicked {
                     x: *to_x,
@@ -403,13 +383,26 @@ pub fn execute_batch(
             }
             AgentAction::TypeText { text, submit } => {
                 if !text.is_empty() {
-                    driver.type_text(text)?;
+                    let chars: Vec<char> = text.chars().collect();
+                    for chunk in chars.chunks(4) {
+                        if should_abort(cancel, is_autonomous) {
+                            return Ok(BatchOutcome::Cancelled { executed });
+                        }
+                        let piece: String = chunk.iter().collect();
+                        driver.type_text(&piece)?;
+                    }
                 }
                 if *submit {
+                    if should_abort(cancel, is_autonomous) {
+                        return Ok(BatchOutcome::Cancelled { executed });
+                    }
                     driver.press_hotkey(&["return".to_string()])?;
                 }
             }
             AgentAction::Hotkey { keys } => {
+                if should_abort(cancel, is_autonomous) {
+                    return Ok(BatchOutcome::Cancelled { executed });
+                }
                 driver.press_hotkey(keys)?;
             }
             AgentAction::Scroll { x, y, dx, dy } => {
@@ -421,16 +414,20 @@ pub fn execute_batch(
                         bounds,
                         speed,
                         cancel,
+                        is_autonomous,
                         step_delay_override_ms,
                         on_event,
                     )? {
                         return Ok(BatchOutcome::Cancelled { executed });
                     }
                 }
+                if should_abort(cancel, is_autonomous) {
+                    return Ok(BatchOutcome::Cancelled { executed });
+                }
                 driver.scroll(*dx, *dy)?;
             }
             AgentAction::Wait { ms } => {
-                if !sleep_cancellable(*ms, cancel, step_delay_override_ms) {
+                if !sleep_cancellable(*ms, cancel, is_autonomous, step_delay_override_ms) {
                     return Ok(BatchOutcome::Cancelled { executed });
                 }
             }
@@ -468,6 +465,11 @@ mod tests {
     struct MockInputDriver {
         pos: (i32, i32),
         calls: Vec<MockCall>,
+        fail_on_move_step: Option<usize>,
+        cancel_on_move_step: Option<(usize, std::sync::Arc<AtomicBool>)>,
+        cancel_on_type_call: Option<(usize, std::sync::Arc<AtomicBool>)>,
+        move_counter: usize,
+        type_counter: usize,
     }
 
     impl MockInputDriver {
@@ -475,14 +477,28 @@ mod tests {
             Self {
                 pos,
                 calls: Vec::new(),
+                fail_on_move_step: None,
+                cancel_on_move_step: None,
+                cancel_on_type_call: None,
+                move_counter: 0,
+                type_counter: 0,
             }
         }
     }
 
     impl InputDriver for MockInputDriver {
         fn move_mouse_abs(&mut self, x: i32, y: i32) -> Result<(), String> {
+            self.move_counter += 1;
+            if Some(self.move_counter) == self.fail_on_move_step {
+                return Err("Simulated move driver error".to_string());
+            }
             self.pos = (x, y);
             self.calls.push(MockCall::Move(x, y));
+            if let Some((step, flag)) = &self.cancel_on_move_step {
+                if self.move_counter == *step {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
             Ok(())
         }
         fn cursor_location(&self) -> Result<(i32, i32), String> {
@@ -497,7 +513,13 @@ mod tests {
             Ok(())
         }
         fn type_text(&mut self, text: &str) -> Result<(), String> {
+            self.type_counter += 1;
             self.calls.push(MockCall::Type(text.to_string()));
+            if let Some((call_n, flag)) = &self.cancel_on_type_call {
+                if self.type_counter == *call_n {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
             Ok(())
         }
         fn press_hotkey(&mut self, keys: &[String]) -> Result<(), String> {
@@ -516,6 +538,7 @@ mod tests {
             scale_factor: 1.0,
         };
         let cancel = AtomicBool::new(false);
+        let autonomous = AtomicBool::new(true);
         let mut driver = MockInputDriver::new((0, 0));
         let mut events = Vec::new();
 
@@ -571,6 +594,7 @@ mod tests {
             &bounds,
             MouseSpeed::Ultra,
             &cancel,
+            &autonomous,
             Some(0),
             &mut driver,
             &mut |ev| events.push(ev),
@@ -583,7 +607,15 @@ mod tests {
                 executed: actions.len()
             }
         );
-        assert!(driver.calls.contains(&MockCall::Type("hello".to_string())));
+        let typed_combined: String = driver
+            .calls
+            .iter()
+            .filter_map(|c| match c {
+                MockCall::Type(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(typed_combined, "hello");
         assert!(driver
             .calls
             .contains(&MockCall::Hotkey(vec!["return".to_string()])));
@@ -606,67 +638,133 @@ mod tests {
     }
 
     #[test]
-    fn test_mid_batch_cancellation_stops_and_releases_drag() {
+    fn test_type_text_cancel_mid_typing_blocks_submit_enter() {
+        // Permanent regression test for Codex fail #1 & Copilot #4
         let bounds = MonitorBounds::default();
-        let cancel = AtomicBool::new(false);
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let autonomous = AtomicBool::new(true);
         let mut driver = MockInputDriver::new((0, 0));
+        driver.cancel_on_type_call = Some((1, std::sync::Arc::clone(&cancel)));
 
-        let actions = vec![
-            AgentAction::DragDrop {
-                from_x: 100,
-                from_y: 100,
-                to_x: 900,
-                to_y: 900,
-                label: None,
-            },
-            AgentAction::TypeText {
-                text: "must-not-run".to_string(),
-                submit: false,
-            },
-        ];
-
-        let mut move_count = 0usize;
+        let actions = vec![AgentAction::TypeText {
+            text: "secret message".to_string(),
+            submit: true,
+        }];
         let outcome = execute_batch(
             &actions,
             &bounds,
-            MouseSpeed::Slow,
+            MouseSpeed::Ultra,
             &cancel,
+            &autonomous,
             Some(0),
             &mut driver,
-            &mut |ev| {
-                if matches!(ev, BatchEvent::CursorMoved { .. }) {
-                    move_count += 1;
-                    // Cancel after reaching `from` and starting drag toward `to`
-                    if move_count > MouseSpeed::Slow.step_count() + 2 {
-                        cancel.store(true, Ordering::SeqCst);
-                    }
-                }
-            },
+            &mut |_| {},
         )
-        .expect("cancel cleanly");
+        .unwrap();
 
         assert_eq!(outcome, BatchOutcome::Cancelled { executed: 0 });
-        assert_eq!(
-            driver.calls.last(),
-            Some(&MockCall::Btn(MouseBtn::Left, PressDir::Release)),
-            "drag_drop must always release mouse button on cancellation"
+        assert!(
+            !driver.calls.iter().any(|c| matches!(c, MockCall::Hotkey(_))),
+            "Enter must NEVER be sent after cancellation during typing"
         );
-        assert!(!driver
-            .calls
-            .iter()
-            .any(|c| matches!(c, MockCall::Type(_))));
     }
 
     #[test]
-    fn test_key_mapper_cross_platform_variants() {
-        assert!(matches!(map_key_name("ctrl"), Ok(Key::Control)));
-        assert!(matches!(map_key_name("shift"), Ok(Key::Shift)));
-        assert!(matches!(map_key_name("alt"), Ok(Key::Alt)));
-        assert!(matches!(map_key_name("cmd"), Ok(Key::Meta)));
-        assert!(matches!(map_key_name("enter"), Ok(Key::Return)));
-        assert!(matches!(map_key_name("Esc"), Ok(Key::Escape)));
-        assert!(matches!(map_key_name("A"), Ok(Key::Unicode('a'))));
-        assert!(matches!(map_key_name("f12"), Ok(Key::F12)));
-        assert!(map_key_name("unknown_key_xyz").is_err());
+    fn test_click_cancel_after_move_blocks_mouse_button() {
+        // Permanent regression test for Codex fail #2
+        let bounds = MonitorBounds::default();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let autonomous = AtomicBool::new(true);
+        let mut driver = MockInputDriver::new((0, 0));
+        // Trigger cancel on the very last move step of Ultra (step 5)
+        driver.cancel_on_move_step = Some((MouseSpeed::Ultra.step_count(), std::sync::Arc::clone(&cancel)));
+
+        let actions = vec![AgentAction::Click {
+            x: 500,
+            y: 500,
+            button: None,
+            label: None,
+        }];
+        let outcome = execute_batch(
+            &actions,
+            &bounds,
+            MouseSpeed::Ultra,
+            &cancel,
+            &autonomous,
+            Some(0),
+            &mut driver,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(outcome, BatchOutcome::Cancelled { executed: 0 });
+        assert!(
+            !driver.calls.iter().any(|c| matches!(c, MockCall::Btn(_, _))),
+            "click must NEVER fire when cancelled on final move step"
+        );
+    }
+
+    #[test]
+    fn test_drag_drop_driver_error_still_releases_mouse_button() {
+        // Permanent regression test for Codex fail #3 & Copilot #8
+        let bounds = MonitorBounds::default();
+        let cancel = AtomicBool::new(false);
+        let autonomous = AtomicBool::new(true);
+        let mut driver = MockInputDriver::new((0, 0));
+        // Ultra has 5 steps to `from`, then error on step 7 during drag toward `to`
+        driver.fail_on_move_step = Some(MouseSpeed::Ultra.step_count() + 2);
+
+        let actions = vec![AgentAction::DragDrop {
+            from_x: 100,
+            from_y: 100,
+            to_x: 800,
+            to_y: 800,
+            label: None,
+        }];
+        let res = execute_batch(
+            &actions,
+            &bounds,
+            MouseSpeed::Ultra,
+            &cancel,
+            &autonomous,
+            Some(0),
+            &mut driver,
+            &mut |_| {},
+        );
+        assert!(res.is_err());
+        assert_eq!(
+            driver.calls.last(),
+            Some(&MockCall::Btn(MouseBtn::Left, PressDir::Release)),
+            "drag_drop must ALWAYS release mouse button even on driver error"
+        );
+    }
+
+    #[test]
+    fn test_switching_to_guide_mode_aborts_batch_before_next_input() {
+        // Permanent regression test for P0-02
+        let bounds = MonitorBounds::default();
+        let cancel = AtomicBool::new(false);
+        let autonomous = AtomicBool::new(false); // Switched to Guide Mode!
+        let mut driver = MockInputDriver::new((0, 0));
+
+        let actions = vec![AgentAction::Click {
+            x: 300,
+            y: 300,
+            button: None,
+            label: None,
+        }];
+        let outcome = execute_batch(
+            &actions,
+            &bounds,
+            MouseSpeed::Ultra,
+            &cancel,
+            &autonomous,
+            Some(0),
+            &mut driver,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(outcome, BatchOutcome::Cancelled { executed: 0 });
+        assert!(driver.calls.is_empty());
     }
 }

@@ -19,6 +19,13 @@ export interface AgentSnapshot {
   step: number;
 }
 
+export interface KillSwitchStatus {
+  toggle_shortcut_ok: boolean;
+  global_abort_shortcut_ok: boolean;
+  double_esc_ok: boolean;
+  stop_pill_ready: boolean;
+}
+
 export interface OverlayStyle {
   font_size?: string;
   theme?: string;
@@ -30,10 +37,11 @@ export interface OverlayStyle {
   max_width?: number;
 }
 
-export interface AppSettings {
+export interface PublicSettings {
   active_provider: ProviderKind;
   models: Record<string, string>;
-  api_keys: Record<string, string>;
+  configured_providers: Record<string, boolean>;
+  masked_keys: Record<string, string>;
   ollama_base_url: string;
   openai_base_url: string;
   mode: AgentMode;
@@ -43,6 +51,12 @@ export interface AppSettings {
   language: string;
   overlay_style: OverlayStyle;
   max_steps: number;
+}
+
+export interface OverlayPublicSettings {
+  mode: AgentMode;
+  language: string;
+  overlay_style: OverlayStyle;
 }
 
 export interface AnnotationPoint {
@@ -120,6 +134,8 @@ export interface OverlayRenderEvent {
 
 export interface ConfirmationRequestEvent {
   id: number;
+  run_id: number;
+  window_title: string;
   reasons: string[];
   matched_keywords: string[];
   actions: AgentAction[];
@@ -143,11 +159,4 @@ export interface BridgeStatus {
   token: string;
   connected_clients: number;
   has_dom_snapshot: boolean;
-}
-
-export interface LogicalRect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
 }

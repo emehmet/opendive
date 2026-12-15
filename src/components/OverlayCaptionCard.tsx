@@ -1,5 +1,4 @@
 import type { CSSProperties } from "react";
-import { Compass } from "lucide-react";
 import type { AgentMode, OverlayStyle } from "../types";
 
 interface OverlayCaptionCardProps {
@@ -11,42 +10,48 @@ interface OverlayCaptionCardProps {
 
 const FONT_SIZE_MAP: Record<string, string> = {
   sm: "13px",
-  md: "16px",
-  lg: "20px",
-  xl: "25px",
+  md: "15px",
+  lg: "19px",
+  xl: "24px",
 };
 
 function resolveThemeColors(style: OverlayStyle) {
   const theme = (style.theme ?? "dark").toLowerCase();
   if (theme === "light") {
     return {
-      bg: style.bg_color && !style.bg_color.includes("10, 15, 28") ? style.bg_color : "rgba(248, 250, 252, 0.94)",
-      text: style.text_color && style.text_color !== "#f1f5f9" ? style.text_color : "#0f172a",
-      accent: style.accent_color ?? "#0284c7",
-      border: "rgba(15, 23, 42, 0.14)",
+      bg:
+        style.bg_color && !style.bg_color.includes("22, 22, 24")
+          ? style.bg_color
+          : "rgba(250, 250, 252, 0.94)",
+      text:
+        style.text_color && style.text_color !== "#f5f5f7"
+          ? style.text_color
+          : "#111113",
+      accent: style.accent_color ?? "#2563eb",
+      border: "rgba(0, 0, 0, 0.12)",
     };
   }
   if (theme === "high-contrast") {
     return {
       bg: "#000000",
       text: "#fde047",
-      accent: "#38bdf8",
+      accent: "#60a5fa",
       border: "#fde047",
     };
   }
   if (theme === "glass") {
     return {
-      bg: "rgba(15, 23, 42, 0.58)",
-      text: style.text_color ?? "#f8fafc",
-      accent: style.accent_color ?? "#22d3ee",
-      border: "rgba(148, 163, 184, 0.35)",
+      bg: "rgba(22, 22, 24, 0.62)",
+      text: style.text_color ?? "#f5f5f7",
+      accent: style.accent_color ?? "#60a5fa",
+      border: "rgba(255, 255, 255, 0.16)",
     };
   }
   return {
-    bg: style.bg_color ?? "rgba(10, 15, 28, 0.90)",
-    text: style.text_color ?? "#f1f5f9",
-    accent: style.accent_color ?? "#22d3ee",
-    border: "rgba(56, 189, 248, 0.35)",
+    bg: style.bg_color ?? "rgba(22, 22, 24, 0.90)",
+    text: style.text_color ?? "#f5f5f7",
+    accent: style.accent_color ?? "#60a5fa",
+    border: "rgba(255, 255, 255, 0.12)",
   };
 }
 
@@ -85,7 +90,7 @@ export function OverlayCaptionCard({
     color: colors.text,
     borderColor: colors.border,
     opacity: styleConfig.opacity ?? 0.94,
-    maxWidth: `${styleConfig.max_width ?? 620}px`,
+    maxWidth: `${styleConfig.max_width ?? 580}px`,
     fontSize,
   };
 
@@ -95,23 +100,23 @@ export function OverlayCaptionCard({
         ? "Guide"
         : "Rehber"
       : language === "en"
-        ? "Autonomous"
+        ? "Auto"
         : "Otonom";
 
   return (
     <div
       style={cardStyle}
-      className={`pointer-events-none fixed z-30 ${posClass} opendive-fade-in rounded-2xl border backdrop-blur-xl px-4 py-3 shadow-[0_14px_45px_rgba(0,0,0,0.45)]`}
+      className={`pointer-events-none fixed z-30 ${posClass} opendive-fade-in rounded-2xl border backdrop-blur-2xl px-4 py-2.5 shadow-[0_14px_40px_rgba(0,0,0,0.45)]`}
     >
-      <div className="flex items-start gap-2.5">
-        <div
-          style={{ backgroundColor: `${colors.accent}22`, color: colors.accent }}
-          className="mt-0.5 px-2 py-0.5 rounded-md text-[11px] font-bold uppercase tracking-wider shrink-0 flex items-center gap-1"
-        >
-          <Compass className="w-3 h-3" />
+      <div className="flex items-center gap-2.5">
+        <span className="flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-white/[0.08] text-[10px] font-medium tracking-wide shrink-0">
+          <span
+            style={{ backgroundColor: colors.accent }}
+            className="w-1.5 h-1.5 rounded-full"
+          />
           {badgeLabel}
-        </div>
-        <p className="font-medium leading-snug">{text}</p>
+        </span>
+        <p className="font-normal leading-snug">{text}</p>
       </div>
     </div>
   );

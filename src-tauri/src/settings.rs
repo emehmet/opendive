@@ -8,6 +8,8 @@ use crate::capture::CaptureFormat;
 use crate::coords::MouseSpeed;
 use crate::schema::OverlayStyle;
 
+const KEYRING_SERVICE: &str = "io.opendive.desktop";
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderKind {
@@ -26,6 +28,15 @@ impl ProviderKind {
             ProviderKind::Anthropic => "anthropic",
             ProviderKind::Ollama => "ollama",
         }
+    }
+
+    pub fn all() -> [ProviderKind; 4] {
+        [
+            ProviderKind::Gemini,
+            ProviderKind::OpenAi,
+            ProviderKind::Anthropic,
+            ProviderKind::Ollama,
+        ]
     }
 }
 
@@ -46,12 +57,94 @@ pub enum VoiceEngine {
     Gemini,
 }
 
+pub trait SecretStore: Send + Sync {
+    fn get_key(&self, provider: ProviderKind) -> Result<Option<String>, String>;
+    fn set_key(&self, provider: ProviderKind, value: &str) -> Result<(), String>;
+    fn delete_key(&self, provider: ProviderKind) -> Result<(), String>;
+}
+
+/// OS native keychain storage:
+/// - Windows: Credential Manager (`windows-native`)
+/// - macOS: Keychain (`apple-native`)
+/// - Linux: Kernel keyutils (`linux-native`)
+pub struct OsKeyringStore;
+
+impl OsKeyringStore {
+    fn entry(provider: ProviderKind) -> Result<keyring::Entry, String> {
+        keyring::Entry::new(KEYRING_SERVICE, &format!("api_key_{}", provider.key()))
+            .map_err(|e| format!("Keychain entry error: {e}"))
+    }
+}
+
+impl SecretStore for OsKeyringStore {
+    fn get_key(&self, provider: ProviderKind) -> Result<Option<String>, String> {
+        let entry = Self::entry(provider)?;
+        match entry.get_password() {
+            Ok(secret) => {
+                let trimmed = secret.trim().to_string();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(trimmed))
+                }
+            }
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(format!("Keychain read failed: {err}")),
+        }
+    }
+
+    fn set_key(&self, provider: ProviderKind, value: &str) -> Result<(), String> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return self.delete_key(provider);
+        }
+        let entry = Self::entry(provider)?;
+        entry
+            .set_password(trimmed)
+            .map_err(|e| format!("Keychain write failed: {e}"))
+    }
+
+    fn delete_key(&self, provider: ProviderKind) -> Result<(), String> {
+        let entry = Self::entry(provider)?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(format!("Keychain delete failed: {err}")),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct MemorySecretStore {
+    inner: std::sync::RwLock<HashMap<String, String>>,
+}
+
+impl SecretStore for MemorySecretStore {
+    fn get_key(&self, provider: ProviderKind) -> Result<Option<String>, String> {
+        Ok(self.inner.read().unwrap().get(provider.key()).cloned())
+    }
+
+    fn set_key(&self, provider: ProviderKind, value: &str) -> Result<(), String> {
+        let trimmed = value.trim().to_string();
+        let mut guard = self.inner.write().unwrap();
+        if trimmed.is_empty() {
+            guard.remove(provider.key());
+        } else {
+            guard.insert(provider.key().to_string(), trimmed);
+        }
+        Ok(())
+    }
+
+    fn delete_key(&self, provider: ProviderKind) -> Result<(), String> {
+        self.inner.write().unwrap().remove(provider.key());
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
     pub active_provider: ProviderKind,
     pub models: HashMap<String, String>,
-    pub api_keys: HashMap<String, String>,
     pub ollama_base_url: String,
     pub openai_base_url: String,
     pub mode: AgentMode,
@@ -61,6 +154,9 @@ pub struct AppSettings {
     pub language: String,
     pub overlay_style: OverlayStyle,
     pub max_steps: usize,
+    // Legacy plaintext field accepted ONLY for one-time migration into OS keychain, never serialized.
+    #[serde(default, skip_serializing, rename = "api_keys")]
+    pub legacy_api_keys: HashMap<String, String>,
 }
 
 impl Default for AppSettings {
@@ -74,7 +170,6 @@ impl Default for AppSettings {
         Self {
             active_provider: ProviderKind::Gemini,
             models,
-            api_keys: HashMap::new(),
             ollama_base_url: "http://127.0.0.1:11434/v1".to_string(),
             openai_base_url: "https://api.openai.com/v1".to_string(),
             mode: AgentMode::Guide,
@@ -84,6 +179,7 @@ impl Default for AppSettings {
             language: "tr".to_string(),
             overlay_style: OverlayStyle::default_dark(),
             max_steps: 20,
+            legacy_api_keys: HashMap::new(),
         }
     }
 }
@@ -102,26 +198,146 @@ impl AppSettings {
             })
     }
 
-    pub fn api_key_for(&self, provider: ProviderKind) -> String {
-        self.api_keys
-            .get(provider.key())
-            .cloned()
-            .unwrap_or_default()
-            .trim()
-            .to_string()
+    pub fn to_public(&self, secrets: &dyn SecretStore) -> PublicSettings {
+        let mut configured_providers = HashMap::new();
+        let mut masked_keys = HashMap::new();
+        for prov in ProviderKind::all() {
+            match secrets.get_key(prov) {
+                Ok(Some(secret)) if !secret.is_empty() => {
+                    configured_providers.insert(prov.key().to_string(), true);
+                    masked_keys.insert(prov.key().to_string(), mask_secret(&secret));
+                }
+                _ => {
+                    configured_providers.insert(prov.key().to_string(), false);
+                }
+            }
+        }
+        PublicSettings {
+            active_provider: self.active_provider,
+            models: self.models.clone(),
+            configured_providers,
+            masked_keys,
+            ollama_base_url: self.ollama_base_url.clone(),
+            openai_base_url: self.openai_base_url.clone(),
+            mode: self.mode,
+            mouse_speed: self.mouse_speed,
+            voice_engine: self.voice_engine,
+            capture_format: self.capture_format,
+            language: self.language.clone(),
+            overlay_style: self.overlay_style.clone(),
+            max_steps: self.max_steps,
+        }
+    }
+
+    pub fn to_overlay_public(&self) -> OverlayPublicSettings {
+        OverlayPublicSettings {
+            mode: self.mode,
+            language: self.language.clone(),
+            overlay_style: self.overlay_style.clone(),
+        }
     }
 }
 
-pub fn load_settings(path: &Path) -> AppSettings {
-    match fs::read_to_string(path) {
+/// Safe settings DTO exposed ONLY to `command-bar` — never contains raw API keys.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PublicSettings {
+    pub active_provider: ProviderKind,
+    pub models: HashMap<String, String>,
+    pub configured_providers: HashMap<String, bool>,
+    pub masked_keys: HashMap<String, String>,
+    pub ollama_base_url: String,
+    pub openai_base_url: String,
+    pub mode: AgentMode,
+    pub mouse_speed: MouseSpeed,
+    pub voice_engine: VoiceEngine,
+    pub capture_format: CaptureFormat,
+    pub language: String,
+    pub overlay_style: OverlayStyle,
+    pub max_steps: usize,
+}
+
+/// Minimal settings DTO emitted to `overlay` and `stop-pill` windows.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OverlayPublicSettings {
+    pub mode: AgentMode,
+    pub language: String,
+    pub overlay_style: OverlayStyle,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PublicSettingsPatch {
+    pub active_provider: ProviderKind,
+    pub models: HashMap<String, String>,
+    pub ollama_base_url: String,
+    pub openai_base_url: String,
+    pub mode: AgentMode,
+    pub mouse_speed: MouseSpeed,
+    pub voice_engine: VoiceEngine,
+    pub capture_format: CaptureFormat,
+    pub language: String,
+    pub overlay_style: OverlayStyle,
+    pub max_steps: usize,
+}
+
+impl PublicSettingsPatch {
+    pub fn apply_into(self, target: &mut AppSettings) {
+        target.active_provider = self.active_provider;
+        target.models = self.models;
+        target.ollama_base_url = self.ollama_base_url;
+        target.openai_base_url = self.openai_base_url;
+        target.mode = self.mode;
+        target.mouse_speed = self.mouse_speed;
+        target.voice_engine = self.voice_engine;
+        target.capture_format = self.capture_format;
+        target.language = self.language;
+        target.overlay_style = self.overlay_style;
+        target.max_steps = self.max_steps.clamp(1, 50);
+    }
+}
+
+pub fn mask_secret(raw: &str) -> String {
+    let chars: Vec<char> = raw.trim().chars().collect();
+    if chars.len() <= 8 {
+        return "••••••••".to_string();
+    }
+    let prefix: String = chars[..4].iter().collect();
+    let suffix: String = chars[chars.len() - 4..].iter().collect();
+    format!("{prefix}••••{suffix}")
+}
+
+pub fn load_settings(path: &Path, secrets: &dyn SecretStore) -> AppSettings {
+    let mut settings = match fs::read_to_string(path) {
         Ok(raw) => serde_json::from_str::<AppSettings>(&raw).unwrap_or_default(),
         Err(_) => AppSettings::default(),
+    };
+
+    if !settings.legacy_api_keys.is_empty() {
+        let mut migrated = false;
+        for prov in ProviderKind::all() {
+            if let Some(val) = settings.legacy_api_keys.get(prov.key()) {
+                if !val.trim().is_empty() && secrets.set_key(prov, val).is_ok() {
+                    migrated = true;
+                }
+            }
+        }
+        settings.legacy_api_keys.clear();
+        if migrated {
+            let _ = save_settings(path, &settings);
+        }
     }
+
+    settings
 }
 
 pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed to create settings dir: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("Failed to secure settings dir permissions: {e}"))?;
+        }
     }
     let json = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("Failed to serialize settings: {e}"))?;
@@ -130,7 +346,8 @@ pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Failed to secure settings file permissions: {e}"))?;
     }
 
     Ok(())
@@ -147,4 +364,48 @@ pub fn fallback_settings_path() -> PathBuf {
             .join("settings.json");
     }
     PathBuf::from("opendive-settings.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_public_settings_never_expose_raw_keys() {
+        let store = MemorySecretStore::default();
+        store
+            .set_key(ProviderKind::Gemini, "AIzaSySecretKey99999999")
+            .unwrap();
+        let settings = AppSettings::default();
+        let pub_dto = settings.to_public(&store);
+
+        let serialized = serde_json::to_string(&pub_dto).unwrap();
+        assert!(!serialized.contains("AIzaSySecretKey99999999"));
+        assert_eq!(pub_dto.configured_providers.get("gemini"), Some(&true));
+        assert_eq!(pub_dto.masked_keys.get("gemini").map(String::as_str), Some("AIza••••9999"));
+    }
+
+    #[test]
+    fn test_legacy_plaintext_key_migration_strips_keys_from_disk() {
+        let dir = std::env::temp_dir().join("opendive_test_settings_mig");
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join("settings.json");
+        fs::write(
+            &file,
+            r#"{"active_provider":"gemini","api_keys":{"gemini":"AIzaLegacySecret1234"}}"#,
+        )
+        .unwrap();
+
+        let store = MemorySecretStore::default();
+        let loaded = load_settings(&file, &store);
+        assert!(loaded.legacy_api_keys.is_empty());
+        assert_eq!(
+            store.get_key(ProviderKind::Gemini).unwrap().as_deref(),
+            Some("AIzaLegacySecret1234")
+        );
+
+        let on_disk = fs::read_to_string(&file).unwrap();
+        assert!(!on_disk.contains("AIzaLegacySecret1234"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

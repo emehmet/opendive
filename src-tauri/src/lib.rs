@@ -2,6 +2,7 @@ pub mod agent;
 pub mod capture;
 pub mod coords;
 pub mod input;
+pub mod keys;
 pub mod providers;
 pub mod safety;
 pub mod schema;
@@ -9,75 +10,148 @@ pub mod settings;
 pub mod ui_tree;
 pub mod ws_bridge;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State};
+use tauri::{
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, State, WebviewWindow,
+};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tokio::sync::RwLock;
 
-use crate::agent::{AgentRuntime, AgentSnapshot, OverlayRenderEvent};
+use crate::agent::{
+    align_overlay_to_bounds, hide_stop_pill, AgentRuntime, AgentSnapshot, KillSwitchStatus,
+    OverlayRenderEvent,
+};
 use crate::capture::primary_monitor_bounds;
 use crate::coords::MouseSpeed;
+use crate::providers::validate_provider_url;
 use crate::schema::{Annotation, AnnotationType, OverlayStyle};
 use crate::settings::{
-    fallback_settings_path, load_settings, save_settings, AgentMode, AppSettings,
+    fallback_settings_path, load_settings, save_settings, AgentMode, AppSettings, OsKeyringStore,
+    ProviderKind, PublicSettings, PublicSettingsPatch, SecretStore,
 };
 use crate::ws_bridge::{start_ws_bridge, BridgeStatus, WsBridge, DEFAULT_BRIDGE_PORT};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LogicalRect {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-}
-
-impl LogicalRect {
-    fn contains(&self, lx: f64, ly: f64) -> bool {
-        lx >= self.x && lx <= self.x + self.width && ly >= self.y && ly <= self.y + self.height
-    }
-}
 
 pub struct AppState {
     pub settings: Arc<RwLock<AppSettings>>,
     pub settings_path: std::path::PathBuf,
+    pub secrets: Arc<dyn SecretStore>,
     pub runtime: Arc<AgentRuntime>,
     pub ws_bridge: Arc<WsBridge>,
-    pub interactive_rects: Arc<Mutex<Vec<LogicalRect>>>,
-    pub executing_input: Arc<AtomicBool>,
+    pub kill_switch_status: Arc<Mutex<KillSwitchStatus>>,
+}
+
+fn require_window(window: &WebviewWindow, allowed: &[&str]) -> Result<(), String> {
+    let label = window.label();
+    if allowed.contains(&label) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Forbidden: window `{label}` is not authorized for this command"
+        ))
+    }
 }
 
 #[tauri::command]
-async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
-    Ok(state.settings.read().await.clone())
+async fn get_settings(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<PublicSettings, String> {
+    require_window(&window, &["command-bar"])?;
+    let guard = state.settings.read().await;
+    Ok(guard.to_public(state.secrets.as_ref()))
+}
+
+#[tauri::command]
+async fn get_overlay_settings(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<crate::settings::OverlayPublicSettings, String> {
+    require_window(&window, &["overlay", "stop-pill", "command-bar"])?;
+    Ok(state.settings.read().await.to_overlay_public())
 }
 
 #[tauri::command]
 async fn save_settings_cmd(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, AppState>,
-    settings: AppSettings,
-) -> Result<AppSettings, String> {
-    save_settings(&state.settings_path, &settings)?;
-    {
+    settings: PublicSettingsPatch,
+) -> Result<PublicSettings, String> {
+    require_window(&window, &["command-bar"])?;
+    validate_provider_url(&settings.openai_base_url).map_err(|e| e.user_safe_message())?;
+    validate_provider_url(&settings.ollama_base_url).map_err(|e| e.user_safe_message())?;
+
+    let prev_mode = state.settings.read().await.mode;
+    let new_mode = settings.mode;
+
+    let (pub_dto, overlay_pub, style) = {
         let mut guard = state.settings.write().await;
-        *guard = settings.clone();
+        settings.apply_into(&mut guard);
+        save_settings(&state.settings_path, &guard)?;
+        (
+            guard.to_public(state.secrets.as_ref()),
+            guard.to_overlay_public(),
+            guard.overlay_style.clone(),
+        )
+    };
+
+    if prev_mode != AgentMode::Guide && new_mode == AgentMode::Guide {
+        state.runtime.switch_to_guide(&app).await;
+    } else {
+        state
+            .runtime
+            .coordinator
+            .is_autonomous
+            .store(new_mode == AgentMode::Autonomous, std::sync::atomic::Ordering::SeqCst);
     }
-    let _ = app.emit("overlay:style-updated", settings.overlay_style.clone());
-    let _ = app.emit("settings:updated", settings.clone());
-    Ok(settings)
+
+    let _ = app.emit_to("overlay", "overlay:style-updated", style);
+    let _ = app.emit_to("overlay", "overlay:settings-updated", overlay_pub.clone());
+    let _ = app.emit_to("stop-pill", "overlay:settings-updated", overlay_pub);
+    let _ = app.emit_to("command-bar", "settings:updated", pub_dto.clone());
+    Ok(pub_dto)
+}
+
+#[tauri::command]
+async fn set_api_key(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    provider: ProviderKind,
+    api_key: String,
+) -> Result<PublicSettings, String> {
+    require_window(&window, &["command-bar"])?;
+    state.secrets.set_key(provider, &api_key)?;
+    let pub_dto = state.settings.read().await.to_public(state.secrets.as_ref());
+    let _ = app.emit_to("command-bar", "settings:updated", pub_dto.clone());
+    Ok(pub_dto)
+}
+
+#[tauri::command]
+async fn delete_api_key(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    provider: ProviderKind,
+) -> Result<PublicSettings, String> {
+    require_window(&window, &["command-bar"])?;
+    state.secrets.delete_key(provider)?;
+    let pub_dto = state.settings.read().await.to_public(state.secrets.as_ref());
+    let _ = app.emit_to("command-bar", "settings:updated", pub_dto.clone());
+    Ok(pub_dto)
 }
 
 #[tauri::command]
 async fn submit_prompt(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, AppState>,
     prompt: String,
     source: Option<String>,
 ) -> Result<bool, String> {
+    require_window(&window, &["command-bar"])?;
     let src = source.unwrap_or_else(|| "text".to_string());
     state.runtime.submit_or_steer(app, prompt, src).await
 }
@@ -85,16 +159,23 @@ async fn submit_prompt(
 #[tauri::command]
 async fn steer_agent(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, AppState>,
     prompt: String,
     source: Option<String>,
 ) -> Result<bool, String> {
+    require_window(&window, &["command-bar"])?;
     let src = source.unwrap_or_else(|| "text".to_string());
     state.runtime.submit_or_steer(app, prompt, src).await
 }
 
 #[tauri::command]
-async fn emergency_stop(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+async fn emergency_stop(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["command-bar", "stop-pill", "overlay"])?;
     state
         .runtime
         .emergency_stop(&app, "Emergency stop triggered by user")
@@ -104,10 +185,12 @@ async fn emergency_stop(app: AppHandle, state: State<'_, AppState>) -> Result<()
 
 #[tauri::command]
 async fn resolve_confirmation(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     id: u64,
     approved: bool,
 ) -> Result<bool, String> {
+    require_window(&window, &["overlay", "command-bar"])?;
     Ok(state
         .runtime
         .coordinator
@@ -116,8 +199,14 @@ async fn resolve_confirmation(
 }
 
 #[tauri::command]
-async fn clear_session(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+async fn clear_session(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    require_window(&window, &["command-bar"])?;
     state.runtime.clear_history().await;
+    hide_stop_pill(&app);
     let _ = app.emit("overlay:clear", ());
     Ok(())
 }
@@ -125,53 +214,70 @@ async fn clear_session(app: AppHandle, state: State<'_, AppState>) -> Result<(),
 #[tauri::command]
 async fn set_mode(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, AppState>,
     mode: AgentMode,
-) -> Result<AppSettings, String> {
-    let updated = {
+) -> Result<PublicSettings, String> {
+    require_window(&window, &["command-bar"])?;
+    let (pub_dto, overlay_pub) = {
         let mut guard = state.settings.write().await;
         guard.mode = mode;
         save_settings(&state.settings_path, &guard)?;
-        guard.clone()
+        (
+            guard.to_public(state.secrets.as_ref()),
+            guard.to_overlay_public(),
+        )
     };
-    let _ = app.emit("settings:updated", updated.clone());
-    Ok(updated)
+    if mode == AgentMode::Guide {
+        state.runtime.switch_to_guide(&app).await;
+    } else {
+        state.runtime.coordinator.set_mode(AgentMode::Autonomous).await;
+    }
+    let _ = app.emit_to("overlay", "overlay:settings-updated", overlay_pub.clone());
+    let _ = app.emit_to("stop-pill", "overlay:settings-updated", overlay_pub);
+    let _ = app.emit_to("command-bar", "settings:updated", pub_dto.clone());
+    Ok(pub_dto)
 }
 
 #[tauri::command]
 async fn set_mouse_speed(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, AppState>,
     speed: MouseSpeed,
-) -> Result<AppSettings, String> {
-    let updated = {
+) -> Result<PublicSettings, String> {
+    require_window(&window, &["command-bar"])?;
+    let pub_dto = {
         let mut guard = state.settings.write().await;
         guard.mouse_speed = speed;
         save_settings(&state.settings_path, &guard)?;
-        guard.clone()
+        guard.to_public(state.secrets.as_ref())
     };
-    let _ = app.emit("settings:updated", updated.clone());
-    Ok(updated)
+    let _ = app.emit_to("command-bar", "settings:updated", pub_dto.clone());
+    Ok(pub_dto)
 }
 
 #[tauri::command]
 async fn update_overlay_style(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, AppState>,
     style: OverlayStyle,
 ) -> Result<OverlayStyle, String> {
+    require_window(&window, &["command-bar"])?;
     let merged = {
         let mut guard = state.settings.write().await;
         guard.overlay_style.merge(&style);
         save_settings(&state.settings_path, &guard)?;
         guard.overlay_style.clone()
     };
-    let _ = app.emit("overlay:style-updated", merged.clone());
+    let _ = app.emit_to("overlay", "overlay:style-updated", merged.clone());
     Ok(merged)
 }
 
 #[tauri::command]
-async fn clear_overlay(app: AppHandle) -> Result<(), String> {
+async fn clear_overlay(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    require_window(&window, &["command-bar", "overlay"])?;
     let _ = app.emit("overlay:clear", ());
     Ok(())
 }
@@ -179,14 +285,16 @@ async fn clear_overlay(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 async fn preview_overlay_style(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, AppState>,
     style: OverlayStyle,
     language: Option<String>,
 ) -> Result<OverlayStyle, String> {
+    require_window(&window, &["command-bar"])?;
     let (merged, mode, lang) = {
         let mut guard = state.settings.write().await;
         guard.overlay_style.merge(&style);
-        let _ = save_settings(&state.settings_path, &guard);
+        save_settings(&state.settings_path, &guard)?;
         (
             guard.overlay_style.clone(),
             guard.mode,
@@ -194,12 +302,13 @@ async fn preview_overlay_style(
         )
     };
     let preview_text = if lang.eq_ignore_ascii_case("en") {
-        "OpenDive Overlay Preview — Style updated live!".to_string()
+        "OpenDive Overlay Preview — Style updated live.".to_string()
     } else {
-        "OpenDive Overlay Önizleme — Tema ve yazı boyutu güncellendi!".to_string()
+        "OpenDive Overlay Önizleme — Tema ve yazı boyutu güncellendi.".to_string()
     };
-    let _ = app.emit("overlay:style-updated", merged.clone());
-    let _ = app.emit(
+    let _ = app.emit_to("overlay", "overlay:style-updated", merged.clone());
+    let _ = app.emit_to(
+        "overlay",
         "overlay:render",
         OverlayRenderEvent {
             annotations: vec![Annotation {
@@ -212,7 +321,7 @@ async fn preview_overlay_style(
                 y2: None,
                 points: None,
                 color: merged.accent_color.clone(),
-                label: Some("OpenDive Target".to_string()),
+                label: Some("OpenDive".to_string()),
             }],
             overlay_text: preview_text,
             mode,
@@ -224,58 +333,75 @@ async fn preview_overlay_style(
 
 #[tauri::command]
 async fn transcribe_audio(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     audio_base64: String,
     mime_type: String,
     engine: Option<String>,
 ) -> Result<String, String> {
+    require_window(&window, &["command-bar"])?;
     let settings = state.settings.read().await.clone();
     state
         .runtime
         .llm_client()
-        .transcribe_audio(&settings, &audio_base64, &mime_type, engine.as_deref())
+        .transcribe_audio(
+            &settings,
+            state.secrets.as_ref(),
+            &audio_base64,
+            &mime_type,
+            engine.as_deref(),
+        )
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.user_safe_message())
 }
 
 #[tauri::command]
-async fn get_bridge_status(state: State<'_, AppState>) -> Result<BridgeStatus, String> {
+async fn get_bridge_status(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<BridgeStatus, String> {
+    require_window(&window, &["command-bar"])?;
     Ok(state.ws_bridge.status().await)
 }
 
 #[tauri::command]
-async fn get_agent_snapshot(state: State<'_, AppState>) -> Result<AgentSnapshot, String> {
+async fn get_agent_snapshot(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<AgentSnapshot, String> {
+    require_window(&window, &["command-bar", "stop-pill"])?;
     Ok(state.runtime.snapshot())
 }
 
 #[tauri::command]
-fn update_overlay_interactive_rects(
+async fn get_kill_switch_status(
+    window: WebviewWindow,
     state: State<'_, AppState>,
-    rects: Vec<LogicalRect>,
-) -> Result<(), String> {
-    let mut guard = state.interactive_rects.lock().unwrap();
-    *guard = rects;
-    Ok(())
+) -> Result<KillSwitchStatus, String> {
+    require_window(&window, &["command-bar"])?;
+    Ok(state.kill_switch_status.lock().unwrap().clone())
 }
 
 #[tauri::command]
-fn set_overlay_interactive(app: AppHandle, interactive: bool) -> Result<(), String> {
-    if let Some(overlay) = app.get_webview_window("overlay") {
-        overlay
-            .set_ignore_cursor_events(!interactive)
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+fn resize_command_bar(window: WebviewWindow, width: f64, height: f64) -> Result<(), String> {
+    require_window(&window, &["command-bar"])?;
+    let clamped_w = width.clamp(520.0, 920.0);
+    let clamped_h = height.clamp(76.0, 680.0);
+    window
+        .set_size(LogicalSize::new(clamped_w, clamped_h))
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn toggle_command_bar(app: AppHandle) -> Result<(), String> {
+fn toggle_command_bar(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    require_window(&window, &["command-bar"])?;
     toggle_command_bar_window(&app);
     Ok(())
 }
 
 #[tauri::command]
-fn hide_command_bar(app: AppHandle) -> Result<(), String> {
+fn hide_command_bar(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    require_window(&window, &["command-bar"])?;
     if let Some(win) = app.get_webview_window("command-bar") {
         let _ = win.hide();
     }
@@ -290,68 +416,26 @@ fn toggle_command_bar_window(app: &AppHandle) {
         } else {
             let _ = win.show();
             let _ = win.set_focus();
-            let _ = app.emit("command-bar:focus", ());
+            let _ = app.emit_to("command-bar", "command-bar:focus", ());
         }
     }
 }
 
 fn position_overlay_on_primary_monitor(app: &AppHandle) {
-    let Some(overlay) = app.get_webview_window("overlay") else {
-        return;
-    };
-    let _ = overlay.set_ignore_cursor_events(true);
-
-    if let Ok(Some(mon)) = overlay.primary_monitor() {
-        let pos = mon.position();
-        let size = mon.size();
-        let _ = overlay.set_position(PhysicalPosition::new(pos.x, pos.y));
-        let _ = overlay.set_size(PhysicalSize::new(size.width, size.height));
-    } else if let Ok(bounds) = primary_monitor_bounds() {
-        let _ = overlay.set_position(PhysicalPosition::new(bounds.origin_x, bounds.origin_y));
-        let _ = overlay.set_size(PhysicalSize::new(bounds.width, bounds.height));
-    }
-}
-
-fn spawn_overlay_hit_tester(
-    app: AppHandle,
-    rects: Arc<Mutex<Vec<LogicalRect>>>,
-    executing_input: Arc<AtomicBool>,
-) {
-    std::thread::spawn(move || {
-        let mut last_ignore = true;
-        loop {
-            std::thread::sleep(Duration::from_millis(45));
-            let Some(overlay) = app.get_webview_window("overlay") else {
-                break;
-            };
-
-            let force_ignore = executing_input.load(Ordering::SeqCst);
-            let should_ignore = if force_ignore {
-                true
-            } else {
-                let rect_list = rects.lock().unwrap().clone();
-                if rect_list.is_empty() {
-                    true
-                } else if let (Ok(cursor), Ok(pos), Ok(scale)) = (
-                    overlay.cursor_position(),
-                    overlay.outer_position(),
-                    overlay.scale_factor(),
-                ) {
-                    let scale = scale.max(0.5);
-                    let lx = (cursor.x - pos.x as f64) / scale;
-                    let ly = (cursor.y - pos.y as f64) / scale;
-                    !rect_list.iter().any(|r| r.contains(lx, ly))
-                } else {
-                    true
-                }
-            };
-
-            if should_ignore != last_ignore {
-                let _ = overlay.set_ignore_cursor_events(should_ignore);
-                last_ignore = should_ignore;
-            }
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        let _ = overlay.set_ignore_cursor_events(true);
+        if let Ok(Some(mon)) = overlay.primary_monitor() {
+            let pos = mon.position();
+            let size = mon.size();
+            let _ = overlay.set_position(PhysicalPosition::new(pos.x, pos.y));
+            let _ = overlay.set_size(PhysicalSize::new(size.width, size.height));
+        } else if let Ok(bounds) = primary_monitor_bounds() {
+            align_overlay_to_bounds(app, &bounds);
         }
-    });
+    }
+    if let Some(pill) = app.get_webview_window("stop-pill") {
+        let _ = pill.hide();
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -367,7 +451,9 @@ pub fn run() {
                 .map(|dir| dir.join("settings.json"))
                 .unwrap_or_else(|_| fallback_settings_path());
 
-            let initial_settings = load_settings(&settings_path);
+            let secrets: Arc<dyn SecretStore> = Arc::new(OsKeyringStore);
+            let initial_settings = load_settings(&settings_path, secrets.as_ref());
+            let initial_autonomous = initial_settings.mode == AgentMode::Autonomous;
             let settings_arc = Arc::new(RwLock::new(initial_settings));
 
             let (ws_bridge, actual_port) = tauri::async_runtime::block_on(async {
@@ -375,41 +461,47 @@ pub fn run() {
                     Ok(res) => res,
                     Err(err) => {
                         tracing::warn!("Default bridge port busy ({err}), binding fallback port");
-                        start_ws_bridge(0)
-                            .await
-                            .unwrap_or_else(|_| (WsBridge::new(DEFAULT_BRIDGE_PORT), DEFAULT_BRIDGE_PORT))
+                        start_ws_bridge(0).await.unwrap_or_else(|_| {
+                            (WsBridge::new(DEFAULT_BRIDGE_PORT), DEFAULT_BRIDGE_PORT)
+                        })
                     }
                 }
             });
             tracing::info!("OpenDive Phase 2 WS Bridge active on ws://127.0.0.1:{actual_port}");
 
-            let executing_input = Arc::new(AtomicBool::new(false));
             let last_esc_ms = Arc::new(AtomicU64::new(0));
-            let interactive_rects = Arc::new(Mutex::new(Vec::new()));
+            let stop_pill_ready = app.get_webview_window("stop-pill").is_some();
+            let kill_switch_status = Arc::new(Mutex::new(KillSwitchStatus {
+                toggle_shortcut_ok: false,
+                global_abort_shortcut_ok: false,
+                double_esc_ok: true,
+                stop_pill_ready,
+            }));
 
             let runtime = Arc::new(AgentRuntime::new(
                 Arc::clone(&settings_arc),
                 settings_path.clone(),
+                Arc::clone(&secrets),
                 Arc::clone(&ws_bridge),
-                Arc::clone(&executing_input),
                 Arc::clone(&last_esc_ms),
+                Arc::clone(&kill_switch_status),
+                initial_autonomous,
             ));
 
             app.manage(AppState {
                 settings: settings_arc,
                 settings_path,
+                secrets,
                 runtime: Arc::clone(&runtime),
                 ws_bridge,
-                interactive_rects: Arc::clone(&interactive_rects),
-                executing_input: Arc::clone(&executing_input),
+                kill_switch_status: Arc::clone(&kill_switch_status),
             });
 
             position_overlay_on_primary_monitor(app.handle());
-            spawn_overlay_hit_tester(app.handle().clone(), interactive_rects, executing_input);
 
             // Global Spotlight shortcut: Ctrl+Shift+Space / Cmd+Shift+Space
             let app_toggle = app.handle().clone();
-            if let Err(err) = app.global_shortcut().on_shortcut(
+            let toggle_ok = match app.global_shortcut().on_shortcut(
                 "CommandOrControl+Shift+Space",
                 move |_app, _sc, event| {
                     if event.state == ShortcutState::Pressed {
@@ -417,13 +509,17 @@ pub fn run() {
                     }
                 },
             ) {
-                tracing::warn!("Could not register CommandOrControl+Shift+Space: {err}");
-            }
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!("Could not register CommandOrControl+Shift+Space: {err}");
+                    false
+                }
+            };
 
             // Global emergency stop shortcut: Ctrl+Shift+X / Cmd+Shift+X
             let app_abort = app.handle().clone();
             let rt_abort = Arc::clone(&runtime);
-            if let Err(err) = app.global_shortcut().on_shortcut(
+            let abort_ok = match app.global_shortcut().on_shortcut(
                 "CommandOrControl+Shift+X",
                 move |_app, _sc, event| {
                     if event.state == ShortcutState::Pressed {
@@ -436,14 +532,27 @@ pub fn run() {
                     }
                 },
             ) {
-                tracing::warn!("Could not register CommandOrControl+Shift+X: {err}");
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!("Could not register CommandOrControl+Shift+X: {err}");
+                    false
+                }
+            };
+
+            {
+                let mut ks = kill_switch_status.lock().unwrap();
+                ks.toggle_shortcut_ok = toggle_ok;
+                ks.global_abort_shortcut_ok = abort_ok;
             }
 
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_settings,
+            get_overlay_settings,
             save_settings_cmd,
+            set_api_key,
+            delete_api_key,
             submit_prompt,
             steer_agent,
             emergency_stop,
@@ -457,8 +566,8 @@ pub fn run() {
             transcribe_audio,
             get_bridge_status,
             get_agent_snapshot,
-            update_overlay_interactive_rects,
-            set_overlay_interactive,
+            get_kill_switch_status,
+            resize_command_bar,
             toggle_command_bar,
             hide_command_bar,
         ])

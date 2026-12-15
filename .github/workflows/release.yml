@@ -6,24 +6,29 @@ on:
       - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     name: Verify Frontend & Rust Tests
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: "npm"
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Rust Cache
-        uses: swatinem/rust-cache@v2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "src-tauri"
 
@@ -53,64 +58,102 @@ jobs:
       - name: Vite frontend build
         run: npm run build
 
-      - name: Rust unit tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Rust unit tests (locked)
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
-  prepare-release:
-    name: Prepare GitHub Release
+  build:
+    name: Build (${{ matrix.platform }})
     needs: verify
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     permissions:
-      contents: write
-    steps:
-      - name: Ensure GitHub Release exists for tag
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release view "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || \
-            gh release create "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" \
-              --title "OpenDive ${GITHUB_REF_NAME}" \
-              --notes "OpenDive Phase 1 automated release for Windows (.exe/.msi) and macOS (.dmg)."
-
-  release:
-    name: Build & Release (${{ matrix.platform }})
-    needs: [verify, prepare-release]
-    if: startsWith(github.ref, 'refs/tags/v')
-    permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: false
       matrix:
-        platform: [windows-latest, macos-latest]
+        include:
+          - platform: windows-latest
+            artifact_name: opendive-windows
+            target_args: ""
+          - platform: macos-latest
+            artifact_name: opendive-macos-universal
+            target_args: "--target universal-apple-darwin"
     runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: "npm"
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust (Windows)
+        if: matrix.platform == 'windows-latest'
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Setup Rust (macOS Universal)
+        if: matrix.platform == 'macos-latest'
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Rust Cache
-        uses: swatinem/rust-cache@v2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "src-tauri"
 
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Build Tauri bundles and upload to GitHub Releases
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build Tauri installers
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.target_args }}" ]; then
+            npm run tauri build -- ${{ matrix.target_args }}
+          else
+            npm run tauri build
+          fi
+
+      - name: Stage release bundles
+        shell: bash
+        run: |
+          mkdir -p dist-bundles
+          find src-tauri/target -path "*/release/bundle/*" -type f \( -name "*.exe" -o -name "*.msi" -o -name "*.dmg" -o -name "*.app.tar.gz" \) -exec cp -v {} dist-bundles/ \;
+          ls -lh dist-bundles
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "OpenDive ${{ github.ref_name }}"
-          releaseBody: "OpenDive Phase 1 automated release for Windows (.msi / .exe) and macOS (.dmg)."
-          releaseDraft: false
-          prerelease: false
+          name: ${{ matrix.artifact_name }}
+          path: dist-bundles/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [verify, build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built installers
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create and upload GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || \
+            gh release create "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" \
+              --title "OpenDive ${GITHUB_REF_NAME}" \
+              --notes "OpenDive ${GITHUB_REF_NAME}: 1-to-1 Skydive UI, OS Keychain BYOK storage, hardened autonomous safety policy, and Universal macOS + Windows installers."
+          gh release upload "${GITHUB_REF_NAME}" release-assets/* -R "${GITHUB_REPOSITORY}" --clobber

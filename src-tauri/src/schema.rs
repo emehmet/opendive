@@ -51,12 +51,12 @@ impl OverlayStyle {
         Self {
             font_size: Some("md".to_string()),
             theme: Some("dark".to_string()),
-            bg_color: Some("rgba(10, 15, 28, 0.88)".to_string()),
-            text_color: Some("#f1f5f9".to_string()),
-            accent_color: Some("#22d3ee".to_string()),
-            opacity: Some(0.92),
+            bg_color: Some("rgba(22, 22, 24, 0.90)".to_string()),
+            text_color: Some("#f5f5f7".to_string()),
+            accent_color: Some("#60a5fa".to_string()),
+            opacity: Some(0.94),
             position: Some("bottom-center".to_string()),
-            max_width: Some(620),
+            max_width: Some(580),
         }
     }
 

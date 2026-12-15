@@ -9,22 +9,43 @@ body,
   padding: 0;
   background: transparent !important;
   overflow: hidden;
-  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  color-scheme: dark;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable",
+    "Segoe UI", Inter, sans-serif;
   -webkit-font-smoothing: antialiased;
+}
+
+/* Clean custom dark hairline scrollbar (replaces native white Windows scrollbar) */
+.opendive-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.opendive-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.opendive-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 9999px;
+}
+
+.opendive-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.26);
 }
 
 @keyframes opendive-pulse-ring {
   0% {
-    transform: scale(0.85);
-    opacity: 0.95;
+    transform: scale(0.88);
+    opacity: 0.92;
   }
   70% {
-    transform: scale(1.22);
-    opacity: 0.28;
+    transform: scale(1.2);
+    opacity: 0.25;
   }
   100% {
-    transform: scale(0.85);
-    opacity: 0.95;
+    transform: scale(0.88);
+    opacity: 0.92;
   }
 }
 
@@ -49,7 +70,7 @@ body,
     opacity: 0.95;
   }
   100% {
-    transform: translate(-50%, -50%) scale(2.4);
+    transform: translate(-50%, -50%) scale(2.3);
     opacity: 0;
   }
 }
@@ -57,7 +78,7 @@ body,
 @keyframes opendive-fade-in {
   from {
     opacity: 0;
-    transform: translateY(6px) scale(0.98);
+    transform: translateY(5px) scale(0.985);
   }
   to {
     opacity: 1;
@@ -68,7 +89,7 @@ body,
 .opendive-pulse {
   transform-box: fill-box;
   transform-origin: center;
-  animation: opendive-pulse-ring 1.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  animation: opendive-pulse-ring 1.65s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
 .opendive-dash {
@@ -79,13 +100,13 @@ body,
 .opendive-freehand {
   stroke-dasharray: 1600;
   stroke-dashoffset: 1600;
-  animation: opendive-draw-path 0.55s ease-out forwards;
+  animation: opendive-draw-path 0.5s ease-out forwards;
 }
 
 .opendive-ripple {
-  animation: opendive-ripple 0.65s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: opendive-ripple 0.6s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .opendive-fade-in {
-  animation: opendive-fade-in 0.22s ease-out forwards;
+  animation: opendive-fade-in 0.2s ease-out forwards;
 }

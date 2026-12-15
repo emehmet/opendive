@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::keys::{parse_canonical_key, CanonicalKey};
 use crate::schema::{AgentAction, AgentTurnResponse};
 use crate::ui_tree::UiElementSummary;
 
@@ -41,6 +42,83 @@ const RISKY_PHRASES: &[&str] = &[
     "del /f",
     "drop table",
     "drop database",
+];
+
+const SHELL_COMMAND_PATTERNS: &[&str] = &[
+    "cmd.exe",
+    "cmd /c",
+    "cmd /k",
+    "powershell",
+    "pwsh",
+    "wt.exe",
+    "iterm",
+    "osascript",
+    "bash -c",
+    "zsh -c",
+    "sh -c",
+    "curl ",
+    "wget ",
+    "irm ",
+    "iex ",
+    "invoke-expression",
+    "invoke-webrequest",
+    "start-process",
+    "remove-item",
+    "regedit",
+    "reg add",
+    "reg delete",
+    "taskkill",
+    "shutdown",
+    "reboot",
+    "diskpart",
+    "mkfs",
+    "dd if=",
+    "sudo ",
+    "chmod ",
+    "chown ",
+    "rm -rf",
+    "rm -r",
+    "del /f",
+    "del /q",
+    "rmdir /s",
+    "certutil",
+    "bitsadmin",
+    "mshta",
+    "rundll32",
+    "msiexec",
+    "python -c",
+    "node -e",
+];
+
+const SENSITIVE_WINDOW_TITLES: &[&str] = &[
+    "command prompt",
+    "cmd.exe",
+    "powershell",
+    "windows terminal",
+    "terminal",
+    "iterm",
+    "konsole",
+    "bash",
+    "zsh",
+    "çalıştır",
+    "1password",
+    "bitwarden",
+    "keepass",
+    "keychain access",
+    "lastpass",
+    "dashlane",
+];
+
+const SAFE_SEARCH_HINTS: &[&str] = &[
+    "search",
+    "find",
+    "filter",
+    "address",
+    "url",
+    "ara",
+    "arama",
+    "filtre",
+    "adres",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -92,24 +170,110 @@ fn scan_text_for_risks(text: &str, matches: &mut BTreeSet<String>) {
     }
 }
 
-fn is_dangerous_hotkey(keys: &[String]) -> Option<String> {
-    let normalized: Vec<String> = keys
-        .iter()
-        .map(|k| normalize_text(k.trim()))
-        .filter(|k| !k.is_empty())
-        .collect();
+fn scan_for_shell_commands(text: &str, reasons: &mut Vec<String>, matched: &mut BTreeSet<String>) {
+    let norm = normalize_text(text);
+    for &pat in SHELL_COMMAND_PATTERNS {
+        if norm.contains(pat) {
+            let tag = pat.trim().to_string();
+            matched.insert(tag.clone());
+            reasons.push(format!("Shell or system command pattern detected: {tag}"));
+            break;
+        }
+    }
+    // Also catch standalone "terminal" token in TypeText (e.g. launching Terminal via Spotlight)
+    let words = tokenize_words(&norm);
+    for w in ["terminal", "powershell", "cmd", "iterm", "pwsh", "regedit"] {
+        if words.iter().any(|tok| tok == w) {
+            matched.insert(w.to_string());
+            reasons.push(format!("System shell target detected: {w}"));
+            break;
+        }
+    }
+}
 
-    let has = |targets: &[&str]| normalized.iter().any(|k| targets.contains(&k.as_str()));
+fn evaluate_hotkey(keys: &[String]) -> Option<(String, String)> {
+    let mut parsed = Vec::with_capacity(keys.len());
+    for raw in keys {
+        match parse_canonical_key(raw) {
+            Ok(k) => parsed.push(k),
+            Err(_) => {
+                return Some((
+                    raw.to_lowercase(),
+                    format!("Unrecognized key in hotkey (fail-closed): {raw}"),
+                ));
+            }
+        }
+    }
 
-    if has(&["alt", "option"]) && has(&["f4"]) {
-        return Some("alt+f4".to_string());
+    let has = |target: CanonicalKey| parsed.contains(&target);
+
+    if has(CanonicalKey::Meta) && has(CanonicalKey::Char('r')) {
+        return Some((
+            "win+r".to_string(),
+            "Run dialog shortcut (Win/Meta+R) requires confirmation".to_string(),
+        ));
     }
-    if has(&["cmd", "command", "meta", "super"]) && has(&["q"]) {
-        return Some("cmd+q".to_string());
+    if has(CanonicalKey::Meta) && has(CanonicalKey::Char('x')) {
+        return Some((
+            "win+x".to_string(),
+            "System menu shortcut (Win/Meta+X) requires confirmation".to_string(),
+        ));
     }
-    if has(&["shift"]) && has(&["delete", "del"]) {
-        return Some("shift+delete".to_string());
+    if has(CanonicalKey::Meta) && has(CanonicalKey::Char('q')) {
+        return Some((
+            "cmd+q".to_string(),
+            "Application quit shortcut (Cmd/Meta+Q) requires confirmation".to_string(),
+        ));
     }
+    if has(CanonicalKey::Meta) && has(CanonicalKey::Space) {
+        return Some((
+            "meta+space".to_string(),
+            "System launcher shortcut (Cmd/Meta+Space) requires confirmation".to_string(),
+        ));
+    }
+    if has(CanonicalKey::Alt) && has(CanonicalKey::F(4)) {
+        return Some((
+            "alt+f4".to_string(),
+            "Close window shortcut (Alt+F4) requires confirmation".to_string(),
+        ));
+    }
+    if has(CanonicalKey::Alt) && has(CanonicalKey::F(2)) {
+        return Some((
+            "alt+f2".to_string(),
+            "Command launcher shortcut (Alt+F2) requires confirmation".to_string(),
+        ));
+    }
+    if has(CanonicalKey::Shift) && has(CanonicalKey::Delete) {
+        return Some((
+            "shift+delete".to_string(),
+            "Permanent delete shortcut (Shift+Delete) requires confirmation".to_string(),
+        ));
+    }
+    if has(CanonicalKey::Control) && has(CanonicalKey::Alt) && has(CanonicalKey::Delete) {
+        return Some((
+            "ctrl+alt+delete".to_string(),
+            "Security attention shortcut (Ctrl+Alt+Delete) requires confirmation".to_string(),
+        ));
+    }
+    if has(CanonicalKey::Control) && has(CanonicalKey::Shift) && has(CanonicalKey::Escape) {
+        return Some((
+            "ctrl+shift+escape".to_string(),
+            "Task Manager shortcut (Ctrl+Shift+Escape) requires confirmation".to_string(),
+        ));
+    }
+    if has(CanonicalKey::Control) && has(CanonicalKey::Alt) && has(CanonicalKey::Char('t')) {
+        return Some((
+            "ctrl+alt+t".to_string(),
+            "Terminal launch shortcut (Ctrl+Alt+T) requires confirmation".to_string(),
+        ));
+    }
+    if (has(CanonicalKey::Control) || has(CanonicalKey::Meta)) && has(CanonicalKey::Return) {
+        return Some((
+            "ctrl/cmd+enter".to_string(),
+            "Send/submit chord (Ctrl/Cmd+Enter) requires confirmation".to_string(),
+        ));
+    }
+
     None
 }
 
@@ -121,11 +285,48 @@ fn is_near_ui_element(x: u16, y: u16, el: &UiElementSummary) -> bool {
     (dx <= half_w && dy <= half_h) || (dx <= 45 && dy <= 45)
 }
 
-/// Evaluates whether the AI turn response contains sensitive/destructive operations
-/// that must pause for explicit 1-click user confirmation.
+fn is_safe_search_context(
+    last_click_label: Option<&str>,
+    last_click_coords: Option<(u16, u16)>,
+    ui_elements: &[UiElementSummary],
+) -> bool {
+    if let Some(lbl) = last_click_label {
+        let norm = normalize_text(lbl);
+        if SAFE_SEARCH_HINTS.iter().any(|h| norm.contains(h)) {
+            return true;
+        }
+    }
+    if let Some((cx, cy)) = last_click_coords {
+        for el in ui_elements {
+            if is_near_ui_element(cx, cy, el) {
+                let norm = normalize_text(&el.name);
+                if SAFE_SEARCH_HINTS.iter().any(|h| norm.contains(h)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_sensitive_window(title: &str) -> bool {
+    let norm = normalize_text(title);
+    if norm.is_empty() {
+        return false;
+    }
+    if SENSITIVE_WINDOW_TITLES.iter().any(|s| norm.contains(s)) {
+        return true;
+    }
+    let words = tokenize_words(&norm);
+    words.iter().any(|w| w == "run" || w == "cmd")
+}
+
+/// Evaluates whether the AI turn response contains sensitive, shell, or state-changing
+/// operations that must pause for explicit 1-click user confirmation.
 pub fn evaluate_safety(
     response: &AgentTurnResponse,
     ui_elements: &[UiElementSummary],
+    active_window_title: &str,
 ) -> SafetyEvaluation {
     let mut reasons = Vec::new();
     let mut matched = BTreeSet::new();
@@ -140,6 +341,16 @@ pub fn evaluate_safety(
     }
 
     let has_os_input = response.actions.iter().any(|a| a.is_os_input());
+    if has_os_input && is_sensitive_window(active_window_title) {
+        matched.insert("sensitive_window".to_string());
+        reasons.push(format!(
+            "OS input targeting sensitive/shell window (\"{active_window_title}\") requires confirmation"
+        ));
+    }
+
+    let mut focus_changed_in_batch = false;
+    let mut last_click_label: Option<&str> = None;
+    let mut last_click_coords: Option<(u16, u16)> = None;
 
     for action in &response.actions {
         match action {
@@ -161,6 +372,9 @@ pub fn evaluate_safety(
             AgentAction::Click { x, y, label, .. }
             | AgentAction::DoubleClick { x, y, label }
             | AgentAction::RightClick { x, y, label } => {
+                focus_changed_in_batch = true;
+                last_click_label = label.as_deref();
+                last_click_coords = Some((*x, *y));
                 if let Some(lbl) = label {
                     scan_text_for_risks(lbl, &mut matched);
                 }
@@ -177,6 +391,9 @@ pub fn evaluate_safety(
                 to_y,
                 label,
             } => {
+                focus_changed_in_batch = true;
+                last_click_label = label.as_deref();
+                last_click_coords = Some((*to_x, *to_y));
                 if let Some(lbl) = label {
                     scan_text_for_risks(lbl, &mut matched);
                 }
@@ -190,15 +407,36 @@ pub fn evaluate_safety(
             }
             AgentAction::TypeText { text, submit } => {
                 scan_text_for_risks(text, &mut matched);
-                if *submit && (text.to_lowercase().contains("rm ") || text.to_lowercase().contains("format")) {
-                    matched.insert("submit".to_string());
+                scan_for_shell_commands(text, &mut reasons, &mut matched);
+                if *submit && focus_changed_in_batch {
+                    if !is_safe_search_context(last_click_label, last_click_coords, ui_elements) {
+                        matched.insert("unverified_submit".to_string());
+                        reasons.push(
+                            "Submitting text after UI state change requires confirmation"
+                                .to_string(),
+                        );
+                    }
                 }
             }
             AgentAction::Hotkey { keys } => {
-                if let Some(hk) = is_dangerous_hotkey(keys) {
-                    reasons.push(format!("Dangerous hotkey detected: {hk}"));
-                    matched.insert(hk);
+                if let Some((tag, msg)) = evaluate_hotkey(keys) {
+                    reasons.push(msg);
+                    matched.insert(tag);
                 }
+                if focus_changed_in_batch
+                    && keys.iter().any(|k| {
+                        matches!(parse_canonical_key(k), Ok(CanonicalKey::Return))
+                    })
+                {
+                    if !is_safe_search_context(last_click_label, last_click_coords, ui_elements) {
+                        matched.insert("unverified_submit".to_string());
+                        reasons.push(
+                            "Pressing Enter after UI state change requires confirmation"
+                                .to_string(),
+                        );
+                    }
+                }
+                focus_changed_in_batch = true;
             }
             AgentAction::Move { .. }
             | AgentAction::Scroll { .. }
@@ -260,7 +498,7 @@ mod tests {
                 button: None,
                 label: Some(format!("{kw} item")),
             });
-            let eval = evaluate_safety(&resp, &[]);
+            let eval = evaluate_safety(&resp, &[], "Chrome");
             assert!(eval.blocked, "keyword `{kw}` should block");
             assert!(eval.matched_keywords.contains(&kw.to_string()));
         }
@@ -270,11 +508,85 @@ mod tests {
             message: "Siparişi onayla?".to_string(),
             reason: None,
         });
-        assert!(evaluate_safety(&ask, &[]).blocked);
+        assert!(evaluate_safety(&ask, &[], "Chrome").blocked);
 
         let mut req = base_response();
         req.requires_confirmation = true;
-        assert!(evaluate_safety(&req, &[]).blocked);
+        assert!(evaluate_safety(&req, &[], "Chrome").blocked);
+    }
+
+    #[test]
+    fn test_blocks_win_r_lshift_del_ctrl_enter_and_shells() {
+        // Win+R via alias `lwin + R`
+        let mut win_r = base_response();
+        win_r.actions.push(AgentAction::Hotkey {
+            keys: vec!["lwin".to_string(), "R".to_string()],
+        });
+        assert!(evaluate_safety(&win_r, &[], "Desktop").blocked);
+
+        // lshift+del alias
+        let mut lshift_del = base_response();
+        lshift_del.actions.push(AgentAction::Hotkey {
+            keys: vec!["lshift".to_string(), "del".to_string()],
+        });
+        assert!(evaluate_safety(&lshift_del, &[], "Explorer").blocked);
+
+        // Ctrl+Enter
+        let mut ctrl_enter = base_response();
+        ctrl_enter.actions.push(AgentAction::Hotkey {
+            keys: vec!["lctrl".to_string(), "enter".to_string()],
+        });
+        assert!(evaluate_safety(&ctrl_enter, &[], "Slack").blocked);
+
+        // Shell commands in TypeText
+        for cmd in ["cmd.exe /c whoami", "powershell -enc abc", "open terminal"] {
+            let mut sh = base_response();
+            sh.actions.push(AgentAction::TypeText {
+                text: cmd.to_string(),
+                submit: false,
+            });
+            assert!(
+                evaluate_safety(&sh, &[], "Spotlight").blocked,
+                "shell pattern `{cmd}` must block"
+            );
+        }
+
+        // Typing inside an active terminal window
+        let mut term_win = base_response();
+        term_win.actions.push(AgentAction::TypeText {
+            text: "ls -la".to_string(),
+            submit: true,
+        });
+        assert!(evaluate_safety(&term_win, &[], "Windows PowerShell").blocked);
+    }
+
+    #[test]
+    fn test_blocks_unverified_submit_after_click_but_allows_search_box() {
+        let mut ambiguous_batch = base_response();
+        ambiguous_batch.actions.push(AgentAction::Click {
+            x: 400,
+            y: 400,
+            button: None,
+            label: Some("Message field".to_string()),
+        });
+        ambiguous_batch.actions.push(AgentAction::TypeText {
+            text: "Hello team".to_string(),
+            submit: true,
+        });
+        assert!(evaluate_safety(&ambiguous_batch, &[], "Mail").blocked);
+
+        let mut search_batch = base_response();
+        search_batch.actions.push(AgentAction::Click {
+            x: 400,
+            y: 120,
+            button: None,
+            label: Some("Search bar".to_string()),
+        });
+        search_batch.actions.push(AgentAction::TypeText {
+            text: "Rust docs".to_string(),
+            submit: true,
+        });
+        assert!(!evaluate_safety(&search_batch, &[], "Browser").blocked);
     }
 
     #[test]
@@ -286,7 +598,7 @@ mod tests {
             button: None,
             label: Some("Şimdi Satın Al".to_string()),
         });
-        let eval = evaluate_safety(&tr, &[]);
+        let eval = evaluate_safety(&tr, &[], "Shop");
         assert!(eval.blocked);
         assert!(eval.matched_keywords.contains(&"satın al".to_string()));
 
@@ -294,7 +606,7 @@ mod tests {
         hk.actions.push(AgentAction::Hotkey {
             keys: vec!["Alt".to_string(), "F4".to_string()],
         });
-        let hk_eval = evaluate_safety(&hk, &[]);
+        let hk_eval = evaluate_safety(&hk, &[], "App");
         assert!(hk_eval.blocked);
         assert!(hk_eval.matched_keywords.contains(&"alt+f4".to_string()));
 
@@ -305,7 +617,7 @@ mod tests {
             button: None,
             label: Some("DOSYAYI SİL".to_string()),
         });
-        assert!(evaluate_safety(&tr_upper, &[]).blocked);
+        assert!(evaluate_safety(&tr_upper, &[], "Finder").blocked);
     }
 
     #[test]
@@ -328,7 +640,7 @@ mod tests {
             enabled: true,
             focused: false,
         }];
-        let eval = evaluate_safety(&resp, &ui);
+        let eval = evaluate_safety(&resp, &ui, "Account Settings");
         assert!(eval.blocked);
         assert!(eval.matched_keywords.contains(&"delete".to_string()));
     }
@@ -356,7 +668,7 @@ mod tests {
             button: None,
             label: Some("Display".to_string()),
         });
-        let eval = evaluate_safety(&resp, &[]);
+        let eval = evaluate_safety(&resp, &[], "System Settings");
         assert!(
             !eval.blocked,
             "substrings like 'display'/'information' must NOT trigger pay/format: {:?}",
@@ -371,6 +683,6 @@ mod tests {
                 ..Default::default()
             },
         });
-        assert!(!evaluate_safety(&style_only, &[]).blocked);
+        assert!(!evaluate_safety(&style_only, &[], "Terminal").blocked);
     }
 }

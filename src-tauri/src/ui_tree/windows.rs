@@ -5,7 +5,7 @@ use uiautomation::types::ControlType;
 use uiautomation::{UIAutomation, UIElement};
 
 use crate::coords::{rect_to_normalized, MonitorBounds};
-use crate::ui_tree::{UiElementSummary, UiTreeSnapshot};
+use crate::ui_tree::{point_in_bounds, redact_sensitive_text, UiElementSummary, UiTreeSnapshot};
 
 const MAX_NODES_VISITED: usize = 400;
 const MAX_COLLECTED: usize = 60;
@@ -63,7 +63,6 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
     let focused = automation.get_focused_element().ok();
     let focused_rid = focused.as_ref().and_then(|e| e.get_runtime_id().ok());
 
-    // Climb from focused element to enclosing Window; fall back to root element.
     let mut window_root: Option<UIElement> = focused.clone();
     if let Some(mut cur) = focused {
         for _ in 0..16 {
@@ -94,7 +93,7 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
         }
     };
 
-    let window_title = root.get_name().unwrap_or_default();
+    let window_title = redact_sensitive_text(&root.get_name().unwrap_or_default());
     let mut elements = Vec::new();
     let mut queue = VecDeque::new();
     queue.push_back((root, 0usize));
@@ -108,20 +107,27 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
 
         if depth > 0 {
             let offscreen = el.is_offscreen().unwrap_or(false);
-            if !offscreen {
+            let is_password = el.is_password().unwrap_or(false);
+            if !offscreen && !is_password {
                 if let Ok(ct) = el.get_control_type() {
                     if let Some(role) = is_interactive_control(ct) {
                         if let Ok(rect) = el.get_bounding_rectangle() {
                             let rw = rect.get_right() - rect.get_left();
                             let rh = rect.get_bottom() - rect.get_top();
-                            if rw > 1 && rh > 1 {
-                                let name = el.get_name().unwrap_or_default().trim().to_string();
+                            let cx = rect.get_left() + rw / 2;
+                            let cy = rect.get_top() + rh / 2;
+
+                            if rw > 1 && rh > 1 && point_in_bounds(cx, cy, bounds) {
+                                let raw_name = el.get_name().unwrap_or_default().trim().to_string();
+                                let name = redact_sensitive_text(&raw_name);
                                 let enabled = el.is_enabled().unwrap_or(true);
                                 let el_rid = el.get_runtime_id().ok();
                                 let is_focused = el.has_keyboard_focus().unwrap_or(false)
                                     || (focused_rid.is_some() && el_rid == focused_rid);
 
-                                if !name.is_empty() || matches!(ct, ControlType::Edit | ControlType::Document) {
+                                if !name.is_empty()
+                                    || matches!(ct, ControlType::Edit | ControlType::Document)
+                                {
                                     let (x, y, w, h) = rect_to_normalized(
                                         rect.get_left(),
                                         rect.get_top(),
@@ -173,4 +179,21 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
         capture_ms: started.elapsed().as_millis() as u64,
         permission_warning: None,
     }
+}
+
+/// Returns the focused window center coordinates on Windows so capture targets the same monitor.
+pub fn focused_window_center() -> Option<(i32, i32)> {
+    let automation = UIAutomation::new().or_else(|_| UIAutomation::new_direct()).ok()?;
+    let walker = automation.get_control_view_walker().ok()?;
+    let mut cur = automation.get_focused_element().ok()?;
+    for _ in 0..16 {
+        if let Ok(ControlType::Window) = cur.get_control_type() {
+            let rect = cur.get_bounding_rectangle().ok()?;
+            let cx = rect.get_left() + (rect.get_right() - rect.get_left()) / 2;
+            let cy = rect.get_top() + (rect.get_bottom() - rect.get_top()) / 2;
+            return Some((cx, cy));
+        }
+        cur = walker.get_parent(&cur).ok()?;
+    }
+    None
 }

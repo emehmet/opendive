@@ -13,8 +13,10 @@ use thiserror::Error;
 use crate::coords::MonitorBounds;
 
 pub const DEFAULT_TARGET_WIDTH: u32 = 1024;
-const THUMB_W: u32 = 32;
-const THUMB_H: u32 = 18;
+const GRID_W: u32 = 96;
+const GRID_H: u32 = 54;
+const TILE_COLS: usize = 12;
+const TILE_ROWS: usize = 8;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -57,7 +59,7 @@ pub enum CaptureError {
 
 #[derive(Debug, Default)]
 pub struct FrameDeduplicator {
-    prev_thumb: Vec<u8>,
+    prev_grid: Vec<u8>,
     prev_dhash: u64,
     cached_base64: Option<String>,
     cached_format: Option<CaptureFormat>,
@@ -72,7 +74,7 @@ impl FrameDeduplicator {
     }
 
     pub fn invalidate(&mut self) {
-        self.prev_thumb.clear();
+        self.prev_grid.clear();
         self.cached_base64 = None;
     }
 
@@ -86,20 +88,25 @@ impl FrameDeduplicator {
     ) -> Result<CaptureFrame, CaptureError> {
         let dyn_img = DynamicImage::ImageRgba8(rgba);
 
-        // Compute fast 32x18 luma thumbnail for frame-diff and 9x8 dHash.
-        let thumb_luma = dyn_img
-            .resize_exact(THUMB_W, THUMB_H, FilterType::Nearest)
+        // 96x54 luma grid catches small local UI edits (dialogs, buttons, toggles) reliably.
+        let grid_luma = dyn_img
+            .resize_exact(GRID_W, GRID_H, FilterType::Triangle)
             .to_luma8()
             .into_raw();
         let dhash = compute_dhash(&dyn_img);
 
-        let (diff_score, unchanged) = if self.prev_thumb.len() == thumb_luma.len() {
-            let mad = mean_abs_diff(&self.prev_thumb, &thumb_luma);
+        let (diff_score, unchanged) = if self.prev_grid.len() == grid_luma.len() {
+            let stats = compute_diff_stats(&self.prev_grid, &grid_luma);
             let hamming = (self.prev_dhash ^ dhash).count_ones();
             let same_cfg = self.cached_format == Some(format)
                 && self.cached_bounds == Some(bounds)
                 && self.cached_base64.is_some();
-            (mad, same_cfg && mad < 0.004 && hamming <= 1)
+            let is_unchanged = same_cfg
+                && stats.global_mad < 0.0012
+                && stats.max_tile_mad < 0.025
+                && stats.changed_pixels < 2
+                && hamming == 0;
+            (stats.max_tile_mad.max(stats.global_mad), is_unchanged)
         } else {
             (1.0, false)
         };
@@ -150,7 +157,7 @@ impl FrameDeduplicator {
         }
 
         let b64 = BASE64.encode(&encoded);
-        self.prev_thumb = thumb_luma;
+        self.prev_grid = grid_luma;
         self.prev_dhash = dhash;
         self.cached_base64 = Some(b64.clone());
         self.cached_format = Some(format);
@@ -171,16 +178,57 @@ impl FrameDeduplicator {
     }
 }
 
-fn mean_abs_diff(a: &[u8], b: &[u8]) -> f32 {
-    if a.is_empty() || a.len() != b.len() {
-        return 1.0;
+struct DiffStats {
+    global_mad: f32,
+    max_tile_mad: f32,
+    changed_pixels: usize,
+}
+
+fn compute_diff_stats(a: &[u8], b: &[u8]) -> DiffStats {
+    let mut global_sum: u64 = 0;
+    let mut changed_pixels: usize = 0;
+    let mut tile_sums = [0u64; TILE_COLS * TILE_ROWS];
+    let mut tile_counts = [0u64; TILE_COLS * TILE_ROWS];
+
+    let gw = GRID_W as usize;
+    let gh = GRID_H as usize;
+
+    for y in 0..gh {
+        let tr = (y * TILE_ROWS) / gh;
+        for x in 0..gw {
+            let idx = y * gw + x;
+            let diff = a[idx].abs_diff(b[idx]);
+            if diff >= 10 {
+                changed_pixels += 1;
+            }
+            let diff64 = diff as u64;
+            global_sum += diff64;
+
+            let tc = (x * TILE_COLS) / gw;
+            let tidx = tr * TILE_COLS + tc;
+            tile_sums[tidx] += diff64;
+            tile_counts[tidx] += 1;
+        }
     }
-    let sum: u64 = a
+
+    let global_mad = global_sum as f32 / (a.len().max(1) as f32 * 255.0);
+    let max_tile_mad = tile_sums
         .iter()
-        .zip(b.iter())
-        .map(|(&x, &y)| x.abs_diff(y) as u64)
-        .sum();
-    sum as f32 / (a.len() as f32 * 255.0)
+        .zip(tile_counts.iter())
+        .map(|(&s, &c)| {
+            if c == 0 {
+                0.0
+            } else {
+                s as f32 / (c as f32 * 255.0)
+            }
+        })
+        .fold(0.0f32, f32::max);
+
+    DiffStats {
+        global_mad,
+        max_tile_mad,
+        changed_pixels,
+    }
 }
 
 fn compute_dhash(img: &DynamicImage) -> u64 {
@@ -203,6 +251,16 @@ fn compute_dhash(img: &DynamicImage) -> u64 {
     hash
 }
 
+fn monitor_to_bounds(monitor: &xcap::Monitor) -> MonitorBounds {
+    MonitorBounds {
+        origin_x: monitor.x().unwrap_or(0),
+        origin_y: monitor.y().unwrap_or(0),
+        width: monitor.width().unwrap_or(1920),
+        height: monitor.height().unwrap_or(1080),
+        scale_factor: monitor.scale_factor().unwrap_or(1.0),
+    }
+}
+
 pub fn primary_monitor_bounds() -> Result<MonitorBounds, CaptureError> {
     let monitors = xcap::Monitor::all().map_err(|e| CaptureError::Xcap(e.to_string()))?;
     let monitor = monitors
@@ -211,35 +269,36 @@ pub fn primary_monitor_bounds() -> Result<MonitorBounds, CaptureError> {
         .or_else(|| monitors.first())
         .ok_or(CaptureError::NoMonitor)?;
 
-    Ok(MonitorBounds {
-        origin_x: monitor.x().unwrap_or(0),
-        origin_y: monitor.y().unwrap_or(0),
-        width: monitor.width().unwrap_or(1920),
-        height: monitor.height().unwrap_or(1080),
-        scale_factor: monitor.scale_factor().unwrap_or(1.0),
-    })
+    Ok(monitor_to_bounds(monitor))
 }
 
-pub fn capture_primary_screen(
+/// Captures the monitor containing `focus_point` (so capture, UI tree, overlay, and input
+/// stay aligned on multi-monitor setups), falling back to primary monitor.
+pub fn capture_active_screen(
     dedup: &mut FrameDeduplicator,
     format: CaptureFormat,
+    focus_point: Option<(i32, i32)>,
 ) -> Result<CaptureFrame, CaptureError> {
     let started = Instant::now();
-    let monitors = xcap::Monitor::all().map_err(|e| CaptureError::Xcap(e.to_string()))?;
-    let monitor = monitors
-        .iter()
-        .find(|m| m.is_primary().unwrap_or(false))
-        .or_else(|| monitors.first())
-        .ok_or(CaptureError::NoMonitor)?;
-
-    let bounds = MonitorBounds {
-        origin_x: monitor.x().unwrap_or(0),
-        origin_y: monitor.y().unwrap_or(0),
-        width: monitor.width().unwrap_or(1920),
-        height: monitor.height().unwrap_or(1080),
-        scale_factor: monitor.scale_factor().unwrap_or(1.0),
+    let monitor = if let Some((px, py)) = focus_point {
+        xcap::Monitor::from_point(px, py).ok()
+    } else {
+        None
     };
 
+    let monitor = match monitor {
+        Some(m) => m,
+        None => {
+            let monitors = xcap::Monitor::all().map_err(|e| CaptureError::Xcap(e.to_string()))?;
+            monitors
+                .into_iter()
+                .find(|m| m.is_primary().unwrap_or(false))
+                .or_else(|| xcap::Monitor::all().ok().and_then(|v| v.into_iter().next()))
+                .ok_or(CaptureError::NoMonitor)?
+        }
+    };
+
+    let bounds = monitor_to_bounds(&monitor);
     let rgba = monitor
         .capture_image()
         .map_err(|e| CaptureError::Xcap(e.to_string()))?;
@@ -299,6 +358,32 @@ mod tests {
         assert!(f3.changed);
         assert!(f3.diff_score > 0.01);
         assert_ne!(f3.base64_data, f1.base64_data);
+    }
+
+    #[test]
+    fn test_small_local_ui_change_is_detected() {
+        // Permanent regression test for Codex audit finding (P1-06):
+        // A small 28x28 button or toggle change on a 1920x1080 screen must NOT be skipped.
+        let bounds = MonitorBounds::default();
+        let mut dedup = FrameDeduplicator::new();
+
+        let base = RgbaImage::from_pixel(1920, 1080, Rgba([22, 22, 24, 255]));
+        let f1 = dedup
+            .process_rgba_image(base.clone(), bounds, CaptureFormat::Jpeg, 1024, 8)
+            .unwrap();
+        assert!(f1.changed);
+
+        let mut small_edit = base;
+        for y in 520..548 {
+            for x in 940..968 {
+                small_edit.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+            }
+        }
+        let f2 = dedup
+            .process_rgba_image(small_edit, bounds, CaptureFormat::Jpeg, 1024, 8)
+            .unwrap();
+        assert!(f2.changed, "small 28x28 UI change must invalidate deduplication");
+        assert_ne!(f2.base64_data, f1.base64_data);
     }
 
     #[test]

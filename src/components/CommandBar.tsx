@@ -1,18 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  Activity,
-  Bot,
-  Compass,
+  AlertTriangle,
+  ArrowUp,
+  ChevronUp,
+  CornerDownLeft,
   Eraser,
-  Globe,
+  GripVertical,
   Mic,
   MicOff,
-  Navigation,
-  Send,
-  Settings,
+  SlidersHorizontal,
   Square,
   X,
-  Zap,
 } from "lucide-react";
 import { getCopy } from "../i18n";
 import { isTauriRuntime, invokeCmd, useTauriEvent } from "../hooks/useTauriEvents";
@@ -22,15 +20,17 @@ import type {
   AgentMode,
   AgentSnapshot,
   AgentStatus,
-  AppSettings,
   BridgeStatus,
+  KillSwitchStatus,
   MouseSpeed,
+  ProviderKind,
+  PublicSettings,
   StatusEvent,
   TelemetryEvent,
 } from "../types";
 import { SettingsModal } from "./SettingsModal";
 
-const DEFAULT_SETTINGS: AppSettings = {
+const DEFAULT_SETTINGS: PublicSettings = {
   active_provider: "gemini",
   models: {
     gemini: "gemini-2.5-flash",
@@ -38,7 +38,8 @@ const DEFAULT_SETTINGS: AppSettings = {
     anthropic: "claude-sonnet-4-5",
     ollama: "qwen2.5vl:7b",
   },
-  api_keys: {},
+  configured_providers: {},
+  masked_keys: {},
   ollama_base_url: "http://127.0.0.1:11434/v1",
   openai_base_url: "https://api.openai.com/v1",
   mode: "guide",
@@ -49,41 +50,56 @@ const DEFAULT_SETTINGS: AppSettings = {
   overlay_style: {
     font_size: "md",
     theme: "dark",
-    bg_color: "rgba(10, 15, 28, 0.88)",
-    text_color: "#f1f5f9",
-    accent_color: "#22d3ee",
-    opacity: 0.92,
+    bg_color: "rgba(22, 22, 24, 0.90)",
+    text_color: "#f5f5f7",
+    accent_color: "#60a5fa",
+    opacity: 0.94,
     position: "bottom-center",
-    max_width: 620,
+    max_width: 580,
   },
   max_steps: 20,
 };
 
 export function CommandBar() {
-  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [settings, setSettings] = useState<PublicSettings>(DEFAULT_SETTINGS);
   const [status, setStatus] = useState<AgentStatus>("idle");
   const [active, setActive] = useState(false);
   const [step, setStep] = useState(0);
-  const [statusDetail, setStatusDetail] = useState("");
   const [input, setInput] = useState("");
   const [messages, setMessages] = useState<AgentMessageEvent[]>([]);
   const [telemetry, setTelemetry] = useState<TelemetryEvent | null>(null);
   const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus | null>(null);
+  const [killSwitch, setKillSwitch] = useState<KillSwitchStatus | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const logEndRef = useRef<HTMLDivElement | null>(null);
   const lastEscRef = useRef<number>(0);
 
   const t = getCopy(settings.language);
+  const isExpanded = showSettings || (!collapsed && (messages.length > 0 || active));
+
+  // Dynamically resize Spotlight window to match 1-to-1 Skydive compact pill vs expanded drawer
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const targetHeight = showSettings ? 520 : isExpanded ? 380 : 84;
+    void invokeCmd("resize_command_bar", {
+      width: 660,
+      height: targetHeight,
+    }).catch(() => {});
+  }, [isExpanded, showSettings]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    invokeCmd<AppSettings>("get_settings")
+    invokeCmd<PublicSettings>("get_settings")
       .then(setSettings)
       .catch(() => {});
     invokeCmd<BridgeStatus>("get_bridge_status")
       .then(setBridgeStatus)
+      .catch(() => {});
+    invokeCmd<KillSwitchStatus>("get_kill_switch_status")
+      .then(setKillSwitch)
       .catch(() => {});
     invokeCmd<AgentSnapshot>("get_agent_snapshot")
       .then((snap) => {
@@ -102,10 +118,10 @@ export function CommandBar() {
     setStatus(ev.status);
     setActive(ev.active);
     setStep(ev.step);
-    setStatusDetail(ev.detail);
   }, []);
 
   const onMessage = useCallback((ev: AgentMessageEvent) => {
+    setCollapsed(false);
     setMessages((prev) => [...prev.slice(-60), ev]);
   }, []);
 
@@ -113,8 +129,12 @@ export function CommandBar() {
     setTelemetry(ev);
   }, []);
 
-  const onSettingsUpdated = useCallback((updated: AppSettings) => {
+  const onSettingsUpdated = useCallback((updated: PublicSettings) => {
     setSettings(updated);
+  }, []);
+
+  const onKillSwitchUpdated = useCallback((ks: KillSwitchStatus) => {
+    setKillSwitch(ks);
   }, []);
 
   const onFocusBar = useCallback(() => {
@@ -130,7 +150,8 @@ export function CommandBar() {
   useTauriEvent<StatusEvent>("agent:status", onStatus);
   useTauriEvent<AgentMessageEvent>("agent:message", onMessage);
   useTauriEvent<TelemetryEvent>("agent:telemetry", onTelemetry);
-  useTauriEvent<AppSettings>("settings:updated", onSettingsUpdated);
+  useTauriEvent<PublicSettings>("settings:updated", onSettingsUpdated);
+  useTauriEvent<KillSwitchStatus>("agent:kill-switch-status", onKillSwitchUpdated);
   useTauriEvent<void>("command-bar:focus", onFocusBar);
   useTauriEvent<unknown>("agent:stopped", onStopped);
 
@@ -138,6 +159,7 @@ export function CommandBar() {
     async (rawText: string, source: "text" | "voice") => {
       const trimmed = rawText.trim();
       if (!trimmed) return;
+      setCollapsed(false);
       if (source === "text") {
         setInput("");
       }
@@ -173,7 +195,6 @@ export function CommandBar() {
       },
     });
 
-  // Double-Esc triggers emergency stop when active; single Esc when idle hides command bar
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key !== "Escape") return;
@@ -199,10 +220,12 @@ export function CommandBar() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [active, showSettings]);
 
-  const handleModeChange = async (mode: AgentMode) => {
-    setSettings((prev) => ({ ...prev, mode }));
+  const handleToggleMode = async () => {
+    const nextMode: AgentMode =
+      settings.mode === "guide" ? "autonomous" : "guide";
+    setSettings((prev) => ({ ...prev, mode: nextMode }));
     if (isTauriRuntime()) {
-      await invokeCmd("set_mode", { mode }).catch(() => {});
+      await invokeCmd("set_mode", { mode: nextMode }).catch(() => {});
     }
   };
 
@@ -222,14 +245,37 @@ export function CommandBar() {
     }
   };
 
-  const handleSaveSettings = async (updated: AppSettings) => {
-    setSettings(updated);
+  const handleSaveSettings = async (updated: PublicSettings) => {
     if (isTauriRuntime()) {
-      await invokeCmd("save_settings_cmd", { settings: updated });
+      const saved = await invokeCmd<PublicSettings>("save_settings_cmd", {
+        settings: updated,
+      });
+      setSettings(saved);
+    } else {
+      setSettings(updated);
     }
   };
 
-  const handlePreviewOverlay = async (style: AppSettings["overlay_style"]) => {
+  const handleSetApiKey = async (provider: ProviderKind, apiKey: string) => {
+    if (isTauriRuntime()) {
+      const saved = await invokeCmd<PublicSettings>("set_api_key", {
+        provider,
+        apiKey,
+      });
+      setSettings(saved);
+    }
+  };
+
+  const handleDeleteApiKey = async (provider: ProviderKind) => {
+    if (isTauriRuntime()) {
+      const saved = await invokeCmd<PublicSettings>("delete_api_key", {
+        provider,
+      });
+      setSettings(saved);
+    }
+  };
+
+  const handlePreviewOverlay = async (style: PublicSettings["overlay_style"]) => {
     if (isTauriRuntime()) {
       await invokeCmd("preview_overlay_style", {
         style,
@@ -240,6 +286,7 @@ export function CommandBar() {
 
   const handleClear = async () => {
     setMessages([]);
+    setCollapsed(false);
     if (isTauriRuntime()) {
       await invokeCmd("clear_session").catch(() => {});
     }
@@ -254,340 +301,291 @@ export function CommandBar() {
   const activeModel =
     settings.models[settings.active_provider] ?? settings.active_provider;
 
+  const showHotkeyWarn =
+    killSwitch !== null &&
+    (!killSwitch.global_abort_shortcut_ok || (active && !killSwitch.double_esc_ok));
+
   return (
-    <div className="h-screen w-screen p-2 flex items-center justify-center bg-transparent">
-      <div className="relative w-full h-full flex flex-col rounded-2xl border border-slate-700/80 bg-slate-950/90 backdrop-blur-2xl text-slate-100 shadow-[0_20px_70px_rgba(0,0,0,0.65)] overflow-hidden">
-        {/* Top Draggable Chrome */}
-        <div
-          data-tauri-drag-region
-          className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-slate-800/80 bg-slate-900/60 cursor-move"
-        >
-          <div className="flex items-center gap-2 pointer-events-none">
-            <div className="w-6 h-6 rounded-lg bg-gradient-to-br from-cyan-400 to-sky-600 flex items-center justify-center shadow-sm shadow-cyan-500/30">
-              <Compass className="w-3.5 h-3.5 text-slate-950 stroke-[2.5]" />
-            </div>
-            <span className="text-xs font-bold tracking-wide text-white">
-              OpenDive
-            </span>
-            <span className="px-1.5 py-0.5 rounded-md bg-slate-800 border border-slate-700/70 text-[10px] font-medium text-cyan-300">
-              {settings.active_provider} · {activeModel}
-            </span>
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            {/* Guide / Autonomous Mode Segmented Toggle */}
-            <div className="flex rounded-lg bg-slate-900 p-0.5 border border-slate-700/70">
-              <button
-                type="button"
-                title={t.guideTooltip}
-                onClick={() => void handleModeChange("guide")}
-                className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition ${
-                  settings.mode === "guide"
-                    ? "bg-cyan-500/20 text-cyan-200 border border-cyan-400/40"
-                    : "text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                <Navigation className="w-3 h-3" />
-                {t.guideMode}
-              </button>
-              <button
-                type="button"
-                title={t.autonomousTooltip}
-                onClick={() => void handleModeChange("autonomous")}
-                className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition ${
-                  settings.mode === "autonomous"
-                    ? "bg-amber-500/20 text-amber-200 border border-amber-400/40"
-                    : "text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                <Bot className="w-3 h-3" />
-                {t.autonomousMode}
-              </button>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => void handleLanguageToggle()}
-              title="TR / EN"
-              className="flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-700/70 bg-slate-900/70 text-[10px] font-semibold text-slate-300 hover:text-white hover:border-slate-500 transition"
-            >
-              <Globe className="w-3 h-3 text-cyan-400" />
-              {settings.language.toUpperCase()}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowSettings(true)}
-              title={t.settings}
-              className="p-1.5 rounded-lg border border-slate-700/70 bg-slate-900/70 text-slate-300 hover:text-white hover:border-cyan-400/60 transition"
-            >
-              <Settings className="w-3.5 h-3.5" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleClear()}
-              title={t.clearSession}
-              className="p-1.5 rounded-lg border border-slate-700/70 bg-slate-900/70 text-slate-300 hover:text-white hover:border-slate-500 transition"
-            >
-              <Eraser className="w-3.5 h-3.5" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() =>
-                isTauriRuntime() && void invokeCmd("hide_command_bar")
-              }
-              title={t.hide}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
-
-        {/* Spotlight Prompt + Voice + Mid-Flight Steer Bar */}
+    <div className="h-screen w-screen p-2 flex items-start justify-center bg-transparent">
+      <div
+        className={`w-full flex flex-col border border-white/[0.11] bg-[#161618]/92 backdrop-blur-2xl text-[#f5f5f7] shadow-[0_18px_52px_rgba(0,0,0,0.62)] transition-all duration-200 overflow-hidden ${
+          isExpanded ? "h-full rounded-[22px]" : "h-[64px] rounded-full"
+        }`}
+      >
+        {/* Primary Skydive Floating Pill Input Row */}
         <form
           onSubmit={(e) => {
             e.preventDefault();
             void dispatchPrompt(input, "text");
           }}
-          className="px-3.5 py-2.5 border-b border-slate-800/80 bg-slate-900/30"
+          className="h-[64px] shrink-0 flex items-center gap-2 px-3"
         >
+          {/* Subtle drag grip + monochrome Skydive aperture */}
           <div
-            className={`flex items-center gap-2 rounded-xl border px-3 py-2 transition ${
-              active
-                ? "border-amber-400/60 bg-amber-950/15 shadow-[0_0_24px_rgba(245,158,11,0.12)]"
-                : "border-slate-700/80 bg-slate-900/80 focus-within:border-cyan-400/80"
-            }`}
+            data-tauri-drag-region
+            className="flex items-center gap-1.5 pl-1 pr-1.5 py-2 cursor-move text-white/35 hover:text-white/65 transition"
+            title="OpenDive"
           >
+            <GripVertical className="w-3.5 h-3.5 pointer-events-none" />
+            <span
+              className={`w-2.5 h-2.5 rounded-full pointer-events-none transition ${
+                status === "error"
+                  ? "bg-rose-400"
+                  : active
+                    ? "bg-amber-300 animate-pulse"
+                    : "bg-white/85"
+              }`}
+            />
+          </div>
+
+          <input
+            ref={inputRef}
+            value={listening && interimText ? interimText : input}
+            onChange={(e) => setInput(e.target.value)}
+            placeholder={
+              listening
+                ? t.voiceListening
+                : transcribing
+                  ? t.voiceTranscribing
+                  : active
+                    ? t.steerPlaceholder
+                    : t.inputPlaceholder
+            }
+            className="flex-1 min-w-0 bg-transparent text-[14px] text-[#f5f5f7] placeholder:text-white/35 focus:outline-none"
+            autoFocus
+          />
+
+          {/* Compact inline controls */}
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={toggleVoice}
               title={listening ? t.voiceListening : t.voiceBadge}
-              className={`p-2 rounded-lg transition shrink-0 ${
+              className={`w-8 h-8 rounded-full flex items-center justify-center transition ${
                 listening
                   ? "bg-rose-500 text-white animate-pulse"
                   : transcribing
-                    ? "bg-cyan-500/20 text-cyan-300 animate-pulse"
-                    : "bg-slate-800 text-slate-300 hover:text-cyan-300 hover:bg-slate-700"
+                    ? "bg-white/20 text-white animate-pulse"
+                    : "bg-white/[0.06] text-white/65 hover:text-white hover:bg-white/[0.12]"
               }`}
             >
               {listening ? (
-                <MicOff className="w-4 h-4" />
+                <MicOff className="w-3.5 h-3.5" />
               ) : (
-                <Mic className="w-4 h-4" />
+                <Mic className="w-3.5 h-3.5" />
               )}
             </button>
 
-            <input
-              ref={inputRef}
-              value={
-                listening && interimText
-                  ? interimText
-                  : input
+            <button
+              type="button"
+              onClick={() => void handleToggleMode()}
+              title={
+                settings.mode === "guide"
+                  ? t.guideTooltip
+                  : t.autonomousTooltip
               }
-              onChange={(e) => setInput(e.target.value)}
-              placeholder={
-                listening
-                  ? t.voiceListening
-                  : transcribing
-                    ? t.voiceTranscribing
-                    : active
-                      ? t.steerPlaceholder
-                      : t.inputPlaceholder
-              }
-              className="flex-1 bg-transparent text-sm text-white placeholder:text-slate-500 focus:outline-none"
-              autoFocus
-            />
+              className="flex items-center gap-1.5 px-2.5 h-8 rounded-full border border-white/[0.1] bg-white/[0.05] hover:bg-white/[0.1] text-[11px] font-medium text-white/85 transition"
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  settings.mode === "guide" ? "bg-sky-400" : "bg-amber-400"
+                }`}
+              />
+              {settings.mode === "guide" ? t.guideMode : t.autonomousMode}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowSettings((s) => !s)}
+              title={t.settings}
+              className={`w-8 h-8 rounded-full flex items-center justify-center transition ${
+                showSettings
+                  ? "bg-white text-[#111113]"
+                  : "bg-white/[0.06] text-white/65 hover:text-white hover:bg-white/[0.12]"
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+            </button>
 
             {active && (
               <button
                 type="button"
                 onClick={() => void handleEmergencyStop()}
-                className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold transition shrink-0 shadow-sm shadow-rose-600/30"
+                title={t.stop}
+                className="w-8 h-8 rounded-full bg-[#dc2626] hover:bg-[#ef4444] text-white flex items-center justify-center transition shadow-sm"
               >
                 <Square className="w-3 h-3 fill-current" />
-                {t.stop}
               </button>
             )}
 
             <button
               type="submit"
               disabled={!input.trim()}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition shrink-0 disabled:opacity-40 ${
+              title={active ? t.steer : t.run}
+              className={`w-8 h-8 rounded-full flex items-center justify-center transition disabled:opacity-25 ${
                 active
-                  ? "bg-amber-400 hover:bg-amber-300 text-slate-950"
-                  : "bg-cyan-400 hover:bg-cyan-300 text-slate-950"
+                  ? "bg-amber-300 text-[#111113] hover:bg-amber-200"
+                  : "bg-white text-[#111113] hover:bg-white/90"
               }`}
             >
               {active ? (
-                <>
-                  <Zap className="w-3.5 h-3.5" />
-                  {t.steer}
-                </>
+                <CornerDownLeft className="w-3.5 h-3.5 stroke-[2.4]" />
               ) : (
-                <>
-                  <Send className="w-3.5 h-3.5" />
-                  {t.run}
-                </>
+                <ArrowUp className="w-4 h-4 stroke-[2.4]" />
               )}
             </button>
           </div>
-
-          {voiceError && (
-            <p className="mt-1.5 text-[11px] text-rose-400">
-              {t.voiceError}: {voiceError}
-            </p>
-          )}
         </form>
 
-        {/* Session Stream */}
-        <div className="flex-1 overflow-y-auto px-3.5 py-3 space-y-2.5">
-          {messages.length === 0 ? (
-            <div className="h-full flex flex-col items-center justify-center text-center px-6 py-4 space-y-2">
-              <div className="w-10 h-10 rounded-2xl bg-cyan-500/10 border border-cyan-400/30 flex items-center justify-center">
-                <Compass className="w-5 h-5 text-cyan-300" />
-              </div>
-              <p className="text-sm font-semibold text-slate-200">
-                {t.emptyTitle}
-              </p>
-              <p className="text-xs text-slate-400 max-w-md leading-relaxed">
-                {t.emptySubtitle}
-              </p>
-            </div>
-          ) : (
-            messages.map((m, idx) => (
-              <div
-                key={`${m.timestamp_ms}-${idx}`}
-                className={`rounded-xl px-3 py-2 text-xs border ${
-                  m.role === "user"
-                    ? m.steered
-                      ? "border-amber-500/40 bg-amber-500/10 ml-8"
-                      : "border-cyan-500/35 bg-cyan-500/10 ml-8"
-                    : m.role === "error"
-                      ? "border-rose-500/50 bg-rose-950/40 text-rose-200"
-                      : m.role === "system"
-                        ? "border-slate-700 bg-slate-900/60 text-slate-300"
-                        : "border-slate-800 bg-slate-900/80 mr-6"
-                }`}
-              >
-                <div className="flex items-center gap-1.5 mb-1">
-                  <span className="font-semibold text-[10px] uppercase tracking-wider text-slate-400">
-                    {m.role === "user" ? "Sen / You" : m.role}
+        {voiceError && !isExpanded && (
+          <div className="px-4 pb-1 text-[10px] text-rose-400 truncate">
+            {t.voiceError}: {voiceError}
+          </div>
+        )}
+
+        {/* Expanded Panel: Settings OR Clean Conversation Stream */}
+        {showSettings ? (
+          <div className="flex-1 flex flex-col border-t border-white/[0.08] overflow-hidden">
+            <SettingsModal
+              settings={settings}
+              bridgeStatus={bridgeStatus}
+              onSave={handleSaveSettings}
+              onSetApiKey={handleSetApiKey}
+              onDeleteApiKey={handleDeleteApiKey}
+              onPreviewOverlay={handlePreviewOverlay}
+              onClose={() => setShowSettings(false)}
+            />
+          </div>
+        ) : (
+          isExpanded && (
+            <div className="flex-1 flex flex-col border-t border-white/[0.08] overflow-hidden">
+              {/* Minimal Sub-toolbar */}
+              <div className="flex items-center justify-between px-4 py-1.5 border-b border-white/[0.06] text-[11px] text-white/50">
+                <div className="flex items-center gap-2 truncate">
+                  <span className="font-medium text-white/75">
+                    {activeModel}
                   </span>
-                  {m.source === "voice" && (
-                    <span className="px-1.5 py-0.2 rounded bg-purple-500/20 text-purple-200 text-[10px]">
-                      {t.voiceBadge}
-                    </span>
-                  )}
-                  {m.steered && (
-                    <span className="px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-200 text-[10px] font-medium">
-                      {t.steeredBadge}
-                    </span>
-                  )}
-                  {m.actions_summary.length > 0 && (
-                    <span className="ml-auto text-[10px] text-cyan-300/90 font-mono">
-                      [{m.actions_summary.join(" → ")}]
+                  <span>·</span>
+                  <span>
+                    {t.statusLabels[status]}
+                    {step > 0 ? ` #${step}` : ""}
+                  </span>
+                  {telemetry && (
+                    <span className="hidden sm:inline text-white/35">
+                      · {telemetry.capture_ms}ms / {telemetry.llm_ms}ms
                     </span>
                   )}
                 </div>
-                <p className="text-slate-100 leading-relaxed whitespace-pre-wrap">
-                  {m.text}
-                </p>
-                {m.thought && m.thought !== m.text && (
-                  <p className="mt-1 text-[10px] text-slate-400 italic">
-                    {m.thought}
-                  </p>
-                )}
-              </div>
-            ))
-          )}
-          <div ref={logEndRef} />
-        </div>
 
-        {/* Bottom Telemetry + Mouse Speed + Shortcuts Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 border-t border-slate-800/80 bg-slate-900/65 text-[11px] text-slate-400">
-          <div className="flex items-center gap-2">
-            <span
-              className={`inline-block w-2 h-2 rounded-full ${
-                status === "error"
-                  ? "bg-rose-500"
-                  : active
-                    ? "bg-amber-400 animate-pulse"
-                    : "bg-emerald-400"
-              }`}
-            />
-            <span className="font-medium text-slate-200">
-              {t.statusLabels[status]}
-              {step > 0 ? ` #${step}` : ""}
-            </span>
-            {statusDetail && (
-              <span className="hidden sm:inline truncate max-w-[160px] text-slate-500">
-                {statusDetail}
-              </span>
-            )}
-          </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex items-center rounded-full bg-white/[0.04] p-0.5 border border-white/[0.06]">
+                    {(["slow", "normal", "ultra"] as MouseSpeed[]).map((spd) => (
+                      <button
+                        key={spd}
+                        type="button"
+                        onClick={() => void handleSpeedChange(spd)}
+                        className={`px-2 py-0.5 rounded-full text-[10px] transition ${
+                          settings.mouse_speed === spd
+                            ? "bg-white/[0.15] text-white"
+                            : "text-white/45 hover:text-white/80"
+                        }`}
+                      >
+                        {spd === "slow"
+                          ? t.speedSlow
+                          : spd === "normal"
+                            ? t.speedNormal
+                            : t.speedUltra}
+                      </button>
+                    ))}
+                  </div>
 
-          <div className="flex items-center gap-2">
-            {telemetry && (
-              <span className="hidden md:flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-800/80 text-[10px] text-slate-300">
-                <Activity className="w-3 h-3 text-cyan-400" />
-                {telemetry.capture_ms}ms · {telemetry.ui_elements} UI ·{" "}
-                {telemetry.llm_ms}ms LLM
-              </span>
-            )}
-
-            {bridgeStatus && (
-              <span className="hidden sm:inline px-1.5 py-0.5 rounded bg-slate-800/70 text-[10px] text-slate-400">
-                WS:{bridgeStatus.port}
-              </span>
-            )}
-
-            {/* 3-Speed Mouse Selector */}
-            <div className="flex items-center rounded-lg bg-slate-950/70 border border-slate-800 p-0.5">
-              {(["slow", "normal", "ultra"] as MouseSpeed[]).map((spd) => {
-                const label =
-                  spd === "slow"
-                    ? t.speedSlow
-                    : spd === "normal"
-                      ? t.speedNormal
-                      : t.speedUltra;
-                return (
                   <button
-                    key={spd}
                     type="button"
-                    onClick={() => void handleSpeedChange(spd)}
-                    className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition ${
-                      settings.mouse_speed === spd
-                        ? "bg-cyan-500/25 text-cyan-200"
-                        : "text-slate-400 hover:text-slate-200"
+                    onClick={() => void handleLanguageToggle()}
+                    className="px-2 py-0.5 rounded-full text-[10px] font-medium text-white/55 hover:text-white hover:bg-white/[0.08] transition"
+                  >
+                    {settings.language.toUpperCase()}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleClear()}
+                    title={t.clearSession}
+                    className="p-1 rounded-full text-white/45 hover:text-white hover:bg-white/[0.08] transition"
+                  >
+                    <Eraser className="w-3 h-3" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setCollapsed(true)}
+                    title={t.collapse}
+                    className="p-1 rounded-full text-white/45 hover:text-white hover:bg-white/[0.08] transition"
+                  >
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      isTauriRuntime() && void invokeCmd("hide_command_bar")
+                    }
+                    title={t.hide}
+                    className="p-1 rounded-full text-white/45 hover:text-white hover:bg-white/[0.08] transition"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {showHotkeyWarn && (
+                <div className="flex items-center gap-1.5 px-4 py-1.5 bg-amber-500/10 border-b border-amber-400/20 text-[10px] text-amber-200/90">
+                  <AlertTriangle className="w-3 h-3 shrink-0" />
+                  <span>{t.killSwitchWarn}</span>
+                </div>
+              )}
+
+              {/* Scrollable Messages */}
+              <div className="flex-1 overflow-y-auto opendive-scroll px-4 py-3 space-y-2.5">
+                {messages.map((m, idx) => (
+                  <div
+                    key={`${m.timestamp_ms}-${idx}`}
+                    className={`flex flex-col ${
+                      m.role === "user" ? "items-end" : "items-start"
                     }`}
                   >
-                    {label}
-                  </button>
-                );
-              })}
+                    <div
+                      className={`max-w-[86%] rounded-2xl px-3.5 py-2 text-[12.5px] leading-relaxed ${
+                        m.role === "user"
+                          ? "bg-white/[0.11] text-white"
+                          : m.role === "error"
+                            ? "bg-rose-500/15 border border-rose-400/30 text-rose-200"
+                            : m.role === "system"
+                              ? "bg-white/[0.04] text-white/65"
+                              : "bg-white/[0.05] text-[#f5f5f7]"
+                      }`}
+                    >
+                      {(m.steered || m.source === "voice" || m.actions_summary.length > 0) && (
+                        <div className="flex flex-wrap items-center gap-1.5 mb-1 text-[10px] text-white/45">
+                          {m.source === "voice" && <span>· {t.voiceBadge}</span>}
+                          {m.steered && (
+                            <span className="text-amber-300">{t.steeredBadge}</span>
+                          )}
+                          {m.actions_summary.length > 0 && (
+                            <span className="font-mono text-white/55">
+                              {m.actions_summary.join(" → ")}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      <p className="whitespace-pre-wrap">{m.text}</p>
+                    </div>
+                  </div>
+                ))}
+                <div ref={logEndRef} />
+              </div>
             </div>
-          </div>
-        </div>
-        <div className="px-3.5 pb-1.5 bg-slate-900/65 text-[10px] text-slate-500 flex justify-between">
-          <span>{t.shortcutHint}</span>
-          {telemetry?.permission_warning && (
-            <span className="text-amber-300 truncate max-w-[260px]">
-              {telemetry.permission_warning}
-            </span>
-          )}
-        </div>
-
-        {showSettings && (
-          <SettingsModal
-            settings={settings}
-            bridgeStatus={bridgeStatus}
-            onSave={handleSaveSettings}
-            onPreviewOverlay={handlePreviewOverlay}
-            onClose={() => setShowSettings(false)}
-          />
+          )
         )}
       </div>
     </div>

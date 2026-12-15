@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "stop-pill",
+  "description": "Minimal capabilities for the always-clickable emergency stop pill window",
+  "windows": ["stop-pill"],
+  "permissions": [
+    "core:default",
+    "core:event:default"
+  ]
+}

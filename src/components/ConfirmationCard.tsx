@@ -1,7 +1,6 @@
-import { forwardRef } from "react";
 import { AlertTriangle, Check, X } from "lucide-react";
 import { getCopy } from "../i18n";
-import type { ConfirmationRequestEvent } from "../types";
+import type { AgentAction, ConfirmationRequestEvent } from "../types";
 
 interface ConfirmationCardProps {
   request: ConfirmationRequestEvent;
@@ -10,73 +9,104 @@ interface ConfirmationCardProps {
   onCancel: () => void;
 }
 
-export const ConfirmationCard = forwardRef<HTMLDivElement, ConfirmationCardProps>(
-  function ConfirmationCard({ request, language, onApprove, onCancel }, ref) {
-    const t = getCopy(language);
+function describeAction(action: AgentAction): string {
+  switch (action.type) {
+    case "click":
+      return `click (${action.x}, ${action.y})${action.label ? ` · "${action.label}"` : ""}`;
+    case "double_click":
+      return `double_click (${action.x}, ${action.y})${action.label ? ` · "${action.label}"` : ""}`;
+    case "right_click":
+      return `right_click (${action.x}, ${action.y})${action.label ? ` · "${action.label}"` : ""}`;
+    case "drag_drop":
+      return `drag_drop (${action.from_x},${action.from_y}) → (${action.to_x},${action.to_y})`;
+    case "type_text":
+      return `type_text "${action.text}"${action.submit ? " + Enter" : ""}`;
+    case "hotkey":
+      return `hotkey [${action.keys.join(" + ")}]`;
+    case "scroll":
+      return `scroll (dx=${action.dx ?? 0}, dy=${action.dy ?? 0})`;
+    case "move":
+      return `move (${action.x}, ${action.y})`;
+    case "wait":
+      return `wait ${action.ms}ms`;
+    case "set_overlay_style":
+      return "set_overlay_style";
+    case "ask_confirm":
+      return `ask_confirm "${action.message}"`;
+  }
+}
 
-    return (
-      <div className="fixed inset-0 z-50 flex items-center justify-center pointer-events-none p-4">
-        <div
-          ref={ref}
-          className="pointer-events-auto opendive-fade-in w-full max-w-md rounded-2xl border border-amber-400/70 bg-slate-950/95 backdrop-blur-2xl text-slate-100 shadow-[0_25px_80px_rgba(0,0,0,0.8)] p-5 space-y-3.5"
-        >
-          <div className="flex items-start gap-3">
-            <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-400/50 flex items-center justify-center shrink-0">
-              <AlertTriangle className="w-5 h-5 text-amber-300" />
-            </div>
-            <div className="space-y-1">
-              <h3 className="text-sm font-bold text-amber-200">
-                {t.confirmTitle}
-              </h3>
-              <p className="text-xs text-slate-300">{t.confirmSubtitle}</p>
-            </div>
+export function ConfirmationCard({
+  request,
+  language,
+  onApprove,
+  onCancel,
+}: ConfirmationCardProps) {
+  const t = getCopy(language);
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 backdrop-blur-[2px] p-4">
+      <div className="opendive-fade-in w-full max-w-md rounded-2xl border border-white/[0.16] bg-[#161618]/95 backdrop-blur-2xl text-[#f5f5f7] shadow-[0_24px_75px_rgba(0,0,0,0.75)] p-5 space-y-3.5">
+        <div className="flex items-start gap-3">
+          <div className="w-9 h-9 rounded-full bg-amber-500/15 border border-amber-400/40 flex items-center justify-center shrink-0">
+            <AlertTriangle className="w-4 h-4 text-amber-300" />
           </div>
+          <div className="space-y-0.5">
+            <h3 className="text-sm font-semibold text-white">
+              {t.confirmTitle}
+            </h3>
+            <p className="text-xs text-white/60">{t.confirmSubtitle}</p>
+          </div>
+        </div>
 
-          <div className="rounded-xl border border-slate-800 bg-slate-900/90 p-3 space-y-1.5 text-xs">
+        <div className="rounded-xl border border-white/[0.08] bg-black/35 p-3 space-y-2 text-xs">
+          {request.window_title && (
+            <div className="text-[11px] text-white/55">
+              {t.targetWindow}:{" "}
+              <span className="font-medium text-white/90">
+                {request.window_title}
+              </span>
+            </div>
+          )}
+
+          <div className="space-y-1">
             {request.reasons.map((reason, idx) => (
-              <p key={idx} className="text-amber-100 font-medium">
+              <p key={idx} className="text-amber-200/95 font-medium">
                 • {reason}
               </p>
             ))}
-            {request.matched_keywords.length > 0 && (
-              <div className="flex flex-wrap gap-1 pt-1">
-                {request.matched_keywords.map((kw) => (
-                  <span
-                    key={kw}
-                    className="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/40 text-rose-200 text-[10px] font-mono"
-                  >
-                    {kw}
-                  </span>
-                ))}
-              </div>
-            )}
-            {request.actions.length > 0 && (
-              <p className="text-[11px] text-slate-400 font-mono pt-1">
-                {request.actions.map((a) => a.type).join(" → ")}
-              </p>
-            )}
           </div>
 
-          <div className="flex items-center justify-end gap-2 pt-1">
-            <button
-              type="button"
-              onClick={onCancel}
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-700 bg-slate-800/80 hover:bg-slate-700 text-slate-200 text-xs font-semibold transition"
-            >
-              <X className="w-3.5 h-3.5" />
-              {t.cancel}
-            </button>
-            <button
-              type="button"
-              onClick={onApprove}
-              className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold transition shadow-md shadow-emerald-500/25"
-            >
-              <Check className="w-3.5 h-3.5 stroke-[2.5]" />
-              {t.approve}
-            </button>
-          </div>
+          {request.actions.length > 0 && (
+            <div className="pt-1 border-t border-white/[0.08] space-y-0.5 font-mono text-[11px] text-white/75 max-h-28 overflow-y-auto opendive-scroll">
+              {request.actions.map((act, idx) => (
+                <div key={idx} className="truncate">
+                  {idx + 1}. {describeAction(act)}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center justify-end gap-2 pt-1">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-full border border-white/[0.14] bg-white/[0.06] hover:bg-white/[0.12] text-white text-xs font-medium transition"
+          >
+            <X className="w-3.5 h-3.5" />
+            {t.cancel}
+          </button>
+          <button
+            type="button"
+            onClick={onApprove}
+            className="flex items-center gap-1.5 px-4 py-2 rounded-full bg-white hover:bg-white/90 text-[#111113] text-xs font-semibold transition"
+          >
+            <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+            {t.approve}
+          </button>
         </div>
       </div>
-    );
-  }
-);
+    </div>
+  );
+}

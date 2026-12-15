@@ -10,3 +10,7 @@ pub fn read_ui_tree(_bounds: &MonitorBounds) -> UiTreeSnapshot {
         permission_warning: None,
     }
 }
+
+pub fn focused_window_center() -> Option<(i32, i32)> {
+    None
+}

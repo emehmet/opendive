@@ -34,7 +34,7 @@ export function OverlayCanvas({
   annotations,
   trail,
   ripples,
-  accentColor = "#22d3ee",
+  accentColor = "#60a5fa",
 }: OverlayCanvasProps) {
   const trailPath =
     trail.length >= 2
@@ -62,12 +62,8 @@ export function OverlayCanvas({
           >
             <polygon points="0 0, 8 3.5, 0 7" fill={accentColor} />
           </marker>
-          <filter id="opendive-glow" x="-20%" y="-20%" width="140%" height="140%">
-            <feGaussianBlur stdDeviation="3" result="blur" />
-            <feMerge>
-              <feMergeNode in="blur" />
-              <feMergeNode in="SourceGraphic" />
-            </feMerge>
+          <filter id="opendive-soft-shadow" x="-20%" y="-20%" width="140%" height="140%">
+            <feDropShadow dx="0" dy="1" stdDeviation="2" floodColor="#000000" floodOpacity="0.5" />
           </filter>
         </defs>
 
@@ -77,12 +73,12 @@ export function OverlayCanvas({
             d={trailPath}
             fill="none"
             stroke={accentColor}
-            strokeWidth={3}
+            strokeWidth={2.5}
             strokeLinecap="round"
             strokeLinejoin="round"
-            strokeOpacity={0.72}
+            strokeOpacity={0.75}
             vectorEffect="non-scaling-stroke"
-            filter="url(#opendive-glow)"
+            filter="url(#opendive-soft-shadow)"
           />
         )}
 
@@ -91,31 +87,30 @@ export function OverlayCanvas({
           const stroke = ann.color || accentColor;
 
           if (ann.type === "circle") {
-            const radius = Math.max(14, Math.min(90, (ann.w ?? 46) / 2));
+            const radius = Math.max(14, Math.min(90, (ann.w ?? 44) / 2));
             return (
-              <g key={`ann-${idx}`} filter="url(#opendive-glow)">
+              <g key={`ann-${idx}`} filter="url(#opendive-soft-shadow)">
                 <circle
                   cx={ann.x}
                   cy={ann.y}
                   r={radius}
                   fill={stroke}
-                  fillOpacity={0.09}
+                  fillOpacity={0.08}
                   stroke={stroke}
-                  strokeWidth={2.5}
+                  strokeWidth={2.25}
                   vectorEffect="non-scaling-stroke"
                   className="opendive-pulse"
                 />
                 <circle
                   cx={ann.x}
                   cy={ann.y}
-                  r={Math.max(5, radius * 0.36)}
+                  r={Math.max(4, radius * 0.32)}
                   fill="none"
-                  stroke={stroke}
-                  strokeWidth={1.75}
+                  stroke="#ffffff"
+                  strokeWidth={1.5}
                   strokeOpacity={0.85}
                   vectorEffect="non-scaling-stroke"
                 />
-                <circle cx={ann.x} cy={ann.y} r={3} fill="#ffffff" />
               </g>
             );
           }
@@ -124,14 +119,14 @@ export function OverlayCanvas({
             const x2 = ann.x2 ?? Math.min(1000, ann.x + 80);
             const y2 = ann.y2 ?? Math.max(0, ann.y - 60);
             return (
-              <g key={`ann-${idx}`} filter="url(#opendive-glow)">
+              <g key={`ann-${idx}`} filter="url(#opendive-soft-shadow)">
                 <line
                   x1={ann.x}
                   y1={ann.y}
                   x2={x2}
                   y2={y2}
                   stroke={stroke}
-                  strokeWidth={3}
+                  strokeWidth={2.75}
                   strokeLinecap="round"
                   vectorEffect="non-scaling-stroke"
                   markerEnd="url(#opendive-arrowhead)"
@@ -147,24 +142,23 @@ export function OverlayCanvas({
             const left = Math.max(0, ann.x - w / 2);
             const top = Math.max(0, ann.y - h / 2);
             return (
-              <g key={`ann-${idx}`} filter="url(#opendive-glow)">
+              <g key={`ann-${idx}`} filter="url(#opendive-soft-shadow)">
                 <rect
                   x={left}
                   y={top}
                   width={w}
                   height={h}
-                  rx={6}
+                  rx={8}
                   fill={stroke}
-                  fillOpacity={0.1}
+                  fillOpacity={0.09}
                   stroke={stroke}
-                  strokeWidth={2.5}
+                  strokeWidth={2.25}
                   vectorEffect="non-scaling-stroke"
                 />
               </g>
             );
           }
 
-          // Freehand smooth curve
           const pts =
             ann.points && ann.points.length >= 2
               ? ann.points
@@ -179,18 +173,17 @@ export function OverlayCanvas({
               d={pathData}
               fill="none"
               stroke={stroke}
-              strokeWidth={3}
+              strokeWidth={2.75}
               strokeLinecap="round"
               strokeLinejoin="round"
               vectorEffect="non-scaling-stroke"
-              filter="url(#opendive-glow)"
+              filter="url(#opendive-soft-shadow)"
               className="opendive-freehand"
             />
           );
         })}
       </svg>
 
-      {/* Non-stretched HTML Cursor Dot + Click Ripples + Floating Labels */}
       {latestCursor && (
         <div
           style={{
@@ -198,7 +191,7 @@ export function OverlayCanvas({
             top: `${latestCursor.y / 10}%`,
             borderColor: accentColor,
           }}
-          className="absolute -translate-x-1/2 -translate-y-1/2 w-4 h-4 rounded-full border-2 bg-cyan-300/40 shadow-[0_0_16px_rgba(34,211,238,0.8)]"
+          className="absolute -translate-x-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full border-2 bg-white/80 shadow-md"
         />
       )}
 
@@ -210,7 +203,7 @@ export function OverlayCanvas({
             top: `${rp.y / 10}%`,
             borderColor: rp.button === "right" ? "#f59e0b" : accentColor,
           }}
-          className="opendive-ripple absolute w-9 h-9 rounded-full border-2 bg-cyan-400/15"
+          className="opendive-ripple absolute w-8 h-8 rounded-full border-2 bg-white/15"
         />
       ))}
 
@@ -220,16 +213,15 @@ export function OverlayCanvas({
         const labelY =
           ann.type === "box"
             ? Math.max(20, ann.y - (ann.h ?? 48) / 2 - 14)
-            : Math.max(20, (ann.type === "arrow" ? ann.y2 ?? ann.y : ann.y) - 24);
+            : Math.max(20, (ann.type === "arrow" ? ann.y2 ?? ann.y : ann.y) - 22);
         return (
           <div
             key={`lbl-${idx}`}
             style={{
               left: `${labelX / 10}%`,
               top: `${labelY / 10}%`,
-              borderColor: ann.color || accentColor,
             }}
-            className="opendive-fade-in absolute -translate-x-1/2 -translate-y-full px-2.5 py-1 rounded-lg bg-slate-950/90 border text-xs font-semibold text-white shadow-lg whitespace-nowrap"
+            className="opendive-fade-in absolute -translate-x-1/2 -translate-y-full px-2.5 py-1 rounded-full bg-[#161618]/92 border border-white/[0.15] text-[11px] font-medium text-[#f5f5f7] shadow-lg whitespace-nowrap"
           >
             {ann.label}
           </div>
