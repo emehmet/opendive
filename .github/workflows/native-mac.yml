@@ -30,6 +30,7 @@ jobs:
             echo "::error::$(tail -12 "$RUNNER_TEMP/pytest.log" | head -c 1500 | tr '\n' ' ')"
             exit 1
           }
+          echo "::notice::$(tail -1 "$RUNNER_TEMP/pytest.log")"
       - name: Swift tests
         if: success() || failure()
         run: |
