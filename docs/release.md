@@ -1,29 +1,23 @@
-## 🌊 Pick up where you left off
+## OpenDive 0.5.0
 
-Already have Paint or YouTube open? OpenDive checks for a matching window before asking the OS to open it. Voice shortcuts and model actions now share the same launch history.
+If you ask OpenDive to open Paint twice, you should end up back at your drawing. The same window check now runs for voice commands and model actions. Once OpenDive has requested an app, it won’t launch it again during that task.
 
-| Feature | How to try it |
-| --- | --- |
-| 🪟 Window reuse | Ask to open Paint again while its window is visible. |
-| ⏱ Local timing | After three successful observations, OpenDive adjusts its wait limit. Two consecutive misses reset the estimate. |
-| 🕙 Clock drawing · experimental | Select the pencil on an empty Windows Paint canvas. Ask for a numbered clock and approve the drawing plan. |
-| ⌨️ Text input | Shift-click the dots. Choose **Text only** in Settings to disable voice services. |
+### Changes you can try
 
-🎬 **[Share a Short](https://github.com/hasanyahsitr/opendive/tree/main/extension)** · The optional Chrome / Edge extension shares the current clip link, title, playback time and visible captions for up to two minutes.
+- **Type a command.** Hold Shift and click the four dots. Choose **Text only** in Settings to turn off speech recognition and spoken replies.
+- **Check a slow task.** Settings now shows timing for the last 20 steps. After three successful launches of a known app, OpenDive adjusts how long it waits for the window. Two consecutive misses reset the estimate.
+- **Stop mid-sentence.** A late transcription from a cancelled recording no longer starts a new task. Long text entry also leaves the clipboard alone.
 
-### Control and privacy
+### Experimental tools
 
-- New installations start in Guide mode. Review the proposed actions and reasons before approving.
-- Emergency stop cancels pending voice input. Long text entry leaves the clipboard alone.
-- Settings show the step limit, launch estimates and timings for the last 20 steps. Reset memory clears the timing samples.
+**Windows Paint** · Select the pencil on a blank canvas and ask for a numbered clock. Check the drawing area before approving. OpenDive calculates the strokes locally without saving a temporary file.
 
-<details>
-<summary><strong>Test scope and limitations</strong></summary>
+**Chrome and Edge** · The [optional Shorts extension](https://github.com/hasanyahsitr/opendive/tree/main/extension) shares one visible clip’s link, title, playback time and on-screen captions. It stops after two minutes or when you switch tabs. It doesn’t capture audio or search your account.
 
-Automated checks cover launch reservations, timing persistence, clock geometry, response parsing, cancellation and settings. The browser UI tests use simulated desktop events. These checks do not measure real Paint latency or validate YouTube account navigation.
+### Installation
 
-Window matching uses visible titles. Background tabs, full-video audio analysis, mixed-DPI desktops, macOS window management and signed installers still need work. Community installers may be unsigned. Check the bundled SHA-256 file before installing.
+Download the **x64 setup.exe** or **MSI** on Windows, or the **universal.dmg** on macOS. The installers are unsigned. Verify the SHA-256 checksum before opening the file.
 
-</details>
+New installations start in Guide Mode. To let OpenDive use the mouse and keyboard, select Autonomous Mode in the tray. Stop with **Ctrl + Shift + X** on Windows or **⌘ + Shift + X** on Mac.
 
-[🇹🇷 Türkçe kullanım kılavuzu](https://github.com/hasanyahsitr/opendive/blob/main/README.tr.md) · [Report an issue](https://github.com/hasanyahsitr/opendive/issues)
+[Turkish guide](https://github.com/hasanyahsitr/opendive/blob/main/README.tr.md) · [Test scope](https://github.com/hasanyahsitr/opendive/blob/main/docs/test-raporu.tr.md) · [Report an issue](https://github.com/hasanyahsitr/opendive/issues)
