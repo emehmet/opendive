@@ -1,7 +1,7 @@
 name: Native Windows tests
 on:
   push:
-    paths: ["native/clients/**", "native/src/**", ".github/workflows/native-windows.yml"]
+    paths: ["native/clients/**", "native/protocol/**", "native/src/**", ".github/workflows/native-windows.yml"]
   workflow_dispatch:
 permissions:
   contents: read
