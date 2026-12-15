@@ -1,15 +1,12 @@
 ![OpenDive](docs/opendive.jpg)
 
 <p align="center">
-  <a href="https://github.com/hasanyahsitr/opendive/releases/latest"><b>Download for Windows &amp; macOS</b></a>
+  <a href="https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/OpenDive_0.6.0_x64-setup.exe"><b>↓ Windows x64</b></a>
+  &nbsp; · &nbsp; <a href="https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/OpenDive_0.6.0_universal.dmg"><b>↓ macOS Universal</b></a>
+  &nbsp; · &nbsp; <a href="docs/desktop-integrations.md">Setup</a>
+  &nbsp; · &nbsp; <a href="docs/release.md">v0.6.0</a>
   &nbsp; · &nbsp; <a href="README.tr.md">Türkçe</a>
-  &nbsp; · &nbsp; <a href="docs/release.md">Release notes</a>
-  &nbsp; · &nbsp; <a href="CONTRIBUTING.md">Contribute</a>
 </p>
-
-> **Testing 0.6.0-1** · [Windows & macOS test builds](https://github.com/hasanyahsitr/opendive/actions/runs/49657612155) · [Setup](docs/desktop-integrations.md) · [Optional native clients](native/README.md)
->
-> Try ChatGPT through the official Codex CLI, connect a local MCP client or let OpenDive handle simple clicks and scrolling without a model call. These builds share the stable app identity. Use an isolated machine for testing. The download above is the stable release.
 
 **OpenDive is an open-source desktop assistant for Windows and macOS.** Speak or type a request to switch between windows, find a file, fill out a form or get help with a setting in the app you’re using.
 
@@ -22,6 +19,16 @@
 
 <sub>“How do I mute the voice?” &nbsp;·&nbsp; Guide Mode in OpenDive Settings, shown with a scripted response.</sub>
 
+## New in 0.6.0
+
+| What would you like to do? | Where to start |
+| --- | --- |
+| **Use my ChatGPT account** | [Sign in with the official Codex CLI](docs/desktop-integrations.md) and choose Settings → ChatGPT. Your plan’s Codex eligibility and limits apply. |
+| **Click a button faster** | In **Fastest (Instant)** mode, try “Click Next.” When one enabled button matches exactly, OpenDive can select it without waiting for a model. |
+| **Connect a local MCP client** | Choose Settings → MCP → **Enable for session**. You approve each new task and each screenshot separately. |
+
+[Try your first command](docs/desktop-integrations.md) · [Optional Swift and Windows clients](native/README.md) · [Release notes](docs/release.md)
+
 ## What we built into OpenDive
 
 OpenAI’s Skydive inspired the project. OpenDive is an independent desktop app built with Rust, Tauri and React, released under the [MIT license](LICENSE).
@@ -31,6 +38,8 @@ OpenAI’s Skydive inspired the project. OpenDive is an independent desktop app 
 - **Step timings** · Settings breaks down the last 20 steps by screen capture, accessibility lookup, model response and execution. You can see which part of a slow task took the most time.
 
 ## Performance
+
+These benchmarks were recorded on 0.5.0. The [0.6.0 preview report](docs/freefall-inceleme.tr.md) covers a separate run.
 
 ### Where does a faster pointer help?
 
@@ -58,8 +67,8 @@ We measured each action 20 times on a GitHub-hosted Windows machine. The five sy
 ## Getting started
 
 1. [Install OpenDive](https://github.com/hasanyahsitr/opendive/releases/latest). Choose the **x64 setup.exe** for Windows or the **universal.dmg** for Mac. Builds are unsigned. Check the download against `SHA256SUMS.txt`.
-2. Right-click the **four dots** and open **Settings**. Save your own Gemini, OpenAI or Anthropic API key. For local use, select Ollama with a vision model.
-3. Click the dots to speak. To type, hold <kbd>Shift</kbd> and click. New installations start in Guide Mode.
+2. Right-click the **four dots** and open **Settings**. [Sign in with ChatGPT](docs/desktop-integrations.md) or save your own Gemini, OpenAI or Anthropic API key. For local use, select Ollama with a vision model.
+3. ChatGPT starts in text mode. With a voice service configured, click the dots to speak. To type, hold <kbd>Shift</kbd> and click. New installations start in Guide Mode.
 
 **To stop a task**, press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>X</kbd> on Windows or <kbd>⌘</kbd> + <kbd>Shift</kbd> + <kbd>X</kbd> on Mac.
 

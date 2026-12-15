@@ -1,8 +1,8 @@
-# Try OpenDive 0.6.0-1
+# Set up OpenDive 0.6.0
 
-[Windows x64](https://github.com/hasanyahsitr/opendive/actions/runs/49657612155/artifacts/16936680352) · [macOS Universal](https://github.com/hasanyahsitr/opendive/actions/runs/49657612155/artifacts/16935381185) · [Build and test logs](https://github.com/hasanyahsitr/opendive/actions/runs/49657612155) · [Türkçe](desktop-integrations.tr.md)
+[Windows EXE](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/OpenDive_0.6.0_x64-setup.exe) · [Windows MSI](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/OpenDive_0.6.0_x64_en-US.msi) · [macOS Universal](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/OpenDive_0.6.0_universal.dmg) · [SHA-256](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/SHA256SUMS.txt) · [Türkçe](desktop-integrations.tr.md)
 
-These are unsigned Tauri test builds. They share the stable app identity, so use a disposable machine or VM. GitHub may require sign-in to download artifacts. On Windows, extract the archive and choose one installer, EXE or MSI. Keep private information off screen. Start in Guide Mode.
+Quit OpenDive before upgrading. Choose either installer on Windows or open the DMG on macOS. These builds are unsigned and have no Apple notarization. Check your download against the SHA-256 manifest. Keep private information off screen and start in Guide Mode.
 
 ## Use your ChatGPT plan
 

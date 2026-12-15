@@ -1,26 +1,25 @@
-## OpenDive 0.5.0
+## OpenDive 0.6.0 · ChatGPT, local MCP and faster clicks
 
-[Windows x64 installer](https://github.com/hasanyahsitr/opendive/releases/download/v0.5.0/OpenDive_0.5.0_x64-setup.exe) · [Windows MSI](https://github.com/hasanyahsitr/opendive/releases/download/v0.5.0/OpenDive_0.5.0_x64_en-US.msi) · [macOS Universal](https://github.com/hasanyahsitr/opendive/releases/download/v0.5.0/OpenDive_0.5.0_universal.dmg) · [SHA-256 checksums](https://github.com/hasanyahsitr/opendive/releases/download/v0.5.0/SHA256SUMS.txt)
+[**Download for Windows**](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/OpenDive_0.6.0_x64-setup.exe) · [Windows MSI](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/OpenDive_0.6.0_x64_en-US.msi) · [**Download for macOS**](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/OpenDive_0.6.0_universal.dmg) · [SHA-256](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/SHA256SUMS.txt)
 
-OpenDive now checks for an open window before launching an app. Voice shortcuts and model actions share the same check. If a window is still loading, a repeated request in the same task won’t open another copy.
+OpenDive can now plan desktop tasks through the official Codex CLI. You can also connect a local MCP client or let OpenDive handle a short command on your device.
 
-### Changes to everyday use
+| Feature | Try it |
+| --- | --- |
+| **ChatGPT** | Run `codex login`, choose **Sign in with ChatGPT**, then open **Settings → ChatGPT → Check sign-in**. Start with a typed task. Your plan’s Codex limits apply. Voice services are separate. |
+| **Local decisions** | In **Fastest (Instant)** mode with no custom instructions, try “Click Next” or “Aşağı kaydır”. Exact matches can skip the model call. A second model can suggest a control for approval. After 1.6 seconds without a usable answer, the main planner takes over. |
+| **MCP** | Enable a session in Settings. The local client can read task status and stop work. Starting a task or sharing a full screenshot requires fresh approval each time. |
 
-- **Work without a microphone.** Shift-click the four dots to type a command. Choose **Text only** in Settings to turn off speech recognition and spoken replies.
-- **See where the time went.** Settings shows screen capture, accessibility lookup, model response and execution times for the last 20 recorded steps.
-- **Adjust to your computer.** With launch learning on, OpenDive uses three successful launches to set a wait time for each recognized app. Two consecutive misses reset that estimate. Clear the saved timings with **Reset Memory**.
-- **Stop mid-sentence.** A late transcription from a cancelled recording no longer starts a task. Typing long text also leaves your clipboard alone.
+### Before you start
 
-[See desktop timings, test conditions and raw measurements](https://github.com/hasanyahsitr/opendive/tree/main/docs/benchmarks).
+Quit the previous version, choose one installer and check its checksum. Builds are unsigned. New installations start in Guide Mode. Shift-click the dots to type. Stop a task with **Ctrl + Shift + X** on Windows or **⌘ + Shift + X** on Mac.
 
-### Experimental tools
+Your selected model can receive screenshots and task context. Close private windows first. The Codex integration was tested with the official signed-out CLI and a simulated plan response. Live paid-account requests remain unverified. MCP does not transfer other chat subscriptions.
 
-**Windows Paint** · Select the pencil on a blank canvas and ask for a numbered clock. Check the drawing area before approving. OpenDive calculates the strokes locally without saving a temporary file.
+The [optional native clients](https://github.com/hasanyahsitr/opendive/tree/v0.6.0/native) are separate source builds adapted from [Freefall](https://github.com/walidboulanouar/freefall) under the [MIT license](https://github.com/hasanyahsitr/opendive/blob/v0.6.0/native/LICENSE). The installers above contain the Tauri application.
 
-**Chrome and Edge** · The [optional Shorts extension](https://github.com/hasanyahsitr/opendive/tree/main/extension) shares one visible clip’s link, title, playback time and on-screen captions. It stops after two minutes or when you switch tabs. It doesn’t capture audio or search your account.
+### Türkçe · İlk kullanım
 
-### First launch
+[Windows kurucusunu indirin](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/OpenDive_0.6.0_x64-setup.exe). ChatGPT için resmî Codex CLI ile giriş yapıp **Ayarlar → ChatGPT → Oturumu kontrol et** seçeneğini kullanın. Shift tuşuna basarak dört noktaya tıklayın ve ilk görevi yazın. **En Hızlı** modunda tek bir düğmeyle eşleşen komutlar yerel olarak işlenebilir. MCP varsayılan olarak kapalıdır.
 
-The installers are unsigned. Check the SHA-256 digest against the linked file before opening your download. New installations start in Guide Mode. To let OpenDive use the mouse and keyboard, select Autonomous Mode in the tray. Stop with **Ctrl + Shift + X** on Windows or **⌘ + Shift + X** on Mac.
-
-[Turkish guide](https://github.com/hasanyahsitr/opendive/blob/main/README.tr.md) · [Test scope](https://github.com/hasanyahsitr/opendive/blob/main/docs/test-raporu.tr.md) · [Report an issue](https://github.com/hasanyahsitr/opendive/issues)
+[Setup guide](https://github.com/hasanyahsitr/opendive/blob/v0.6.0/docs/desktop-integrations.md) · [Türkçe kurulum](https://github.com/hasanyahsitr/opendive/blob/v0.6.0/docs/desktop-integrations.tr.md) · [All changes](https://github.com/hasanyahsitr/opendive/compare/v0.5.0...v0.6.0) · [Report an issue](https://github.com/hasanyahsitr/opendive/issues)

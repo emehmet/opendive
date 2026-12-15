@@ -1,8 +1,8 @@
-# OpenDive 0.6.0-1 ile ilk deneme
+# OpenDive 0.6.0 kurulum kılavuzu
 
-Bu sürümün [test paketleri](https://github.com/hasanyahsitr/opendive/actions/runs/49657612155) GitHub Actions sayfasında. GitHub oturumu gerekebilir. Windows için `opendive-windows`, macOS için `opendive-macos-universal` arşivini seçin. Windows arşivindeki EXE veya MSI kurucularından birini kullanın. macOS paketi Tauri sürümüdür.
+[Windows EXE](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/OpenDive_0.6.0_x64-setup.exe) · [Windows MSI](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/OpenDive_0.6.0_x64_en-US.msi) · [macOS Universal](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/OpenDive_0.6.0_universal.dmg) · [SHA-256](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/SHA256SUMS.txt) · [English](desktop-integrations.md)
 
-> Test paketleri önceki OpenDive ile aynı uygulama kimliğini kullanır. Mevcut kurulumun ve ayarların etkilenmemesi için ayrı bir deneme bilgisayarı veya sanal makine kullanın. Beta paketlerinde yayıncı imzası ve Apple noter onayı yok. İlk denemede özel pencereleri kapatın ve Rehber Modu’nu seçin.
+Windows için EXE veya MSI dosyalarından birini seçin. Mac’te DMG dosyasını açın. Güncellerken önce çalışan OpenDive’ı kapatın. Paketlerde yayıncı imzası ve Apple noter onayı yok. İndirdiğiniz dosyanın SHA-256 değerini kontrol edin. İlk denemede özel pencereleri kapatın ve Rehber Modu’nu seçin.
 
 ## ChatGPT hesabıyla çalıştırma
 
