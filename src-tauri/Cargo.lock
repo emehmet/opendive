@@ -2867,6 +2867,7 @@ version = "0.6.3"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "block2",
  "enigo",
  "futures-util",
  "image",

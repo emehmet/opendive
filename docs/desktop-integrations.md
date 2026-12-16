@@ -66,7 +66,7 @@ claude mcp add --scope user opendive-hands -- /Applications/OpenDive.app/Content
 - `look` returns the title, control names and displayed text of one application's front window.
 - `do` runs up to 60 steps in one call: `press` by name, `click`, `drag`, `type_ring`, `type`, `key`, `scroll` and waits.
 
-Limits: the setting is off by default. There is no network port, only a socket in your private OpenDive folder. You approve each application once per OpenDive session, and risky steps every time. Terminals, code editors, password managers, System Settings, Claude and OpenDive itself are refused. There are no shell, file or clipboard tools. **Cmd+Shift+X** ends the running call and withdraws every approval.
+Limits: the setting is off by default. There is no network port, only a socket in your private OpenDive folder. You approve each application once per OpenDive session, and risky steps every time. Terminals, code editors, password managers, System Settings, Claude and OpenDive itself are refused. There are no shell, file or clipboard tools. Pressing **Esc twice** quickly, or **Cmd+Shift+X**, ends the running call and withdraws every approval. Double Esc works during a call and for 30 seconds after the last one; at other times Esc keeps its normal meaning.
 
 ## Connect a local MCP client
 

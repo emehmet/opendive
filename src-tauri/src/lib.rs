@@ -1017,6 +1017,7 @@ pub fn run() {
             }
             #[cfg(target_os = "macos")]
             if direct_tools {
+                direct::watch_escape(app.handle().clone());
                 if let Ok(dir) = app.path().app_config_dir() {
                     let handle = app.handle().clone();
                     tauri::async_runtime::spawn(async move {
