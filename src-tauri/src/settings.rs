@@ -8,6 +8,10 @@ use crate::capture::CaptureFormat;
 use crate::coords::MouseSpeed;
 use crate::schema::OverlayStyle;
 
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
+/// Shut down by Google on 2026-12-01.
+const RETIRED_GEMINI_MODELS: &[&str] = &["gemini-2.5-flash", "gemini-2.5-pro"];
+
 const KEYRING_SERVICE: &str = "io.opendive.desktop";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
@@ -202,7 +206,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         let mut models = HashMap::new();
-        models.insert("gemini".to_string(), "gemini-2.5-flash".to_string());
+        models.insert("gemini".to_string(), DEFAULT_GEMINI_MODEL.to_string());
         models.insert("openai".to_string(), "gpt-4.1-mini".to_string());
         models.insert("anthropic".to_string(), "claude-sonnet-4-5".to_string());
         models.insert("ollama".to_string(), "qwen2.5vl:7b".to_string());
@@ -239,7 +243,7 @@ impl AppSettings {
             .cloned()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| match self.active_provider {
-                ProviderKind::Gemini => "gemini-2.5-flash".to_string(),
+                ProviderKind::Gemini => DEFAULT_GEMINI_MODEL.to_string(),
                 ProviderKind::OpenAi => "gpt-4.1-mini".to_string(),
                 ProviderKind::Anthropic => "claude-sonnet-4-5".to_string(),
                 ProviderKind::Ollama => "qwen2.5vl:7b".to_string(),
@@ -404,6 +408,13 @@ pub fn load_settings(path: &Path, secrets: &dyn SecretStore) -> AppSettings {
 
     let mut dirty = false;
 
+    if let Some(model) = settings.models.get_mut("gemini") {
+        if RETIRED_GEMINI_MODELS.contains(&model.as_str()) {
+            *model = DEFAULT_GEMINI_MODEL.to_string();
+            dirty = true;
+        }
+    }
+
     if settings.schema_version < 2 {
         settings.schema_version = 2;
         dirty = true;
@@ -507,6 +518,22 @@ mod tests {
         assert!(s.confirm_sensitive_actions);
         assert!(save_settings(&file, &s).is_err());
         assert_eq!(fs::read_to_string(&file).unwrap(), raw);
+        fs::remove_file(file).unwrap();
+    }
+    #[test]
+    fn retired_gemini_models_are_replaced_once_and_other_choices_kept() {
+        let store = MemorySecretStore::default();
+        let file = std::env::temp_dir().join(format!("od-retired-{}.json", std::process::id()));
+        for (saved, expected) in [
+            ("gemini-2.5-flash", DEFAULT_GEMINI_MODEL),
+            ("gemini-2.5-pro", DEFAULT_GEMINI_MODEL),
+            ("gemini-4-hydrogen", "gemini-4-hydrogen"),
+        ] {
+            let raw = format!(r#"{{"schema_version":2,"models":{{"gemini":"{saved}"}}}}"#);
+            fs::write(&file, raw).unwrap();
+            assert_eq!(load_settings(&file, &store).models["gemini"], expected);
+            assert!(fs::read_to_string(&file).unwrap().contains(expected));
+        }
         fs::remove_file(file).unwrap();
     }
     #[test]

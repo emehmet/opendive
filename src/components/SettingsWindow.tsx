@@ -28,7 +28,7 @@ import type {
 const DEFAULT_SETTINGS: PublicSettings = {
   active_provider: "gemini",
   models: {
-    gemini: "gemini-2.5-flash",
+    gemini: "gemini-3.5-flash-lite",
     openai: "gpt-4.1-mini",
     anthropic: "claude-sonnet-4-5",
     ollama: "qwen2.5vl:7b",
@@ -68,7 +68,7 @@ const PROVIDER_META: Record<
 > = {
   gemini: {
     label: "Gemini",
-    presets: ["gemini-2.5-flash", "gemini-3.8-flash", "gemini-2.5-pro"],
+    presets: ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"],
     needsKey: true,
   },
   chatgpt: {

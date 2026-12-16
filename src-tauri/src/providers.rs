@@ -256,7 +256,37 @@ STRICT JSON ONLY:
     )
 }
 
+/// Newer models reject an unsupported thinking setting with a generic
+/// INVALID_ARGUMENT that does not name the field. Key errors use that status
+/// too, and repeating those is pointless.
+fn rejects_thinking(body: &str) -> bool {
+    body.contains("thinking")
+        || (body.contains("INVALID_ARGUMENT") && !body.contains("API_KEY_INVALID"))
+}
+
+/// Gemini 2.x takes a token budget. Gemini 3 and later take a level and answer
+/// HTTP 400 to `thinkingBudget: 0`, so a zero budget maps to the lowest level
+/// each model supports.
+fn gemini_thinking_config(model: &str, budget: u32) -> Value {
+    if model.starts_with("gemini-2") {
+        return json!({ "thinkingBudget": budget });
+    }
+    const MINIMAL: &[&str] = &[
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-3-flash-preview",
+    ];
+    let level = if budget == 0 && MINIMAL.contains(&model) {
+        "minimal"
+    } else {
+        "low"
+    };
+    json!({ "thinkingLevel": level })
+}
+
 pub fn build_gemini_payload(
+    model: &str,
     system_prompt: &str,
     history: &[ConversationTurn],
     screenshot_b64: &str,
@@ -293,6 +323,8 @@ pub fn build_gemini_payload(
     }));
 
     let max_tokens = match thinking_budget {
+        // Thinking tokens count against the output limit and cannot be fully disabled.
+        _ if !model.starts_with("gemini-2") => 4096,
         Some(b) if b > 0 => 2560,
         _ => 1280,
     };
@@ -306,7 +338,7 @@ pub fn build_gemini_payload(
         if let Some(obj) = gen_cfg.as_object_mut() {
             obj.insert(
                 "thinkingConfig".to_string(),
-                json!({ "thinkingBudget": budget }),
+                gemini_thinking_config(model, budget),
             );
         }
     }
@@ -489,6 +521,7 @@ impl LlmClient {
         );
 
         let payload = build_gemini_payload(
+            &model,
             system_prompt,
             history,
             screenshot_b64,
@@ -510,8 +543,9 @@ impl LlmClient {
         let mut text = resp.text().await?;
 
         // Fallback if a model variant rejects `thinkingConfig`
-        if status == 400 && (text.contains("thinkingConfig") || text.contains("thinkingBudget")) {
+        if status == 400 && rejects_thinking(&text) {
             let retry_payload = build_gemini_payload(
+                &model,
                 system_prompt,
                 history,
                 screenshot_b64,
@@ -745,7 +779,7 @@ impl LlmClient {
             let model = if settings.active_provider == ProviderKind::Gemini {
                 settings.active_model()
             } else {
-                "gemini-2.5-flash".to_string()
+                crate::settings::DEFAULT_GEMINI_MODEL.to_string()
             };
             let url = format!(
                 "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -753,11 +787,14 @@ impl LlmClient {
             let build_audio_payload = |disable_thinking: bool| {
                 let mut gen_cfg = json!({
                     "temperature": 0.0,
-                    "maxOutputTokens": 256
+                    "maxOutputTokens": if model.starts_with("gemini-2") { 256 } else { 1024 }
                 });
                 if disable_thinking {
                     if let Some(obj) = gen_cfg.as_object_mut() {
-                        obj.insert("thinkingConfig".to_string(), json!({ "thinkingBudget": 0 }));
+                        obj.insert(
+                            "thinkingConfig".to_string(),
+                            gemini_thinking_config(&model, 0),
+                        );
                     }
                 }
                 json!({
@@ -783,8 +820,7 @@ impl LlmClient {
             let mut status = resp.status().as_u16();
             let mut text = resp.text().await?;
 
-            if status == 400 && (text.contains("thinkingConfig") || text.contains("thinkingBudget"))
-            {
+            if status == 400 && rejects_thinking(&text) {
                 let retry_resp = inference_request(|| {
                     Ok(self
                         .http
@@ -1400,13 +1436,44 @@ mod tests {
 
     #[test]
     fn test_gemini_payload_sets_zero_thinking_budget_and_1280_tokens() {
-        let p = build_gemini_payload("sys", &[], "abc", "image/jpeg", "obs", Some(0));
+        let p = build_gemini_payload(
+            "gemini-2.5-flash-lite",
+            "sys",
+            &[],
+            "abc",
+            "image/jpeg",
+            "obs",
+            Some(0),
+        );
         assert_eq!(p["generationConfig"]["maxOutputTokens"], 1280);
         assert_eq!(p["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0);
         assert_eq!(
             p["generationConfig"]["responseMimeType"],
             "application/json"
         );
+    }
+
+    #[test]
+    fn newer_gemini_models_get_a_level_instead_of_a_budget() {
+        for (model, budget, level) in [
+            ("gemini-3.5-flash-lite", 0, "minimal"),
+            ("gemini-3.5-flash-lite", 512, "low"),
+            ("gemini-3.8-flash", 0, "low"),
+            ("gemini-4-hydrogen", 0, "low"),
+        ] {
+            let p = build_gemini_payload(model, "s", &[], "a", "image/jpeg", "o", Some(budget));
+            let cfg = &p["generationConfig"]["thinkingConfig"];
+            assert_eq!(cfg["thinkingLevel"], level, "{model}");
+            assert!(cfg.get("thinkingBudget").is_none(), "{model}");
+            assert_eq!(p["generationConfig"]["maxOutputTokens"], 4096);
+        }
+        // The exact body Gemini returned for thinkingBudget 0 on 3.5 Flash-Lite.
+        assert!(rejects_thinking(
+            r#"{"error":{"code":400,"message":"Request contains an invalid argument.","status":"INVALID_ARGUMENT"}}"#
+        ));
+        assert!(!rejects_thinking(
+            r#"{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}"#
+        ));
     }
 
     #[test]
@@ -1446,7 +1513,15 @@ mod tests {
             512
         );
 
-        let p = build_gemini_payload("sys", &[], "abc", "image/jpeg", "obs", Some(512));
+        let p = build_gemini_payload(
+            "gemini-2.5-flash-lite",
+            "sys",
+            &[],
+            "abc",
+            "image/jpeg",
+            "obs",
+            Some(512),
+        );
         assert_eq!(p["generationConfig"]["maxOutputTokens"], 2560);
         assert_eq!(
             p["generationConfig"]["thinkingConfig"]["thinkingBudget"],
