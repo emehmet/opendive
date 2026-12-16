@@ -121,6 +121,45 @@ pub fn format_windows_for_llm(windows: &[WindowInfo]) -> String {
     not(any(target_os = "windows", target_os = "macos", test)),
     allow(dead_code)
 )]
+const APP_ALIASES: &[(&str, &str)] = &[
+    ("calculator", "hesap makinesi"),
+    ("system settings", "sistem ayarları"),
+    ("google chrome", "chrome"),
+    ("microsoft word", "word"),
+    ("microsoft excel", "excel"),
+    ("microsoft outlook", "outlook"),
+    ("microsoft teams", "teams"),
+    ("notes", "notlar"),
+    ("mail", "e-posta"),
+];
+
+/// The only open application a task mentions. Two or more matches return
+/// nothing, because the task then does not say which one comes first.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn app_named_in<'a>(windows: &'a [WindowInfo], goal: &str) -> Option<&'a WindowInfo> {
+    let goal = normalize_match_text(goal);
+    let mentions = |name: &str| {
+        goal.match_indices(name).any(|(at, _)| {
+            let before = goal[..at].chars().next_back();
+            let after = goal[at + name.len()..].chars().next();
+            // Turkish suffixes may follow a longer name without an apostrophe.
+            !before.is_some_and(char::is_alphanumeric)
+                && (name.chars().count() >= 8 || !after.is_some_and(char::is_alphanumeric))
+        })
+    };
+    let mut found = windows.iter().filter(|w| {
+        let title = normalize_match_text(&w.title);
+        let title = title.trim();
+        !title.is_empty()
+            && (mentions(title)
+                || APP_ALIASES
+                    .iter()
+                    .any(|(app, alias)| *app == title && mentions(alias)))
+    });
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
 fn normalize_match_text(raw: &str) -> String {
     raw.replace('İ', "i").to_lowercase().replace('\u{307}', "")
 }
@@ -760,7 +799,8 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use std::process::{Command, Stdio};
+    use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
+    use std::process::Command;
     use std::sync::atomic::{AtomicIsize, Ordering};
     use std::time::{Duration, Instant};
     use tauri::WebviewWindow;
@@ -821,55 +861,42 @@ mod imp {
             .map_err(|e| format!("macOS launch_app failed: {e}"))
     }
 
+    /// Visible applications, the active one first. `hwnd` holds the process id.
+    /// Asking System Events through osascript took about 400 ms per step.
     pub fn list_visible_windows(_monitors: &[MonitorInfo]) -> Vec<WindowInfo> {
-        let mut child = match Command::new("osascript")
-            .arg("-e")
-            .arg("tell application \"System Events\" to get name of every application process whose background only is false and visible is true")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(_) => return Vec::new(),
-        };
-
-        let deadline = Instant::now() + Duration::from_millis(900);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Vec::new();
-                }
-            }
-        }
-
-        let output = match child.wait_with_output() {
-            Ok(o) if o.status.success() => o,
-            _ => return Vec::new(),
-        };
-        let raw = String::from_utf8_lossy(&output.stdout);
-        raw.split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .enumerate()
-            .map(|(i, title)| WindowInfo {
-                hwnd: (i + 1) as isize,
-                title,
-                process_id: 0,
-                monitor_index: None,
-                left: 0,
-                top: 0,
-                width: 0,
-                height: 0,
-                minimized: false,
-                is_foreground: false,
+        let own = std::process::id() as i32;
+        let active = ax::external_focused_pid();
+        let mut apps: Vec<WindowInfo> = NSWorkspace::sharedWorkspace()
+            .runningApplications()
+            .iter()
+            .filter(|app| {
+                app.activationPolicy() == NSApplicationActivationPolicy::Regular
+                    && !app.isHidden()
+                    && app.processIdentifier() > 0
+                    && app.processIdentifier() != own
             })
-            .collect()
+            .filter_map(|app| {
+                Some(WindowInfo {
+                    hwnd: app.processIdentifier() as isize,
+                    title: app.localizedName()?.to_string(),
+                    process_id: 0,
+                    monitor_index: None,
+                    left: 0,
+                    top: 0,
+                    width: 0,
+                    height: 0,
+                    minimized: false,
+                    is_foreground: false,
+                })
+            })
+            .collect();
+        apps.sort_by_key(|w| active.map(|pid| pid as isize) != Some(w.hwnd));
+        apps
+    }
+
+    fn focus_pid(pid: isize) -> bool {
+        set_last_external_hwnd(pid);
+        restore_external_foreground()
     }
 
     pub fn focus_window_by_title(
@@ -879,25 +906,23 @@ mod imp {
         let windows = list_visible_windows(monitors);
         let matched = find_matching_window_index(&windows, query).map(|i| windows[i].clone());
         let mut win = matched.ok_or_else(|| "No matching visible application".to_string())?;
-        let app_name = &win.title;
-        let status = Command::new("osascript")
-            .arg("-e")
-            .arg("on run argv")
-            .arg("-e")
-            .arg("tell application (item 1 of argv) to activate")
-            .arg("-e")
-            .arg("end run")
-            .arg("--")
-            .arg(app_name)
-            .status()
-            .map_err(|e| format!("macOS focus failed: {e}"))?;
-
-        if !status.success() {
-            return Err(format!("Uygulama odaklanamadı: \"{app_name}\""));
+        if !focus_pid(win.hwnd) {
+            return Err(format!("Uygulama odaklanamadı: \"{}\"", win.title));
         }
-
         win.is_foreground = true;
         Ok(win)
+    }
+
+    /// Brings the one open application the task names to the front, so the
+    /// first screenshot already shows it and no model turn is spent on that.
+    pub fn focus_app_named_in(goal: &str) {
+        let windows = list_visible_windows(&[]);
+        if let Some(win) = super::app_named_in(&windows, goal) {
+            if ax::external_focused_pid().map(|pid| pid as isize) != Some(win.hwnd) {
+                let ok = focus_pid(win.hwnd);
+                tracing::info!("Task names \"{}\", brought to front: {ok}", win.title);
+            }
+        }
     }
 
     pub fn manage_window(
@@ -1078,6 +1103,11 @@ pub fn launch_app_native(raw_app: &str) -> Result<String, String> {
     Ok(safe_app)
 }
 
+#[cfg(target_os = "macos")]
+pub fn focus_app_named_in(goal: &str) {
+    imp::focus_app_named_in(goal)
+}
+
 pub fn list_visible_windows(monitors: &[MonitorInfo]) -> Vec<WindowInfo> {
     imp::list_visible_windows(monitors)
 }
@@ -1152,6 +1182,37 @@ pub fn set_window_bounds_atomic(
 mod tests {
     use super::*;
 
+    #[test]
+    fn finds_the_single_open_app_a_task_names() {
+        let win = |title: &str| WindowInfo {
+            hwnd: 1,
+            title: title.into(),
+            process_id: 0,
+            monitor_index: None,
+            left: 0,
+            top: 0,
+            width: 0,
+            height: 0,
+            minimized: false,
+            is_foreground: false,
+        };
+        let open = [
+            win("Claude"),
+            win("Calculator"),
+            win("Google Chrome"),
+            win("Notes"),
+        ];
+        let name = |goal: &str| app_named_in(&open, goal).map(|w| w.title.as_str());
+        assert_eq!(
+            name("Açık olan Hesap Makinesi'nde 45 + 18 yap"),
+            Some("Calculator")
+        );
+        assert_eq!(name("hesap makinesinde topla"), Some("Calculator"));
+        assert_eq!(name("Chrome'da yeni sekme aç"), Some("Google Chrome"));
+        assert_eq!(name("Chrome'daki fiyatı Notes'a yaz"), None);
+        assert_eq!(name("chromebook fiyatı bul"), None);
+        assert_eq!(name("ekranda ne var"), None);
+    }
     #[test]
     fn test_validate_safe_open_url_allows_only_http_and_https() {
         assert_eq!(

@@ -1001,6 +1001,7 @@ impl AgentRuntime {
             return;
         }
         self.last_esc_ms.store(0, Ordering::SeqCst);
+        tracing::info!("Task {run_id} started");
         // Dynamic Escape double-press abort during active runs (within 850ms)
         let esc_runtime = Arc::clone(&self);
         let esc_app = app.clone();
@@ -1276,6 +1277,12 @@ impl AgentRuntime {
                     });
 
             let perception = tokio::task::spawn_blocking(move || {
+                #[cfg(target_os = "macos")]
+                if let Some((goal, cfg, _)) = &local_input {
+                    if cfg.mode == AgentMode::Autonomous {
+                        platform_win::focus_app_named_in(goal);
+                    }
+                }
                 let focus_pt = focused_window_center();
                 let (cap_res, pre_tree) = std::thread::scope(|s| {
                     let ui_handle = prev_bounds.map(|eb| s.spawn(move || read_active_ui_tree(&eb)));
