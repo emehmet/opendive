@@ -45,6 +45,13 @@ extern "C" {
         attribute: CFStringRef,
         value: *mut CFTypeRef,
     ) -> AXError;
+    fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+    fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
+    fn AXUIElementSetAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        value: CFTypeRef,
+    ) -> AXError;
     fn AXValueGetValue(value: CFTypeRef, value_type: u32, value_ptr: *mut c_void) -> u8;
     fn AXUIElementGetTypeID() -> usize;
     fn AXValueGetTypeID() -> usize;
@@ -72,6 +79,7 @@ extern "C" {
     fn CFGetTypeID(cf: CFTypeRef) -> usize;
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
+    static kCFBooleanTrue: CFTypeRef;
 }
 
 struct CfOwned(CFTypeRef);
@@ -214,6 +222,71 @@ fn is_interactive_role(role: &str) -> Option<&'static str> {
     }
 }
 
+fn focused_application() -> Option<CfOwned> {
+    let sys = unsafe { AXUIElementCreateSystemWide() };
+    if sys.is_null() {
+        return None;
+    }
+    copy_ax_attr(CfOwned(sys).as_ptr(), "AXFocusedApplication")
+}
+
+fn application(pid: i32) -> Option<CfOwned> {
+    let app = unsafe { AXUIElementCreateApplication(pid) };
+    (!app.is_null()).then_some(CfOwned(app))
+}
+
+fn element_pid(el: &CfOwned) -> Option<i32> {
+    let mut pid = 0;
+    let err = unsafe { AXUIElementGetPid(el.as_ptr(), &mut pid) };
+    (err == K_AX_ERROR_SUCCESS && pid > 0).then_some(pid)
+}
+
+fn is_own_process(pid: i32) -> bool {
+    u32::try_from(pid) == Ok(std::process::id())
+}
+
+pub fn is_trusted() -> bool {
+    unsafe { AXIsProcessTrusted() != 0 }
+}
+
+/// The focused application, unless that is OpenDive itself.
+pub fn external_focused_pid() -> Option<i32> {
+    if unsafe { AXIsProcessTrusted() == 0 } {
+        return None;
+    }
+    element_pid(&focused_application()?).filter(|pid| !is_own_process(*pid))
+}
+
+pub fn has_focus(pid: i32) -> bool {
+    external_focused_pid() == Some(pid)
+}
+
+pub fn request_focus(pid: i32) -> bool {
+    let (Some(app), Some(key)) = (application(pid), cf_string("AXFrontmost")) else {
+        return false;
+    };
+    unsafe {
+        AXUIElementSetAttributeValue(app.as_ptr(), key.as_ptr(), kCFBooleanTrue)
+            == K_AX_ERROR_SUCCESS
+    }
+}
+
+/// The application the task is about. While OpenDive is in front, for example
+/// after the user clicks Approve, that is the application used before it.
+/// OpenDive must never read its own windows here: WebKit terminates the process
+/// when its accessibility tree is queried off the main thread.
+fn target_application() -> Option<CfOwned> {
+    let focused = focused_application()?;
+    match element_pid(&focused) {
+        Some(pid) if !is_own_process(pid) => Some(focused),
+        Some(_) => {
+            let previous = crate::platform_win::last_external_hwnd()?;
+            application(i32::try_from(previous).ok()?)
+        }
+        None => None,
+    }
+}
+
 pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
     let started = Instant::now();
     let deadline = Duration::from_millis(LOOP_DEADLINE_MS);
@@ -232,20 +305,7 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
         };
     }
 
-    let sys_raw = unsafe { AXUIElementCreateSystemWide() };
-    if sys_raw.is_null() {
-        return UiTreeSnapshot {
-            app_id: None,
-            window_title: String::new(),
-            platform: "macos-ax".to_string(),
-            elements: Vec::new(),
-            capture_ms: started.elapsed().as_millis() as u64,
-            permission_warning: None,
-        };
-    }
-    let sys = CfOwned(sys_raw);
-
-    let focused_app = match copy_ax_attr(sys.as_ptr(), "AXFocusedApplication") {
+    let focused_app = match target_application() {
         Some(app) => app,
         None => {
             return UiTreeSnapshot {
@@ -362,13 +422,23 @@ pub fn focused_window_center() -> Option<(i32, i32)> {
     if unsafe { AXIsProcessTrusted() == 0 } {
         return None;
     }
-    let sys_raw = unsafe { AXUIElementCreateSystemWide() };
-    if sys_raw.is_null() {
-        return None;
-    }
-    let sys = CfOwned(sys_raw);
-    let app = copy_ax_attr(sys.as_ptr(), "AXFocusedApplication")?;
+    let app = target_application()?;
     let win = copy_ax_attr(app.as_ptr(), "AXFocusedWindow").unwrap_or(app);
     let (l, t, r, b) = get_ax_rect(win.as_ptr())?;
     Some((l + (r - l) / 2, t + (b - t) / 2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_process_is_never_a_target() {
+        assert!(is_own_process(std::process::id() as i32));
+        assert!(!is_own_process(1));
+        assert!(!is_own_process(-1));
+        let own = application(std::process::id() as i32).unwrap();
+        assert!(element_pid(&own).is_some_and(is_own_process));
+        assert!(external_focused_pid().is_none_or(|pid| !is_own_process(pid)));
+    }
 }

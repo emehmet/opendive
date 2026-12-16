@@ -722,6 +722,18 @@ pub struct AgentRuntime {
     status: StdMutex<AgentSnapshot>,
 }
 
+/// Typing a task or approving a step leaves OpenDive in front on macOS. Hand
+/// the keyboard back first. The latest application wins, so a window the
+/// task has just opened is not pushed behind the previous one.
+async fn return_focus_to_user_app() -> bool {
+    tokio::task::spawn_blocking(|| {
+        platform_win::capture_external_foreground();
+        platform_win::restore_external_foreground()
+    })
+    .await
+    .unwrap_or(false)
+}
+
 impl AgentRuntime {
     pub fn new(
         settings: Arc<RwLock<AppSettings>>,
@@ -1847,7 +1859,15 @@ impl AgentRuntime {
                     self.emit_error(&app, step, "Target window changed. Approval expired.");
                     break;
                 }
-                platform_win::restore_external_foreground();
+                let restored =
+                    tokio::task::spawn_blocking(platform_win::restore_external_foreground)
+                        .await
+                        .unwrap_or(false);
+                // Approved keystrokes must not land in another application.
+                if cfg!(target_os = "macos") && original_hwnd.is_some() && !restored {
+                    self.emit_error(&app, step, "Target window changed. Approval expired.");
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 if step_token.is_cancelled() {
                     continue;
@@ -2099,6 +2119,14 @@ impl AgentRuntime {
                             });
                             if seg_has_gui {
                                 step_had_gui = true;
+                                if cfg!(target_os = "macos") && !return_focus_to_user_app().await {
+                                    self.emit_error(
+                                        &app,
+                                        step,
+                                        "Target window changed. Input cancelled.",
+                                    );
+                                    break 'steps;
+                                }
                                 if cfg!(target_os = "windows")
                                     && (original_hwnd.is_none()
                                         || original_hwnd != platform_win::last_external_hwnd()

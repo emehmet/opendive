@@ -343,10 +343,10 @@ pub fn clipboard_read_sync() -> Result<String, String> {
         let output = StdCommand::new("pbpaste")
             .output()
             .map_err(|e| format!("pbpaste failed: {e}"))?;
-        return Ok(truncate_chars(
+        Ok(truncate_chars(
             &String::from_utf8_lossy(&output.stdout),
             4000,
-        ));
+        ))
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
@@ -410,9 +410,9 @@ pub fn clipboard_write_sync(text: &str) -> Result<(), String> {
             .wait()
             .map_err(|e| format!("pbcopy wait failed: {e}"))?;
         if status.success() {
-            return Ok(());
+            Ok(())
         } else {
-            return Err("pbcopy returned non-zero status".to_string());
+            Err("pbcopy returned non-zero status".to_string())
         }
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]

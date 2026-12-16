@@ -761,10 +761,15 @@ mod imp {
 #[cfg(target_os = "macos")]
 mod imp {
     use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicIsize, Ordering};
     use std::time::{Duration, Instant};
     use tauri::WebviewWindow;
 
     use super::{find_matching_window_index, MonitorInfo, WindowInfo};
+    use crate::ui_tree::macos as ax;
+
+    /// Process id of the application in use before OpenDive came to the front.
+    static LAST_EXTERNAL_PID: AtomicIsize = AtomicIsize::new(0);
 
     pub fn open_url_native(safe_url: &str) -> Result<(), String> {
         Command::new("open")
@@ -828,7 +833,7 @@ mod imp {
             Err(_) => return Vec::new(),
         };
 
-        let deadline = Instant::now() + Duration::from_millis(300);
+        let deadline = Instant::now() + Duration::from_millis(900);
         loop {
             match child.try_wait() {
                 Ok(Some(_)) => break,
@@ -883,7 +888,7 @@ mod imp {
             .arg("-e")
             .arg("end run")
             .arg("--")
-            .arg(&app_name)
+            .arg(app_name)
             .status()
             .map_err(|e| format!("macOS focus failed: {e}"))?;
 
@@ -911,13 +916,50 @@ mod imp {
     pub fn get_cursor_pos_virtual() -> Result<(i32, i32), String> {
         Err("not windows".to_string())
     }
-    pub fn set_last_external_hwnd(_hwnd: isize) {}
-    pub fn capture_external_foreground() {}
-    pub fn start_foreground_tracker() {}
-    pub fn last_external_hwnd() -> Option<isize> {
-        None
+    // Windows tracks window handles. On macOS the same slot holds a process id.
+    pub fn set_last_external_hwnd(pid: isize) {
+        if pid > 0 {
+            LAST_EXTERNAL_PID.store(pid, Ordering::SeqCst);
+        }
     }
+    pub fn capture_external_foreground() {
+        if let Some(pid) = ax::external_focused_pid() {
+            set_last_external_hwnd(pid as isize);
+        }
+    }
+    pub fn start_foreground_tracker() {
+        std::thread::spawn(|| loop {
+            capture_external_foreground();
+            std::thread::sleep(Duration::from_millis(200));
+        });
+    }
+    pub fn last_external_hwnd() -> Option<isize> {
+        let pid = LAST_EXTERNAL_PID.load(Ordering::SeqCst);
+        (pid > 0).then_some(pid)
+    }
+    /// Activation is asynchronous, so wait briefly until the application has focus.
     pub fn restore_external_foreground() -> bool {
+        // Focus cannot be read without this permission. Let the input driver
+        // report the missing permission instead of a misleading focus error.
+        if !ax::is_trusted() {
+            return true;
+        }
+        let Some(pid) = last_external_hwnd().and_then(|v| i32::try_from(v).ok()) else {
+            return false;
+        };
+        if ax::has_focus(pid) {
+            return true;
+        }
+        if !ax::request_focus(pid) {
+            return false;
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            if ax::has_focus(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
         false
     }
     pub fn external_window_center() -> Option<(i32, i32)> {

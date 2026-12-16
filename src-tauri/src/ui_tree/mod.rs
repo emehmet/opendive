@@ -5,7 +5,7 @@ use crate::coords::MonitorBounds;
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod linux;
 #[cfg(target_os = "macos")]
-mod macos;
+pub(crate) mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
