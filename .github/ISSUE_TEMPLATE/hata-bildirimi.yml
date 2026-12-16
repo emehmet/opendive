@@ -1,0 +1,46 @@
+name: Hata bildirimi
+description: Takılma, yanlış işlem veya bağlantı sorununu Türkçe bildirin.
+title: "[Hata] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Bu bildirim herkese açık. API anahtarı, oturum bilgisi, özel mesaj, kişisel dosya veya ham günlük paylaşmayın. Ekran görüntüsü zorunlu değil.
+  - type: input
+    id: environment
+    attributes:
+      label: OpenDive sürümü ve işletim sistemi
+      placeholder: Örneğin v0.6.3, Windows 11
+    validations:
+      required: true
+  - type: dropdown
+    id: stage
+    attributes:
+      label: Sorun nerede göründü?
+      options:
+        - Emin değilim
+        - Kurulum veya açılış
+        - Ses tanıma
+        - OpenDive balonu veya model yanıtı
+        - İşlem veya tıklama
+        - Web sayfası veya başka bir uygulama
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Biliyorsanız sağlayıcı, model ve mod
+      placeholder: Örneğin Gemini, Otonom, yazılı komut
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Ne istediniz, ne oldu?
+      description: Uygulamayı, kişisel bilgi içermeyen komutu, beklediğiniz sonucu ve gerçekte ne olduğunu yazın.
+    validations:
+      required: true
+  - type: textarea
+    id: timing
+    attributes:
+      label: Hata mesajı ve bekleme süresi
+      description: Varsa hata kodunu, yaklaşık süreyi ve Ayarlar bölümündeki son adımın karar yolunu yazın. Kişisel bilgileri silin.

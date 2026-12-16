@@ -19,6 +19,8 @@ pub struct ConversationTurn {
 
 #[derive(Debug, Error)]
 pub enum ProviderError {
+    #[error("Model response timed out")]
+    Deadline,
     #[error("{0}")]
     Codex(&'static str),
     #[error("API key is missing for provider {0}. Please add your local key in Settings.")]
@@ -34,8 +36,33 @@ pub enum ProviderError {
 }
 
 impl ProviderError {
+    pub fn for_stage(&self, stage: &str, tr: bool) -> String {
+        let message = match self {
+            Self::ApiError { status, .. } if matches!(*status, 502..=504) => {
+                if tr {
+                    format!("Hizmet geçici olarak yanıt vermiyor ({status}). Biraz sonra tekrar deneyin.")
+                } else {
+                    format!("Service temporarily unavailable ({status}). Try again shortly.")
+                }
+            }
+            Self::Deadline | Self::Http(_)
+                if matches!(self, Self::Deadline)
+                    || matches!(self,Self::Http(e) if e.is_timeout()) =>
+            {
+                if tr {
+                    "Yanıt gecikti. Bu istek durduruldu.".into()
+                } else {
+                    "Response timed out. This request was stopped.".into()
+                }
+            }
+            _ => self.user_safe_message(),
+        };
+        format!("{stage} · {message}")
+    }
+
     pub fn user_safe_message(&self) -> String {
         match self {
+            ProviderError::Deadline => "Model zamanında yanıt vermedi. Tekrar deneyin.".into(),
             ProviderError::Codex(msg) => msg.to_string(),
             ProviderError::MissingApiKey(p) => {
                 format!("{p} API anahtarı eksik — Sistem Tepsisi > Ayarlar'dan ekleyin.")
@@ -43,7 +70,7 @@ impl ProviderError {
             ProviderError::InvalidUrl(msg) => format!("Geçersiz sağlayıcı URL: {msg}"),
             ProviderError::Http(err) => {
                 if err.is_timeout() {
-                    "Yapay zekâ isteği zaman aşımına uğradı (30sn).".to_string()
+                    "Yapay zekâ isteği zaman aşımına uğradı.".to_string()
                 } else if err.is_connect() {
                     "Sağlayıcı sunucusuna ulaşılamadı.".to_string()
                 } else {
@@ -293,6 +320,39 @@ pub fn build_gemini_payload(
     })
 }
 
+/// Only repeat the inference request, never desktop input. A long or
+/// unparseable Retry-After is a reason to return control to the user.
+async fn inference_request(
+    build: impl Fn() -> Result<reqwest::RequestBuilder, ProviderError>,
+) -> Result<reqwest::Response, ProviderError> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let response = build()?.send().await?;
+    if !matches!(response.status().as_u16(), 502..=504) {
+        return Ok(response);
+    }
+    let wait = match response.headers().get(reqwest::header::RETRY_AFTER) {
+        Some(header) => match header
+            .to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            Some(s @ 0..=2) => Duration::from_secs(s).max(Duration::from_millis(200)),
+            _ => return Ok(response),
+        },
+        None => Duration::from_millis(300 + u64::from(rand::random::<u8>())),
+    };
+    if tokio::time::Instant::now() + wait + Duration::from_secs(1) >= deadline {
+        return Ok(response);
+    }
+    drop(response);
+    tokio::time::sleep(wait).await;
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(ProviderError::Deadline);
+    }
+    Ok(build()?.timeout(remaining).send().await?)
+}
+
 #[derive(Clone)]
 pub struct LlmClient {
     http: reqwest::Client,
@@ -437,13 +497,14 @@ impl LlmClient {
             Some(thinking_budget),
         );
 
-        let resp = self
-            .http
-            .post(&url)
-            .header("x-goog-api-key", api_key)
-            .json(&payload)
-            .send()
-            .await?;
+        let resp = inference_request(|| {
+            Ok(self
+                .http
+                .post(&url)
+                .header("x-goog-api-key", api_key)
+                .json(&payload))
+        })
+        .await?;
 
         let mut status = resp.status().as_u16();
         let mut text = resp.text().await?;
@@ -458,13 +519,14 @@ impl LlmClient {
                 user_observation,
                 None,
             );
-            let retry_resp = self
-                .http
-                .post(&url)
-                .header("x-goog-api-key", api_key)
-                .json(&retry_payload)
-                .send()
-                .await?;
+            let retry_resp = inference_request(|| {
+                Ok(self
+                    .http
+                    .post(&url)
+                    .header("x-goog-api-key", api_key)
+                    .json(&retry_payload))
+            })
+            .await?;
             status = retry_resp.status().as_u16();
             text = retry_resp.text().await?;
         }
@@ -524,11 +586,14 @@ impl LlmClient {
             "response_format": { "type": "json_object" }
         });
 
-        let mut req = self.http.post(&url).json(&body);
-        if !api_key.trim().is_empty() {
-            req = req.bearer_auth(api_key);
-        }
-        let resp = req.send().await?;
+        let request = |payload: &Value| {
+            let mut req = self.http.post(&url).json(payload);
+            if !api_key.trim().is_empty() {
+                req = req.bearer_auth(api_key);
+            }
+            Ok(req)
+        };
+        let resp = inference_request(|| request(&body)).await?;
         let mut status = resp.status().as_u16();
         let mut text = resp.text().await?;
 
@@ -536,11 +601,7 @@ impl LlmClient {
             if let Some(obj) = body.as_object_mut() {
                 obj.remove("response_format");
             }
-            let mut retry = self.http.post(&url).json(&body);
-            if !api_key.trim().is_empty() {
-                retry = retry.bearer_auth(api_key);
-            }
-            let retry_resp = retry.send().await?;
+            let retry_resp = inference_request(|| request(&body)).await?;
             status = retry_resp.status().as_u16();
             text = retry_resp.text().await?;
         }
@@ -606,14 +667,15 @@ impl LlmClient {
             "messages": messages
         });
 
-        let resp = self
-            .http
-            .post("https://api.anthropic.com/v1/messages")
-            .header("x-api-key", api_key)
-            .header("anthropic-version", "2023-06-01")
-            .json(&payload)
-            .send()
-            .await?;
+        let resp = inference_request(|| {
+            Ok(self
+                .http
+                .post("https://api.anthropic.com/v1/messages")
+                .header("x-api-key", api_key)
+                .header("anthropic-version", "2023-06-01")
+                .json(&payload))
+        })
+        .await?;
 
         let status = resp.status().as_u16();
         let text = resp.text().await?;
@@ -710,25 +772,27 @@ impl LlmClient {
                 })
             };
 
-            let resp = self
-                .http
-                .post(&url)
-                .header("x-goog-api-key", &api_key)
-                .json(&build_audio_payload(true))
-                .send()
-                .await?;
+            let resp = inference_request(|| {
+                Ok(self
+                    .http
+                    .post(&url)
+                    .header("x-goog-api-key", &api_key)
+                    .json(&build_audio_payload(true)))
+            })
+            .await?;
             let mut status = resp.status().as_u16();
             let mut text = resp.text().await?;
 
             if status == 400 && (text.contains("thinkingConfig") || text.contains("thinkingBudget"))
             {
-                let retry_resp = self
-                    .http
-                    .post(&url)
-                    .header("x-goog-api-key", &api_key)
-                    .json(&build_audio_payload(false))
-                    .send()
-                    .await?;
+                let retry_resp = inference_request(|| {
+                    Ok(self
+                        .http
+                        .post(&url)
+                        .header("x-goog-api-key", &api_key)
+                        .json(&build_audio_payload(false)))
+                })
+                .await?;
                 status = retry_resp.status().as_u16();
                 text = retry_resp.text().await?;
             }
@@ -753,21 +817,21 @@ impl LlmClient {
         } else {
             "webm"
         };
-        let part = multipart::Part::bytes(bytes)
-            .file_name(format!("voice.{ext}"))
-            .mime_str(mime_type)
-            .map_err(|e| ProviderError::InvalidPayload(e.to_string()))?;
-        let form = multipart::Form::new()
-            .text("model", "whisper-1")
-            .part("file", part);
-
-        let resp = self
-            .http
-            .post(format!("{base}/audio/transcriptions"))
-            .bearer_auth(api_key)
-            .multipart(form)
-            .send()
-            .await?;
+        let resp = inference_request(|| {
+            let part = multipart::Part::bytes(bytes.clone())
+                .file_name(format!("voice.{ext}"))
+                .mime_str(mime_type)
+                .map_err(|e| ProviderError::InvalidPayload(e.to_string()))?;
+            let form = multipart::Form::new()
+                .text("model", "whisper-1")
+                .part("file", part);
+            Ok(self
+                .http
+                .post(format!("{base}/audio/transcriptions"))
+                .bearer_auth(&api_key)
+                .multipart(form))
+        })
+        .await?;
         let status = resp.status().as_u16();
         let text = resp.text().await?;
         if status >= 400 {

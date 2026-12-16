@@ -277,9 +277,19 @@ impl Launches {
         }
         self.save_sample(target.key.clone(), ms);
     }
-    pub fn response_budget(&self, action: crate::feedback::Interaction) -> u64 {
+    fn response_key(action: crate::feedback::Interaction, scope: Option<&str>) -> String {
+        match scope {
+            Some(scope) => format!("{}@{}", action.key(), scope),
+            None => action.key().into(),
+        }
+    }
+    pub fn response_budget(
+        &self,
+        action: crate::feedback::Interaction,
+        scope: Option<&str>,
+    ) -> u64 {
         self.samples
-            .get(action.key())
+            .get(&Self::response_key(action, scope))
             .map(Sample::response_budget)
             .unwrap_or(240)
     }
@@ -287,13 +297,28 @@ impl Launches {
         &mut self,
         action: crate::feedback::Interaction,
         effect: crate::feedback::Effect,
+        scope: Option<&str>,
     ) {
         use crate::feedback::Effect;
+        let key = Self::response_key(action, scope);
         match effect {
-            Effect::Changed(ms) => self.save_sample(action.key().into(), Some(ms)),
-            Effect::Quiet if self.samples.contains_key(action.key()) => {
-                self.save_sample(action.key().into(), None)
+            Effect::Changed(ms) => {
+                if !self.samples.contains_key(&key)
+                    && self.samples.keys().filter(|k| k.starts_with("ui:")).count() >= 256
+                {
+                    if let Some(least) = self
+                        .samples
+                        .iter()
+                        .filter(|(k, _)| k.starts_with("ui:"))
+                        .min_by_key(|(_, v)| v.successes)
+                        .map(|(k, _)| k.clone())
+                    {
+                        self.samples.remove(&least);
+                    }
+                }
+                self.save_sample(key, Some(ms))
             }
+            Effect::Quiet if self.samples.contains_key(&key) => self.save_sample(key, None),
             _ => {}
         }
     }
@@ -509,13 +534,14 @@ mod tests {
         let file = d.path().join("times.json");
         let mut l = Launches::new(file.clone());
         for _ in 0..3 {
-            l.observe_response(Click, Effect::Changed(31));
+            l.observe_response(Click, Effect::Changed(31), Some("a"));
         }
         let mut l = Launches::new(file.clone());
-        assert_eq!(l.response_budget(Click), 105);
-        assert_eq!(l.response_budget(Type), 240);
-        l.observe_response(Click, Effect::Quiet);
-        assert_eq!(l.response_budget(Click), 240);
+        assert_eq!(l.response_budget(Click, Some("a")), 105);
+        assert_eq!(l.response_budget(Type, None), 240);
+        assert_eq!(l.response_budget(Click, Some("b")), 240);
+        l.observe_response(Click, Effect::Quiet, Some("a"));
+        assert_eq!(l.response_budget(Click, Some("a")), 240);
         l.reset().unwrap();
         assert!(!file.exists());
         assert!(l.summary().is_empty());

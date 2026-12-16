@@ -8,11 +8,7 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::{
-    collections::{hash_map::RandomState, VecDeque},
-    hash::BuildHasher,
-    time::Duration,
-};
+use std::{collections::VecDeque, time::Duration};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +51,9 @@ fn target(goal: &str) -> Option<&str> {
         return None;
     }
     Some(raw)
+}
+pub fn simple_click(goal: &str) -> bool {
+    target(&normalize(goal.trim_end_matches(['.', '!']))).is_some()
 }
 fn eligible(el: &UiElementSummary) -> bool {
     el.enabled
@@ -123,19 +122,97 @@ fn ranked(raw: &str, options: &[&UiElementSummary], mode: AgentMode) -> Option<S
         .find(|el| el.id == choice.id && eligible(el))?;
     Some(click(el, mode, true))
 }
-/// Per-session hints for previously approved ambiguous button choices.
-/// Store only keyed digests. A hit still requires review and live revalidation.
-#[derive(Default)]
-pub struct Choices {
-    hash: RandomState,
-    rows: VecDeque<(u64, u64)>,
+/// Session suggestions become durable only after the same control was
+/// approved on reuse and the display reacted. Never save input or coordinates.
+type Fingerprint = [u8; 16];
+#[derive(serde::Serialize, Deserialize)]
+struct Hint {
+    key: Fingerprint,
+    label: Fingerprint,
+    app: Fingerprint,
+    #[serde(skip)]
+    pending: bool,
 }
+#[derive(serde::Serialize, Deserialize)]
+pub struct Choices {
+    salt: [u8; 32],
+    rows: VecDeque<Hint>,
+    #[serde(skip)]
+    path: Option<std::path::PathBuf>,
+}
+
+impl Default for Choices {
+    fn default() -> Self {
+        Self {
+            salt: rand::random(),
+            rows: VecDeque::new(),
+            path: None,
+        }
+    }
+}
+
 impl Choices {
-    fn key(&self, goal: &str, ui: &UiTreeSnapshot) -> Option<u64> {
+    pub fn load(path: std::path::PathBuf) -> Self {
+        let mut state: Self = std::fs::read(&path)
+            .ok()
+            .filter(|b| b.len() <= 128 * 1024)
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        state.rows.truncate(128);
+        state.path = Some(path);
+        state
+    }
+    fn save(&self) {
+        let Some(path) = self.path.as_ref() else {
+            return;
+        };
+        let rows: Vec<_> = self.rows.iter().filter(|r| !r.pending).collect();
+        let data =
+            serde_json::to_vec(&json!({"salt":self.salt,"rows":rows})).expect("fixed-size keys");
+        if crate::settings::write_private(path, &data).is_err() {
+            tracing::warn!("Could not save local suggestions");
+        }
+    }
+    pub fn reset(&mut self) -> Result<(), String> {
+        self.salt = rand::random();
+        self.rows.clear();
+        if let Some(path) = &self.path {
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    pub fn clear_pending(&mut self) {
+        self.rows.retain(|h| !h.pending);
+    }
+    pub fn counts(&self) -> (usize, usize) {
+        (
+            self.rows.iter().filter(|h| !h.pending).count(),
+            self.rows.iter().filter(|h| h.pending).count(),
+        )
+    }
+    fn digest(&self, parts: &[&str]) -> Fingerprint {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(self.salt);
+        for p in parts {
+            h.update((p.len() as u64).to_le_bytes());
+            h.update(p.as_bytes());
+        }
+        let mut out = [0; 16];
+        out.copy_from_slice(&h.finalize()[..16]);
+        out
+    }
+    fn key(&self, goal: &str, ui: &UiTreeSnapshot) -> Option<Fingerprint> {
         let normalized = normalize(goal.trim_end_matches(['.', '!']));
         let requested = target(&normalized)?;
         if ui.window_title.trim().is_empty()
             || ui.permission_warning.is_some()
+            || ui.window_title.contains("[REDACTED]")
+            || ui.window_title.ends_with('…')
+            || crate::photo::request(goal).is_some()
             || ui
                 .elements
                 .iter()
@@ -143,42 +220,142 @@ impl Choices {
         {
             return None;
         }
-        Some(
-            self.hash
-                .hash_one((&ui.platform, &ui.window_title, requested)),
-        )
+        Some(self.digest(&[
+            "task",
+            &ui.platform,
+            ui.app_id.as_deref().unwrap_or(""),
+            &ui.window_title,
+            requested,
+        ]))
     }
-    fn label(&self, e: &UiElementSummary) -> u64 {
-        self.hash.hash_one((&e.name, &e.role))
+    fn label(&self, e: &UiElementSummary) -> Fingerprint {
+        self.digest(&["control", &e.name, &e.role])
+    }
+    pub fn scope(&self, ui: &UiTreeSnapshot) -> Option<String> {
+        let id = ui.app_id.as_deref().filter(|s| !s.is_empty())?;
+        if self.path.as_ref().is_some_and(|path| !path.exists()) {
+            self.save();
+        }
+        let hash = self.digest(&["app", &ui.platform, id]);
+        Some(hash[..8].iter().map(|byte| format!("{byte:02x}")).collect())
     }
     pub fn forget(&mut self, goal: &str, ui: &UiTreeSnapshot) {
         if let Some(k) = self.key(goal, ui) {
-            self.rows.retain(|(key, _)| *key != k);
+            let persisted = self.rows.iter().any(|r| r.key == k && !r.pending);
+            self.rows.retain(|r| r.key != k);
+            if persisted {
+                self.save();
+            }
         }
     }
-    pub fn remember(&mut self, goal: &str, ui: &UiTreeSnapshot, id: usize) {
+    pub fn remember(&mut self, goal: &str, ui: &UiTreeSnapshot, id: usize, reviewed: bool) {
         let Some(key) = self.key(goal, ui) else {
             return;
         };
         let Some(e) = ui.elements.iter().find(|e| e.id == id && eligible(e)) else {
             return;
         };
-        self.forget(goal, ui);
-        if self.rows.len() >= 64 {
-            self.rows.pop_front();
+        if ui
+            .elements
+            .iter()
+            .filter(|other| other.name == e.name && other.role == e.role)
+            .count()
+            != 1
+        {
+            return;
         }
-        self.rows.push_back((key, self.label(e)));
+        let label = self.label(e);
+        let app = self.digest(&["app", &ui.platform, ui.app_id.as_deref().unwrap_or("")]);
+        let old = self
+            .rows
+            .iter()
+            .position(|r| r.key == key)
+            .and_then(|i| self.rows.remove(i));
+        let confirmed = old
+            .as_ref()
+            .is_some_and(|h| h.label == label && h.app == app)
+            && reviewed
+            && ui.app_id.as_ref().is_some_and(|s| !s.is_empty());
+        let mut changed = confirmed || old.is_some_and(|h| !h.pending);
+        if self.rows.len() >= 128 {
+            let index = self.rows.iter().position(|h| h.pending).unwrap_or(0);
+            changed |= self.rows.remove(index).is_some_and(|h| !h.pending);
+        }
+        self.rows.push_back(Hint {
+            key,
+            label,
+            app,
+            pending: !confirmed,
+        });
+        if changed {
+            self.save();
+        }
     }
     pub fn recall(&self, goal: &str, ui: &UiTreeSnapshot) -> Option<(&'static str, String)> {
         let key = self.key(goal, ui)?;
-        let (_, label) = self.rows.iter().find(|(k, _)| *k == key)?;
-        let mut matches = ui.elements.iter().filter(|e| self.label(e) == *label);
-        let e = matches.next()?;
-        if matches.next().is_some() || !eligible(e) {
+        let hint = self.rows.iter().find(|r| r.key == key)?;
+        let mut matches = ui.elements.iter().filter(|e| self.label(e) == hint.label);
+        let el = matches.next()?;
+        if matches.next().is_some() || !eligible(el) {
             return None;
         }
-        Some(("learned", click(e, AgentMode::Autonomous, true)))
+        Some(("learned", click(el, AgentMode::Autonomous, true)))
     }
+}
+
+pub fn local_plan(
+    settings: &AppSettings,
+    goal: &str,
+    ui: &UiTreeSnapshot,
+) -> Option<(&'static str, String)> {
+    if !settings.custom_instructions.trim().is_empty()
+        || (settings.mode == AgentMode::Guide && settings.model_speed != ModelSpeed::Fastest)
+    {
+        return None;
+    }
+    if let Some(req) = crate::photo::request(goal) {
+        use crate::photo::Selection;
+        return match req.select(ui) {
+            Selection::One(id) => ui.elements.iter().find(|e| e.id == id).map(|el| {
+                let mut el = el.clone();
+                el.name = if settings.language == "tr" {
+                    "Fotoğraf"
+                } else {
+                    "Photo"
+                }
+                .into();
+                ("photo", click(&el, settings.mode, false))
+            }),
+            Selection::Ambiguous => {
+                let question = if settings.language == "tr" {
+                    "Birden fazla fotoğraf var. Hangisi? Örneğin “İkinci fotoğrafa tıkla” diyebilirsin."
+                } else {
+                    "Which photo? Try “Click the second photo”."
+                };
+                Some((
+                    "clarify",
+                    json!({"done":true,"overlay_text":question}).to_string(),
+                ))
+            }
+            Selection::PageUnavailable => {
+                let message = if settings.language == "tr" {
+                    "Sayfa başlığında 503 hatası görünüyor. Tıklamadım. Sayfa açıldığında tekrar deneyin."
+                } else {
+                    "The page title shows a 503 error. No click was sent. Try again when the page is available."
+                };
+                Some((
+                    "page-error",
+                    json!({"done":true,"overlay_text":message}).to_string(),
+                ))
+            }
+            Selection::Unavailable => None,
+        };
+    }
+    let goal = normalize(goal.trim_end_matches(['.', '!']));
+    if let Some(plan) = local(&goal, settings.mode, &ui.elements) {
+        return Some(("local", plan));
+    }
+    None
 }
 
 pub async fn decide(
@@ -189,15 +366,13 @@ pub async fn decide(
     client: &LlmClient,
     secrets: &dyn SecretStore,
 ) -> Option<(&'static str, String)> {
-    if !settings.custom_instructions.trim().is_empty()
-        || (settings.mode == AgentMode::Guide && settings.model_speed != ModelSpeed::Fastest)
-    {
+    if let Some(plan) = local_plan(settings, goal, ui) {
+        return Some(plan);
+    }
+    if !settings.custom_instructions.trim().is_empty() || crate::photo::request(goal).is_some() {
         return None;
     }
     let goal = normalize(goal.trim_end_matches(['.', '!']));
-    if let Some(plan) = local(&goal, settings.mode, &ui.elements) {
-        return Some(("local", plan));
-    }
     if settings.model_speed != ModelSpeed::Fastest {
         return None;
     }
@@ -235,7 +410,8 @@ pub async fn decide(
     Some(("decider", ranked(&raw, &options, settings.mode)?))
 }
 pub fn unchanged(old: &UiTreeSnapshot, new: &UiTreeSnapshot, id: usize) -> bool {
-    old.window_title == new.window_title
+    old.app_id == new.app_id
+        && old.window_title == new.window_title
         && old
             .elements
             .iter()
@@ -296,6 +472,7 @@ mod tests {
     #[test]
     fn recalled_control_is_unique_relocated_and_always_reviewed() {
         let mut ui = UiTreeSnapshot {
+            app_id: None,
             window_title: "Example".into(),
             platform: "Test".into(),
             elements: vec![element()],
@@ -303,7 +480,7 @@ mod tests {
             permission_warning: None,
         };
         let mut hints = Choices::default();
-        hints.remember("Click remove", &ui, 7);
+        hints.remember("Click remove", &ui, 7, true);
         ui.elements[0].id = 42;
         ui.elements[0].x += 15;
         let (_, text) = hints.recall("click remove", &ui).unwrap();
@@ -324,6 +501,46 @@ mod tests {
         ui.elements[0].enabled = true;
         hints.forget("click remove", &ui);
         assert!(hints.recall("click remove", &ui).is_none());
+    }
+    #[test]
+    fn persistent_choices_need_review_and_never_cross_app_boundaries() {
+        let mut ui = UiTreeSnapshot {
+            app_id: Some("c:/private/example.exe".into()),
+            window_title: "Secret document".into(),
+            platform: "demo".into(),
+            capture_ms: 0,
+            permission_warning: None,
+            elements: vec![element()],
+        };
+        ui.elements[0].name = "More options".into();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("choices.json");
+        let load = || Choices::load(path.clone());
+        let mut memory = load();
+        memory.remember("Click more", &ui, 7, false);
+        assert!(!path.exists());
+        assert!(memory.recall("Click more", &ui).is_some());
+        memory.remember("Click more", &ui, 7, true);
+        assert_eq!(memory.counts(), (1, 0));
+        let raw = std::fs::read_to_string(&path).unwrap();
+        for secret in [
+            "Secret document",
+            "example.exe",
+            "More options",
+            "Click more",
+            "Button",
+        ] {
+            assert!(!raw.contains(secret));
+        }
+        let mut restored = load();
+        assert!(restored.recall("Click more", &ui).is_some());
+        ui.app_id = Some("different.exe".into());
+        assert!(restored.recall("Click more", &ui).is_none());
+        ui.app_id = Some("c:/private/example.exe".into());
+        restored.forget("Click more", &ui);
+        assert!(load().recall("Click more", &ui).is_none());
+        restored.reset().unwrap();
+        assert!(!path.exists());
     }
     #[test]
     fn restricted_choice_cannot_return_actions() {
@@ -400,6 +617,7 @@ mod integration {
         );
         let handle = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
         let ui = UiTreeSnapshot {
+            app_id: None,
             window_title: "Test".into(),
             platform: "test".into(),
             capture_ms: 0,

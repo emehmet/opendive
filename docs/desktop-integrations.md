@@ -1,6 +1,6 @@
-# Set up OpenDive 0.6.2
+# Set up OpenDive 0.6.3
 
-[Windows EXE](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.2/OpenDive_0.6.2_x64-setup.exe) · [Windows MSI](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.2/OpenDive_0.6.2_x64_en-US.msi) · [macOS Universal](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.2/OpenDive_0.6.2_universal.dmg) · [SHA-256](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.2/SHA256SUMS.txt) · [Türkçe](desktop-integrations.tr.md)
+[Windows EXE](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.3/OpenDive_0.6.3_x64-setup.exe) · [Windows MSI](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.3/OpenDive_0.6.3_x64_en-US.msi) · [macOS Universal](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.3/OpenDive_0.6.3_universal.dmg) · [SHA-256](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.3/SHA256SUMS.txt) · [Türkçe](desktop-integrations.tr.md)
 
 Quit OpenDive before upgrading. Choose either installer on Windows or open the DMG on macOS. These builds are unsigned and have no Apple notarization. Check your download against the SHA-256 manifest. Keep private information off screen and start in Guide Mode.
 
@@ -36,18 +36,24 @@ In Autonomous Mode with custom instructions blank, exact clicks and simple scrol
 |---|---|---|
 | `local` | “Click Next” with one enabled matching button | The model call is skipped. Guide Mode marks the target. Autonomous Mode can also scroll locally. |
 | `decider` | “Click Next” when the button says “Next page” | An optional second model from the same provider selects a control. An autonomous click requires approval and a fresh target check. |
-| `learned` | A previously approved suggestion uniquely matches a button in this session and window | Re-locate it, ask for fresh approval and check again before clicking. |
+| `photo` | “Click the second photo” | Orders accessible photos and rechecks the selected target. |
+| `clarify` / `page-error` | Multiple candidates or a recognizable 503 page title | Responds without clicking. |
+| `learned` | The same app, window title and request yield a unique match for a previous choice | Relocates the control and asks for approval. |
 | `planner` | “Explain this page” | The main model handles the request. Invalid choices and timeouts also return here. |
 
 Leave the quick model field empty to use local matching alone before the main planner. A configured second model may receive the screen and add up to 1.6 seconds before fallback.
 
 ## What OpenDive learns
 
-- **On device** it keeps timings and counts for known launches and five interaction types. After three visible responses the wait limit adapts for that interaction type. Two consecutive misses reset the estimate.
-- **In memory** it can remember up to 64 approved ambiguous quick-model choices that produced a visible response. Session keys are derived from the window title, request and control details. OpenDive looks up the control again and asks for fresh approval on each use.
-- **Settings** lets you disable learning or clear both kinds of records with **Reset Memory**. The learning file contains no screenshots, typed text or command history. Your provider’s policies apply to tasks and screen data sent to the planner.
+- **Response times** adapt separately for clicks, typing, scrolling, keys and drags when the app is identified. Three visible reactions activate the estimate. Two consecutive misses reset it.
+- **Control suggestions** work with learning enabled in Autonomous Mode and blank custom instructions. A single eligible model-selected button followed by a visible change can create a temporary suggestion. OpenDive looks for a unique control in the same app, window title and request. Approve a repeat suggestion and a second visible response can promote it to a saved match for an identified app. Each suggestion needs fresh approval.
+- **Local storage** holds up to 128 control matches using salted hashes. Learning files exclude screenshots, coordinates and plain command text. Turn learning off in Settings or choose **Reset Memory** to delete the records.
 
-A visible change is a signal. Animations can trigger it. For multi-step tasks the planner also inspects the next screen. The model weights stay unchanged.
+Animations can trigger a visual change. The model weights stay unchanged. If accessibility information is insufficient the vision model may receive the task and screen under your provider’s data policy.
+
+## Reporting a delay or a 503
+
+Note the stage, elapsed time and error code in the orb. A page, vision service and transcription service can fail independently. [Report a bug](https://github.com/hasanyahsitr/opendive/issues/new?template=bug_report.md) without keys, private data or sensitive screenshots.
 
 ## Connect a local MCP client
 

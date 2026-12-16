@@ -21,37 +21,45 @@ pub struct WindowInfo {
     pub is_foreground: bool,
 }
 
-/// UI Automation sometimes times out or reports the title of the floating bar.
-/// Resolve the HWND to its current process instead of trusting display text.
+#[cfg(target_os = "windows")]
+pub(crate) fn process_image(pid: u32) -> Option<String> {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+    };
+    if pid == 0 {
+        return None;
+    }
+    let mut path = [0u16; 1024];
+    let mut len = path.len() as u32;
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
+        CloseHandle(process);
+        if ok == 0 {
+            return None;
+        }
+    }
+    Some(String::from_utf16_lossy(&path[..len as usize]).to_lowercase())
+}
+
+/// Resolve the live Paint window instead of trusting display text.
 pub fn is_paint_window(window: &WindowInfo) -> bool {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::{
-            Foundation::{CloseHandle, HWND},
-            System::Threading::{
-                OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
-            },
-            UI::WindowsAndMessaging::GetWindowThreadProcessId,
+            Foundation::HWND, UI::WindowsAndMessaging::GetWindowThreadProcessId,
         };
         let mut pid = 0;
-        let mut path = [0u16; 1024];
-        let mut len = path.len() as u32;
         unsafe {
             GetWindowThreadProcessId(window.hwnd as HWND, &mut pid);
-            if pid == 0 || pid != window.process_id {
-                return false;
-            }
-            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if process.is_null() {
-                return false;
-            }
-            let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
-            CloseHandle(process);
-            if ok == 0 {
-                return false;
-            }
         }
-        is_paint_image(&String::from_utf16_lossy(&path[..len as usize]))
+        pid == window.process_id && process_image(pid).is_some_and(|path| is_paint_image(&path))
     }
     #[cfg(not(target_os = "windows"))]
     {

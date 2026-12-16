@@ -3,6 +3,7 @@ use crate::ui_tree::UiTreeSnapshot;
 
 pub fn read_ui_tree(_bounds: &MonitorBounds) -> UiTreeSnapshot {
     UiTreeSnapshot {
+        app_id: None,
         window_title: String::new(),
         platform: "linux".to_string(),
         elements: Vec::new(),

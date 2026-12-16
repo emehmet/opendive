@@ -1,6 +1,6 @@
-# OpenDive 0.6.2 kurulum kılavuzu
+# OpenDive 0.6.3 kurulum kılavuzu
 
-[Windows EXE](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.2/OpenDive_0.6.2_x64-setup.exe) · [Windows MSI](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.2/OpenDive_0.6.2_x64_en-US.msi) · [macOS Universal](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.2/OpenDive_0.6.2_universal.dmg) · [SHA-256](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.2/SHA256SUMS.txt) · [English](desktop-integrations.md)
+[Windows EXE](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.3/OpenDive_0.6.3_x64-setup.exe) · [Windows MSI](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.3/OpenDive_0.6.3_x64_en-US.msi) · [macOS Universal](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.3/OpenDive_0.6.3_universal.dmg) · [SHA-256](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.3/SHA256SUMS.txt) · [English](desktop-integrations.md)
 
 Windows için EXE veya MSI dosyalarından birini seçin. Mac’te DMG dosyasını açın. Güncellerken önce çalışan OpenDive’ı kapatın. Paketlerde yayıncı imzası ve Apple noter onayı yok. İndirdiğiniz dosyanın SHA-256 değerini kontrol edin. İlk denemede özel pencereleri kapatın ve Rehber Modu’nu seçin.
 
@@ -40,18 +40,24 @@ Kişisel talimatlar boşken otonom moddaki tam düğme eşleşmeleri ve basit ka
 |---|---|---|
 | `local` | Otonom modda “aşağı kaydır” veya arayüz ağacında tek bir etkin “İleri” düğmesi varken “İleri tıkla” | Bu karar için model çağrısını atlar. Rehber modunda tıklama hedefini işaretler. |
 | `decider` | Kısa bir tıklama talebinde tam eşleşme yoksa ve ikinci bir model seçilmişse | Aynı sağlayıcının hızlı modeli en fazla 48 görünür seçenekten bir kimlik seçebilir. Otonom tıklama öncesi onay gerekir. |
-| `learned` | Aynı oturum ve pencerede onayladığınız seçenek benzersiz bir düğmeyle eşleşirse | Hedef yeniden bulunur ve tekrar onay istenir. |
+| `photo` | “İkinci fotoğrafa tıkla” | Erişilebilir görseller arasından sırayla seçer ve hedefi tekrar kontrol eder. |
+| `clarify` / `page-error` | Birden fazla aday veya başlıkta belirgin bir 503 hatası | Tıklamadan bilgi verir. |
+| `learned` | Aynı uygulama, pencere başlığı ve komutta daha önce kullanılan düğme tek bir hedefle eşleşirse | Hedefi yeniden bulur ve onay ister. |
 | `planner` | Çok adımlı iş, uygun hedef bulunamaması, geçersiz seçim veya zaman aşımı | Ana model görevi mevcut kurallarla planlar. |
 
 **Hızlı karar modeli** alanını boş bırakmak yerel kuralları korur. Ayrı bir model seçerseniz ekran bilgileri bu modele de gönderilebilir. İkinci modelin bekleme sınırı 1,6 saniyedir. Bu süre aşılırsa ana modele dönülür ve toplam süre uzayabilir. Tıklama öncesi kontrolün yeri, adı, rolü veya pencere başlığı değişmişse işlem durur. Yerel kararın atladığı kısım model çağrısıdır. Ekran okuma ve giriş süreleri devam eder.
 
 ## OpenDive neyi öğreniyor?
 
-- **Cihazda** uygulama açılışları ve beş işlem türü için süreler ve sayaçlar tutulur. Üç görsel tepkiden sonra o işlem türünün bekleme sınırı süreye göre ayarlanır. İki ardışık sonuçsuz denemede ölçüm sıfırlanır.
-- **Oturumda** hızlı modelin önerdiği ve onayladığınız belirsiz düğme seçimlerinden sonra ekran değişirse en fazla 64 eşleşme hatırlanır. Geçici anahtarlar pencere başlığı, istek ve denetim bilgilerinden türetilir. Aynı komut tekrarlandığında eski koordinatlar kullanılmaz. Yeni onay gerekir.
-- **Ayarlar** üzerinden öğrenmeyi kapatabilir veya **Belleği Sıfırla** ile iki tür kaydı da silebilirsiniz. Öğrenme dosyasına ekran görüntüsü, yazdığınız metin veya komut geçmişi kaydedilmez. Seçtiğiniz modele gönderilen görevler ve ekran görüntüleri için sağlayıcının kuralları geçerlidir.
+- **Bekleme süreleri** uygulama tanınırsa tıklama, yazma, kaydırma, tuş ve sürükleme için ayrı hesaplanır. Üç görünür tepkiden sonra süre uyarlanır. Art arda iki tepkisiz işlem ölçümü sıfırlar.
+- **Düğme tercihleri** için öğrenmeyi açın, kişisel talimatları boş bırakın ve otonom modu kullanın. Modelin tek bir düğmeye yönlendirdiği uygun isteklerde ekran değişirse geçici bir öneri oluşabilir. Aynı uygulama, pencere başlığı ve komutta benzersiz eşleşme yeniden bulunur. Öneriyi onayladığınızda ekran tekrar değişirse tanınan uygulamadaki eşleşme sonraki oturumlar için kaydedilebilir. Her öneri için yeniden onay gerekir.
+- **Yerel kayıtlar** en fazla 128 düğme eşleşmesi içerir. Eşleştirme için tuzlanmış özet değerler kullanılır. Öğrenme dosyalarında ekran görüntüsü, koordinat veya açık komut metni tutulmaz. Ayarlar’dan öğrenmeyi kapatın veya **Belleği Sıfırla** ile kayıtları silin.
 
-Ekrandaki değişiklik bir ipucudur. Hareketli sayfalar bu kontrolü yanıltabilir. Çok adımlı görevlerde ana model yeni görüntüyü inceleyerek devam eder. Model ağırlıkları değişmez.
+Ekrandaki değişiklik bir ipucudur. Animasyonlar bu kontrolü yanıltabilir. Model ağırlıkları değişmez. Erişilebilirlik verileri yetersizse görsel model ekranı ve görevi alabilir. Sağlayıcının veri kuralları geçerlidir.
+
+## Takılma veya 503 bildirimi
+
+Balonda görünen aşamayı, süreyi ve hata kodunu not edin. Web sayfasının kendi 503 hatası ile görsel modelin veya ses tanımanın hatası farklı kaynaklardan gelebilir. [Kısa bildirim formunu açın](https://github.com/hasanyahsitr/opendive/issues/new?template=hata-bildirimi.yml). Anahtar, kişisel bilgi veya özel ekran görüntüsü paylaşmayın.
 
 ## Yerel MCP bağlantısı
 

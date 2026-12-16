@@ -24,6 +24,9 @@ pub struct UiElementSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UiTreeSnapshot {
+    /// Local-only application scope. Do not include process paths in prompts.
+    #[serde(skip)]
+    pub app_id: Option<String>,
     pub window_title: String,
     pub platform: String,
     pub elements: Vec<UiElementSummary>,
@@ -196,6 +199,7 @@ mod tests {
             .collect();
 
         let snap = UiTreeSnapshot {
+            app_id: None,
             window_title: "Browser".to_string(),
             platform: "windows-uia".to_string(),
             elements,
@@ -214,6 +218,7 @@ mod tests {
     #[test]
     fn test_format_for_llm_empty_snapshot() {
         let snap = UiTreeSnapshot {
+            app_id: None,
             window_title: "".to_string(),
             platform: "macos-ax".to_string(),
             elements: vec![],

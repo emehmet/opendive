@@ -56,6 +56,7 @@ impl Effect {
 
 // A sparse comparison of the raw frame avoids encoding more JPEGs or drawing
 // accessibility badges during the wait. Never serialize these pixels.
+#[derive(Clone)]
 pub struct Probe {
     bounds: MonitorBounds,
     pixels: Vec<[u8; 3]>,
@@ -86,6 +87,34 @@ impl Probe {
                 == 8,
         )
     }
+    /// Recheck a small unannotated patch before executing a delayed pixel
+    /// click. Ignore animation elsewhere on the page.
+    fn target_matches(&self, img: &RgbaImage, b: MonitorBounds, x: u16, y: u16) -> bool {
+        if b != self.bounds || (b.width, b.height) != img.dimensions() {
+            return false;
+        }
+        let (sx, sy) = crate::coords::normalized_to_screen(x, y, &b);
+        let (cx, cy) = ((sx - b.origin_x) as u32 / 6, (sy - b.origin_y) as u32 / 6);
+        let (cols, rows) = (b.width.div_ceil(6), b.height.div_ceil(6));
+        let mut changed = 0;
+        let mut total = 0;
+        for r in cy.saturating_sub(6)..(cy + 7).min(rows) {
+            for c in cx.saturating_sub(6)..(cx + 7).min(cols) {
+                let old = self.pixels[(r * cols + c) as usize];
+                let new = img.get_pixel(6 * c, 6 * r);
+                if old.iter().zip(new.0).any(|(a, b)| a.abs_diff(b) > 28) {
+                    changed += 1;
+                }
+                total += 1;
+            }
+        }
+        total > 0 && changed * 10 <= total
+    }
+    pub fn still_matches(&self, index: usize, x: u16, y: u16) -> bool {
+        capture_monitor_raw(Some(index), None)
+            .is_ok_and(|(img, b, idx, ..)| idx == index && self.target_matches(&img, b, x, y))
+    }
+
     pub fn observe(&self, index: usize, budget_ms: u64, cancel: &CancellationToken) -> Effect {
         let start = Instant::now();
         for time in [30, budget_ms / 2, budget_ms] {
@@ -112,6 +141,64 @@ impl Probe {
             }
         }
         Effect::Quiet
+    }
+}
+
+/// Detect alternating screens (ABAB, ABCABC, ABCDABCD). Only task-local
+/// fingerprints are kept. A scroll through new content is genuine progress.
+#[derive(Default)]
+pub struct Progress {
+    recent: Vec<u64>,
+    redirected: bool,
+}
+#[derive(Debug, PartialEq)]
+pub enum Decision {
+    Proceed,
+    Replan,
+    Stop,
+}
+impl Progress {
+    pub fn check(
+        &mut self,
+        probe: &Probe,
+        app: Option<&str>,
+        title: &str,
+        actions: &[AgentAction],
+    ) -> Decision {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        if actions.is_empty() {
+            return Decision::Proceed;
+        }
+        let mut hash = DefaultHasher::new();
+        (app, title, probe.bounds.origin_x, probe.bounds.origin_y).hash(&mut hash);
+        for rgb in probe.pixels.iter().step_by(23) {
+            rgb.map(|c| c >> 4).hash(&mut hash);
+        }
+        let mut batch = serde_json::to_value(actions).unwrap_or_default();
+        if let Some(items) = batch.as_array_mut() {
+            for action in items.iter_mut().filter_map(|a| a.as_object_mut()) {
+                action.remove("label");
+            }
+        }
+        batch.to_string().hash(&mut hash);
+        let next = hash.finish();
+        let n = self.recent.len();
+        if (2..=4).any(|period| {
+            n >= period * 2
+                && next == self.recent[n - period]
+                && self.recent[n - period..] == self.recent[n - period * 2..n - period]
+        }) {
+            if self.redirected {
+                return Decision::Stop;
+            }
+            self.redirected = true;
+            return Decision::Replan;
+        }
+        if n == 8 {
+            self.recent.remove(0);
+        }
+        self.recent.push(next);
+        Decision::Proceed
     }
 }
 
@@ -155,11 +242,76 @@ mod tests {
             }
         }
         assert_eq!(p.changed(&img, b), Some(true));
+        assert!(p.target_matches(&img, b, 850, 900));
+        for x in 0..90 {
+            for y in 90..180 {
+                img.put_pixel(x, y, image::Rgba([5; 4]));
+            }
+        }
+        assert!(!p.target_matches(&img, b, 45, 275));
         b.origin_x = 10;
         assert_eq!(p.changed(&img, b), None);
         let cancel = CancellationToken::new();
         cancel.cancel();
         assert_eq!(p.observe(0, 200, &cancel), Effect::Unknown);
+    }
+    #[test]
+    fn cycles_redirect_once_then_stop_but_changing_pages_can_continue() {
+        let mut progress = Progress::default();
+        let frame = |color| Probe {
+            bounds: Default::default(),
+            pixels: vec![[color; 3]; 90],
+        };
+        let action = |x, label: &str| AgentAction::Click {
+            x,
+            y: 250,
+            label: Some(label.into()),
+            button: None,
+        };
+        for i in 0..4 {
+            let side = i % 2;
+            assert_eq!(
+                progress.check(
+                    &frame(side * 32),
+                    Some("app"),
+                    "window",
+                    &[action(side.into(), "A")]
+                ),
+                Decision::Proceed
+            );
+        }
+        for expected in [Decision::Replan, Decision::Stop] {
+            assert_eq!(
+                progress.check(
+                    &frame(0),
+                    Some("app"),
+                    "window",
+                    &[action(0, "different label")]
+                ),
+                expected
+            );
+        }
+        assert_eq!(
+            progress.check(&frame(0), Some("other"), "window", &[action(0, "A")]),
+            Decision::Proceed
+        );
+        let mut progress = Progress::default();
+        for i in 0..12 {
+            assert_eq!(
+                progress.check(
+                    &frame(i * 16),
+                    None,
+                    "document",
+                    &[AgentAction::Scroll {
+                        x: None,
+                        y: None,
+                        dx: 0,
+                        dy: 3
+                    }]
+                ),
+                Decision::Proceed
+            );
+        }
     }
     #[test]
     fn protects_against_repeated_input_with_different_labels() {

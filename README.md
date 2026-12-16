@@ -1,10 +1,10 @@
 ![OpenDive](docs/opendive.jpg)
 
 <p align="center">
-  <a href="https://github.com/hasanyahsitr/opendive/releases/download/v0.6.2/OpenDive_0.6.2_x64-setup.exe"><b>↓ Windows x64</b></a>
-  &nbsp; · &nbsp; <a href="https://github.com/hasanyahsitr/opendive/releases/download/v0.6.2/OpenDive_0.6.2_universal.dmg"><b>↓ macOS Universal</b></a>
+  <a href="https://github.com/hasanyahsitr/opendive/releases/download/v0.6.3/OpenDive_0.6.3_x64-setup.exe"><b>↓ Windows x64</b></a>
+  &nbsp; · &nbsp; <a href="https://github.com/hasanyahsitr/opendive/releases/download/v0.6.3/OpenDive_0.6.3_universal.dmg"><b>↓ macOS Universal</b></a>
   &nbsp; · &nbsp; <a href="docs/desktop-integrations.md">Setup</a>
-  &nbsp; · &nbsp; <a href="docs/release.md">v0.6.2</a>
+  &nbsp; · &nbsp; <a href="docs/release.md">v0.6.3</a>
   &nbsp; · &nbsp; <a href="README.tr.md">Türkçe</a>
 </p>
 
@@ -19,7 +19,18 @@
 
 <sub>“How do I mute the voice?” &nbsp;·&nbsp; Guide Mode in OpenDive Settings, shown with a scripted response.</sub>
 
-## 0.6.2 · What changed on screen?
+## 0.6.3 · Fewer round trips and repeated actions
+
+| When this happens | What OpenDive does |
+| --- | --- |
+| You use a familiar control in an app | Suggests a previously verified match, locates the button again and asks for approval. |
+| A task keeps switching between the same screens | Withholds the repeated step and asks the planner for another approach. Stops if the cycle persists. |
+| You say “Click the second photo” | Orders visible photos exposed by the app. A local match skips the vision request. If several photos match without an ordinal, it asks which one you mean. |
+| The model service is busy | Shows the stage and elapsed time while waiting. Retries eligible HTTP 502, 503 and 504 responses once. |
+
+[Report a bug](https://github.com/hasanyahsitr/opendive/issues/new?template=bug_report.md) · [How learning works](docs/desktop-integrations.md#what-opendive-learns)
+
+### 0.6.2 · What changed on screen?
 
 After a click, typing, scroll, drag or key press, OpenDive checks for a visible response. In multi-step tasks the planner gets that feedback alongside the next screenshot. A repeat guard helps prevent duplicate input when nothing appears to happen.
 
@@ -104,7 +115,7 @@ OpenDive sends screenshots, interface text, prompts and recent conversation to t
 
 For local inference, run a downloaded vision model in Ollama at `http://127.0.0.1:11434/v1` and select **Text only**. Automatic voice can use saved OpenAI or Gemini keys. Web Speech may use a remote service. Websites and approved tools can access the network independently.
 
-API keys are stored in the OS keyring. With learning enabled, OpenDive saves timings and counts for known app launches, sites and interaction types in `learning-v1.json`. Turn learning off in Settings or choose **Reset Memory** to delete the estimates.
+API keys are stored in the OS keyring. With local learning enabled, timings and counts go in `learning-v1.json` and hashes of reapproved control matches in `controls-v1.json`. Disable learning in Settings or choose **Reset Memory** to delete the records.
 
 </details>
 

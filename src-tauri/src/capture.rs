@@ -59,6 +59,22 @@ pub struct CaptureFrame {
     pub capture_ms: u64,
 }
 
+impl CaptureFrame {
+    pub(crate) fn local(monitor: MonitorBounds, capture_ms: u64) -> Self {
+        Self {
+            monitor,
+            capture_ms,
+            width: monitor.width,
+            height: monitor.height,
+            payload_bytes: 0,
+            base64_data: String::new(),
+            mime_type: String::new(),
+            changed: true,
+            diff_score: 0.,
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum CaptureError {
     #[error("No display monitor available")]

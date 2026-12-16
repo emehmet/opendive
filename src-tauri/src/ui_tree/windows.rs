@@ -11,12 +11,13 @@ use crate::ui_tree::{point_in_bounds, redact_sensitive_text, UiElementSummary, U
 
 const MAX_NODES_VISITED: usize = 160;
 const MAX_COLLECTED: usize = 48;
-const MAX_DEPTH: usize = 4;
+const MAX_DEPTH: usize = 9;
 const LOOP_DEADLINE_MS: u64 = 180;
 const HARD_TIMEOUT_MS: u64 = 210;
 
 fn is_interactive_control(ct: ControlType) -> Option<&'static str> {
     match ct {
+        ControlType::Image => Some("Image"),
         ControlType::Button => Some("Button"),
         ControlType::Edit => Some("Edit"),
         ControlType::ComboBox => Some("ComboBox"),
@@ -44,6 +45,7 @@ fn read_ui_tree_inner(bounds: MonitorBounds) -> UiTreeSnapshot {
         Ok(a) => a,
         Err(err) => {
             return UiTreeSnapshot {
+                app_id: None,
                 window_title: String::new(),
                 platform: "windows-uia".to_string(),
                 elements: Vec::new(),
@@ -57,6 +59,7 @@ fn read_ui_tree_inner(bounds: MonitorBounds) -> UiTreeSnapshot {
         Ok(w) => w,
         Err(err) => {
             return UiTreeSnapshot {
+                app_id: None,
                 window_title: String::new(),
                 platform: "windows-uia".to_string(),
                 elements: Vec::new(),
@@ -114,6 +117,7 @@ fn read_ui_tree_inner(bounds: MonitorBounds) -> UiTreeSnapshot {
         Some(el) => el,
         None => {
             return UiTreeSnapshot {
+                app_id: None,
                 window_title: String::new(),
                 platform: "windows-uia".to_string(),
                 elements: Vec::new(),
@@ -126,6 +130,7 @@ fn read_ui_tree_inner(bounds: MonitorBounds) -> UiTreeSnapshot {
     // Extra safety check: skip if root belongs to OpenDive PID
     if root.get_process_id().ok() == Some(own_pid) {
         return UiTreeSnapshot {
+            app_id: None,
             window_title: String::new(),
             platform: "windows-uia".to_string(),
             elements: Vec::new(),
@@ -134,6 +139,10 @@ fn read_ui_tree_inner(bounds: MonitorBounds) -> UiTreeSnapshot {
         };
     }
 
+    let app_id = root
+        .get_process_id()
+        .ok()
+        .and_then(platform_win::process_image);
     let window_title = redact_sensitive_text(&root.get_name().unwrap_or_default());
     let mut elements = Vec::new();
     let mut queue = VecDeque::new();
@@ -217,6 +226,7 @@ fn read_ui_tree_inner(bounds: MonitorBounds) -> UiTreeSnapshot {
     }
 
     UiTreeSnapshot {
+        app_id,
         window_title,
         platform: "windows-uia".to_string(),
         elements,
@@ -238,6 +248,7 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
     let started = Instant::now();
     if SCANNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return UiTreeSnapshot {
+            app_id: None,
             window_title: String::new(),
             platform: "windows-uia".into(),
             elements: vec![],
@@ -258,6 +269,7 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
         Err(_) => {
             tracing::warn!("Windows UIAutomation timed out after {HARD_TIMEOUT_MS}ms; continuing with vision only");
             UiTreeSnapshot {
+                app_id: None,
                 window_title: String::new(),
                 platform: "windows-uia".to_string(),
                 elements: Vec::new(),

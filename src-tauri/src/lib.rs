@@ -11,6 +11,7 @@ pub mod input;
 pub mod keys;
 mod launch;
 mod mcp;
+mod photo;
 pub mod platform_win;
 pub mod providers;
 pub mod safety;
@@ -321,7 +322,16 @@ async fn learning_summary(
     state: State<'_, AppState>,
 ) -> Result<Vec<String>, String> {
     require_window(&window, &["settings"])?;
-    Ok(state.runtime.launches.lock().await.summary())
+    let mut items = state.runtime.launches.lock().await.summary();
+    let (saved, session) = state.runtime.choice_counts();
+    if saved + session > 0 {
+        items.push(if state.settings.read().await.language == "tr" {
+            format!("Düğme önerileri · {saved} kayıtlı · {session} oturumda")
+        } else {
+            format!("Control suggestions · {saved} saved · {session} this session")
+        });
+    }
+    Ok(items)
 }
 
 #[tauri::command]
@@ -332,6 +342,7 @@ async fn clear_session(
 ) -> Result<(), String> {
     require_window(&window, &["command-bar", "settings"])?;
     state.runtime.clear_history().await;
+    state.runtime.reset_choices()?;
     state.runtime.launches.lock().await.reset()?;
     let _ = app.emit("overlay:clear", ());
     Ok(())
@@ -508,7 +519,10 @@ async fn transcribe_audio(
             engine.as_deref(),
         )
         .await
-        .map_err(|e| e.user_safe_message())
+        .map_err(|e| {
+            let tr = settings.language == "tr";
+            e.for_stage(if tr { "Ses tanıma" } else { "Transcription" }, tr)
+        })
 }
 
 #[tauri::command]
@@ -901,6 +915,8 @@ pub fn run() {
                             tauri::async_runtime::spawn(async move {
                                 let state = handle.state::<AppState>();
                                 state.runtime.clear_history().await;
+                                let choices = state.runtime.reset_choices();
+                                let timings = state.runtime.launches.lock().await.reset();
                                 let _ = handle.emit("overlay:clear", ());
                                 let is_tr = state
                                     .settings
@@ -912,11 +928,15 @@ pub fn run() {
                                     "command-bar",
                                     "agent:reply",
                                     crate::agent::AgentReplyEvent {
-                                        text: if is_tr {
-                                            "Bellek sıfırlandı.".to_string()
-                                        } else {
-                                            "Memory cleared.".to_string()
-                                        },
+                                        text: match (choices.is_ok() && timings.is_ok(), is_tr) {
+                                            (true, true) => "Bellek sıfırlandı.",
+                                            (true, false) => "Memory cleared.",
+                                            (false, true) => "Belleğin bir kısmı silinemedi.",
+                                            (false, false) => {
+                                                "Some learning data could not be cleared."
+                                            }
+                                        }
+                                        .into(),
                                         speak: false,
                                         timestamp_ms: std::time::SystemTime::now()
                                             .duration_since(std::time::UNIX_EPOCH)

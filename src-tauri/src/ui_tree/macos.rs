@@ -19,7 +19,7 @@ const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
 
 const MAX_NODES_VISITED: usize = 220;
 const MAX_COLLECTED: usize = 60;
-const MAX_DEPTH: usize = 4;
+const MAX_DEPTH: usize = 9;
 const LOOP_DEADLINE_MS: u64 = 380;
 
 #[repr(C)]
@@ -195,6 +195,7 @@ fn get_ax_rect(el: AXUIElementRef) -> Option<(i32, i32, i32, i32)> {
 
 fn is_interactive_role(role: &str) -> Option<&'static str> {
     match role {
+        "AXImage" => Some("Image"),
         "AXButton" => Some("Button"),
         "AXTextField" => Some("TextField"),
         "AXTextArea" => Some("TextArea"),
@@ -219,6 +220,7 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
     let trusted = unsafe { AXIsProcessTrusted() != 0 };
     if !trusted {
         return UiTreeSnapshot {
+            app_id: None,
             window_title: String::new(),
             platform: "macos-ax".to_string(),
             elements: Vec::new(),
@@ -233,6 +235,7 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
     let sys_raw = unsafe { AXUIElementCreateSystemWide() };
     if sys_raw.is_null() {
         return UiTreeSnapshot {
+            app_id: None,
             window_title: String::new(),
             platform: "macos-ax".to_string(),
             elements: Vec::new(),
@@ -246,6 +249,7 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
         Some(app) => app,
         None => {
             return UiTreeSnapshot {
+                app_id: None,
                 window_title: String::new(),
                 platform: "macos-ax".to_string(),
                 elements: Vec::new(),
@@ -255,6 +259,8 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
         }
     };
 
+    let app_id =
+        get_ax_string(focused_app.as_ptr(), "AXTitle").filter(|name| !name.trim().is_empty());
     let focused_win = copy_ax_attr(focused_app.as_ptr(), "AXFocusedWindow").unwrap_or(focused_app);
     let window_title =
         redact_sensitive_text(&get_ax_string(focused_win.as_ptr(), "AXTitle").unwrap_or_default());
@@ -343,6 +349,7 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
     }
 
     UiTreeSnapshot {
+        app_id,
         window_title,
         platform: "macos-ax".to_string(),
         elements,
