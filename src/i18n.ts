@@ -38,9 +38,10 @@ const dict = {
     handsFreeBargeHint: "İşlem sırasında konuşarak akışı anında yönlendirin.",
     confirmActionsLabel: "Hassas İşlem Onayı",
     confirmActionsHint:
-      "Metin gönderirken ayrıca onay ister. Riskli işlemler her zaman onay gerektirir.",
+      "Hedefi belirsiz metin gönderimlerinde sorar. Arama alanları hariçtir. Riskli işlemlerde her zaman sorar.",
     approve: "Onayla",
     cancel: "İptal",
+    actionError: "İşlem tamamlanamadı. Lütfen tekrar deneyin.",
     confirmTitle: "Onay Gerekli",
     targetWindow: "Hedef",
     bridgeReady: "Faz 2 Köprü (Header Token)",
@@ -114,9 +115,10 @@ const dict = {
     handsFreeBargeHint: "Speak mid-task without clicking to steer live.",
     confirmActionsLabel: "Confirm Sensitive Actions",
     confirmActionsHint:
-      "Also confirm text submissions. Flagged actions always require approval.",
+      "Review text submissions outside known search fields. Risky actions always need approval.",
     approve: "Approve",
     cancel: "Cancel",
+    actionError: "Could not complete the action. Please try again.",
     confirmTitle: "Confirmation Required",
     targetWindow: "Target",
     bridgeReady: "Phase 2 Bridge (Header Token)",

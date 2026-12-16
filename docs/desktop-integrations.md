@@ -1,8 +1,18 @@
-# Set up OpenDive 0.6.0
+# Set up OpenDive 0.6.1
 
-[Windows EXE](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/OpenDive_0.6.0_x64-setup.exe) · [Windows MSI](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/OpenDive_0.6.0_x64_en-US.msi) · [macOS Universal](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/OpenDive_0.6.0_universal.dmg) · [SHA-256](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/SHA256SUMS.txt) · [Türkçe](desktop-integrations.tr.md)
+[Windows EXE](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.1/OpenDive_0.6.1_x64-setup.exe) · [Windows MSI](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.1/OpenDive_0.6.1_x64_en-US.msi) · [macOS Universal](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.1/OpenDive_0.6.1_universal.dmg) · [SHA-256](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.1/SHA256SUMS.txt) · [Türkçe](desktop-integrations.tr.md)
 
 Quit OpenDive before upgrading. Choose either installer on Windows or open the DMG on macOS. These builds are unsigned and have no Apple notarization. Check your download against the SHA-256 manifest. Keep private information off screen and start in Guide Mode.
+
+## Try Paint on Windows
+
+1. Choose Autonomous Mode. Leave custom instructions empty to try the local drawing path.
+2. Select a dark pencil or brush on a blank white Paint canvas. OpenDive reuses the open window.
+3. Say “Open Paint and draw a numbered clock.” The default time is 10:10. To specify a time, type “Draw a clock showing 14:45 in Paint.”
+
+Drawing stops if focus changes. If OpenDive cannot verify the strokes, it will not redraw. Use **Ctrl + Shift + X** to stop immediately.
+
+Searches in recognized search fields can proceed automatically. System commands, sensitive file access, payments and uncertain targets may require approval. Check the impact and target window on the card. Decline unexpected system commands.
 
 ## Use your ChatGPT plan
 

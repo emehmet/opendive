@@ -548,8 +548,16 @@ pub fn execute_batch(
                                         last_injected = Some((px, py));
                                         let (nx, ny) = screen_to_normalized(px, py, bounds);
                                         on_event(BatchEvent::CursorMoved { x: nx, y: ny });
-                                        if seg_delay > 0 {
-                                            thread::sleep(Duration::from_millis(seg_delay));
+                                        // A drawing app can coalesce several mouse moves in one
+                                        // frame. Keep each vertex of a short polyline visible for
+                                        // one frame so corners of digits are not cut off.
+                                        let delay = if (px, py) == target && points.len() <= 12 {
+                                            step_delay_override_ms.unwrap_or(20)
+                                        } else {
+                                            seg_delay
+                                        };
+                                        if delay > 0 {
+                                            thread::sleep(Duration::from_millis(delay));
                                         }
                                     }
                                     Err(e) => {

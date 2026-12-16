@@ -1,8 +1,18 @@
-# OpenDive 0.6.0 kurulum kılavuzu
+# OpenDive 0.6.1 kurulum kılavuzu
 
-[Windows EXE](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/OpenDive_0.6.0_x64-setup.exe) · [Windows MSI](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/OpenDive_0.6.0_x64_en-US.msi) · [macOS Universal](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/OpenDive_0.6.0_universal.dmg) · [SHA-256](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/SHA256SUMS.txt) · [English](desktop-integrations.md)
+[Windows EXE](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.1/OpenDive_0.6.1_x64-setup.exe) · [Windows MSI](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.1/OpenDive_0.6.1_x64_en-US.msi) · [macOS Universal](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.1/OpenDive_0.6.1_universal.dmg) · [SHA-256](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.1/SHA256SUMS.txt) · [English](desktop-integrations.md)
 
 Windows için EXE veya MSI dosyalarından birini seçin. Mac’te DMG dosyasını açın. Güncellerken önce çalışan OpenDive’ı kapatın. Paketlerde yayıncı imzası ve Apple noter onayı yok. İndirdiğiniz dosyanın SHA-256 değerini kontrol edin. İlk denemede özel pencereleri kapatın ve Rehber Modu’nu seçin.
+
+## Windows’ta Paint ile ilk deneme
+
+1. Otonom modu seçin. Yerel çizim yolunu denemek için özel talimat alanını boş bırakın.
+2. Paint’te boş beyaz tuval ve koyu renkli kalem veya fırça seçin. OpenDive açık pencereyi kullanır.
+3. “Paint aç ve rakamlı saat çiz” deyin. Varsayılan saat 10.10’dur. Farklı bir saat için “Paint’te 14:45 gösteren saat çiz” yazabilirsiniz.
+
+Pencere değişirse işlem durur. Çizim doğrulanamazsa ikinci kez çizmez. Acil durdurma için **Ctrl + Shift + X** kullanın.
+
+Arama alanı tanındığında arama yapmak için ek onay gerekmez. Sistem komutları, hassas dosya erişimi, ödeme ve belirsiz hedefler için onay istenebilir. Onay kartında işlemin olası etkisini ve hedef pencereyi kontrol edin. İstemediğiniz bir sistem komutunu iptal edin.
 
 ## ChatGPT hesabıyla çalıştırma
 

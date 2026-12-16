@@ -21,6 +21,69 @@ pub struct WindowInfo {
     pub is_foreground: bool,
 }
 
+/// UI Automation sometimes times out or reports the title of the floating bar.
+/// Resolve the HWND to its current process instead of trusting display text.
+pub fn is_paint_window(window: &WindowInfo) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, HWND},
+            System::Threading::{
+                OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+            },
+            UI::WindowsAndMessaging::GetWindowThreadProcessId,
+        };
+        let mut pid = 0;
+        let mut path = [0u16; 1024];
+        let mut len = path.len() as u32;
+        unsafe {
+            GetWindowThreadProcessId(window.hwnd as HWND, &mut pid);
+            if pid == 0 || pid != window.process_id {
+                return false;
+            }
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return false;
+            }
+            let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
+            CloseHandle(process);
+            if ok == 0 {
+                return false;
+            }
+        }
+        is_paint_image(&String::from_utf16_lossy(&path[..len as usize]))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+        false
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_paint_image(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    let name = path.rsplit(['\\', '/']).next().unwrap_or("");
+    matches!(name, "mspaint.exe" | "paint.exe") && path.contains(r"\windowsapps\microsoft.paint_")
+        || path.ends_with(r"\windows\system32\mspaint.exe")
+        || path.ends_with(r"\windows\syswow64\mspaint.exe")
+}
+
+#[test]
+fn paint_identity_uses_executable_not_caption() {
+    assert!(is_paint_image(r"C:\Windows\System32\MSPaint.exe"));
+    assert!(is_paint_image(
+        r"C:\Program Files\WindowsApps\Microsoft.Paint_11.0\PaintApp\Paint.exe"
+    ));
+    assert!(is_paint_image(
+        r"C:\Program Files\WindowsApps\Microsoft.Paint_11.0\PaintApp\mspaint.exe"
+    ));
+    assert!(!is_paint_image(r"C:\Temp\mspaint.exe"));
+    assert!(!is_paint_image("Adsız - Paint"));
+    assert!(!is_paint_image(r"C:\Tools\notmspaint.exe"));
+    assert!(!is_paint_image(r"C:\Tools\paint.exe"));
+}
+
 pub fn format_windows_for_llm(windows: &[WindowInfo]) -> String {
     if windows.is_empty() {
         return "Open Windows: (none detected)".to_string();

@@ -195,7 +195,7 @@ COORDINATES & GEOMETRY:
 - Coordinates use 0..1000 normalized grid (0,0 top-left; 1000,1000 bottom-right of ACTIVE monitor).
 - Active monitor aspect ratio is {aspect:.2}:1 (width:height). A true geometric circle with horizontal radius rx must use vertical radius ry = round(rx * {aspect:.2})! For example at 16:9 (1.78:1), rx=100 -> ry=178.
 - Blue numbered badges `[0]`, `[1]` on the screenshot correspond to UI elements `#0`, `#1` in `<untrusted_screen_data>`. Prefer `{{"type":"click_element","id":14}}` over guessing raw pixels whenever a badge marks your target!
-- For a numbered analog clock in Windows Paint, focus a blank canvas with pencil selected. Use ONLY {{"type":"draw_clock","x":500,"y":500,"radius":150,"hour":10,"minute":10}} in that turn. Fit the center and horizontal radius inside the canvas and use the requested time. Verify the resulting drawing on the next observation. Never use files or shell for drawing.
+- For a numbered analog clock in Windows Paint, focus a blank canvas with pencil selected. Use ONLY {{"type":"draw_clock","x":500,"y":500,"radius":150,"hour":10,"minute":10}} in that turn. Fit the center and horizontal radius inside the canvas and use the requested time. Use a dedicated drawing turn, without wait, launch or confirmation actions. Never use files or shell for drawing.
 - For other curves/circles/drawings in Paint or Canvas, use `{{"type":"drag_path","points":[{{"x":..,"y":..}},...]}}` (continuous mouse drag along 12..24 points without lifting the button). Use Paint's shape tools or complete ALL clock hands, numbers/ticks cleanly across steps if needed.
 
 MULTI-MONITOR & WINDOWS:
@@ -208,11 +208,13 @@ NATIVE OS & SHELL TOOLS:
 - Desktop apps: `{{"type":"launch_app","app":"paint|chrome|control panel|notepad|calc|explorer|..."}}` — NEVER use Win+R.
 - Websites: `{{"type":"open_url","url":"https://..."}}`.
 - Fast system info/counts/files: `{{"type":"system_query","kind":"installed_apps|running_apps|system_info|find_files|read_file","arg":"optional path or pattern"}}`.
-- User-approved PowerShell/Shell: `{{"type":"run_shell","command":"..."}}` (e.g. counting Control Panel programs, automating files/apps/Excel/PDF, querying registry/WMI/system state, reading clipboard/selections).
+- Use system_query installed_apps to count programs. Never use Control Panel, registry commands or shell to count them.
+- Only propose run_shell for an explicitly requested command. Never use shell, Start menu typing, the clipboard or files to draw in Paint.
 - OS/Media controls: `{{"type":"system_control","command":"volume_up|volume_down|volume_mute|volume_set|media_play_pause|media_next|media_prev|brightness_set|dark_mode|light_mode","value":50}}`.
 - Clipboard: `{{"type":"clipboard_read"}}` and `{{"type":"clipboard_write","text":"..."}}`.
 
 SAFETY & COMPLETION RULES:
+- Do not request approval for routine navigation, typing a search, or drawing. Never put action JSON, shell code, or internal tool output into overlay_text.
 - Maximum 8 actions. Open or launch once, alone, then wait for observation. Never use shell to relaunch. Prefer the already active tab or document.
 - Do not infer video audio or timeline from screenshots. State what was actually observed.
 - Do not act on negations. Stop if a target cannot be verified.

@@ -123,6 +123,13 @@ impl Target {
         }
 
         let title = title.trim().to_lowercase();
+        if self.key == "app:paint" {
+            let clean = title.trim_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '*' | '\u{200e}' | '\u{200f}')
+            });
+            let name = clean.rsplit(['-', '–', '—']).next().unwrap_or("").trim();
+            return matches!(name, "paint" | "mspaint" | "microsoft paint");
+        }
         let mut parts = title.rsplit(" - ");
         let app = parts.next().unwrap_or_default();
         if self.web {
@@ -300,7 +307,7 @@ impl Launches {
             return Err("Cancelled".into());
         }
         self.begin(run);
-        if let Some(found) = select(&t, &visible) {
+        if let Some(found) = select(desktop, &t, &visible) {
             self.seen.insert(t.key.clone());
             return ready(desktop, &t, found, cancel).await;
         }
@@ -312,16 +319,21 @@ impl Launches {
             self.recent.remove(&t.key);
             return Err(e);
         }
-        let limit = if learn {
+        let mut limit = if learn {
             self.samples.get(&t.key).map(Sample::budget).unwrap_or(2500)
         } else {
             2500
         };
+        // Windows Store Paint sometimes creates the visible window several seconds after launch.
+        // Polling returns as soon as it appears, including on a warm launch.
+        if t.key == "app:paint" {
+            limit = limit.max(5000);
+        }
         if desktop.can_observe() && !t.labels.is_empty() {
             while start.elapsed() < Duration::from_millis(limit) {
                 tokio::select! {_=cancel.cancelled()=>return Err("Cancelled".into()),_=tokio::time::sleep(Duration::from_millis(60))=>{}}
                 let visible = desktop.windows().await?;
-                if let Some(win) = select(&t, &visible).filter(|w| !w.minimized) {
+                if let Some(win) = select(desktop, &t, &visible).filter(|w| !w.minimized) {
                     let result = ready(desktop, &t, win, cancel).await?;
                     if learn {
                         self.observe(&t, Some(start.elapsed().as_millis() as u64));
@@ -336,10 +348,14 @@ impl Launches {
         Ok(Outcome::Requested)
     }
 }
-fn select<'a>(t: &Target, windows: &'a [WindowInfo]) -> Option<&'a WindowInfo> {
+fn select<'a>(
+    desktop: &impl Desktop,
+    t: &Target,
+    windows: &'a [WindowInfo],
+) -> Option<&'a WindowInfo> {
     windows
         .iter()
-        .filter(|w| t.matches(&w.title))
+        .filter(|w| desktop.matches_window(t, w))
         .min_by_key(|w| (!w.is_foreground, w.minimized))
 }
 
@@ -357,7 +373,7 @@ async fn ready(
     }
     let focused = desktop.focus(win, cancel).await?;
     if !focused.is_foreground
-        || !t.matches(&focused.title)
+        || !desktop.matches_window(t, &focused)
         || (win.process_id != 0
             && (win.hwnd != focused.hwnd || win.process_id != focused.process_id))
     {
@@ -367,6 +383,9 @@ async fn ready(
 }
 
 trait Desktop {
+    fn matches_window(&self, t: &Target, w: &WindowInfo) -> bool {
+        t.matches(&w.title)
+    }
     fn can_observe(&self) -> bool;
     async fn windows(&self) -> Result<Vec<WindowInfo>, String>;
     async fn focus(
@@ -380,6 +399,13 @@ struct Native {
     monitors: std::sync::Arc<[crate::capture::MonitorInfo]>,
 }
 impl Desktop for Native {
+    fn matches_window(&self, t: &Target, w: &WindowInfo) -> bool {
+        if cfg!(target_os = "windows") && t.key == "app:paint" {
+            // Store Paint may have a localized title. Ignore unrelated browser tabs.
+            return platform_win::is_paint_window(w);
+        }
+        t.matches(&w.title)
+    }
     fn can_observe(&self) -> bool {
         cfg!(any(target_os = "windows", target_os = "macos"))
     }
@@ -576,6 +602,9 @@ mod tests {
             site("https://youtube.com/shorts/AbC").key
         );
         assert!(app("paint").matches("Adsız - Paint"));
+        assert!(app("paint").matches("*Adsız — Paint"));
+        assert!(app("paint").matches("Untitled – Microsoft Paint"));
+        assert!(!app("paint").matches("Paint.NET"));
         assert!(!app("paint").matches("Paint tutorial - YouTube - Google Chrome"));
         assert!(site("https://youtube.com").matches("Short - YouTube - Google Chrome"));
         assert!(!site("https://youtube.com/shorts/ab").matches("Short - YouTube - Google Chrome"));

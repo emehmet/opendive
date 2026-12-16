@@ -32,6 +32,17 @@ const RISKY_TOKENS: &[&str] = &[
     "biçimlendir",
     "havale",
     "yayınla",
+    "ödeme",
+    "gönderin",
+    "paylaş",
+    "share",
+    "password",
+    "şifre",
+    "parola",
+    "unlock",
+    "overwrite",
+    "reset",
+    "sıfırla",
 ];
 
 const RISKY_PHRASES: &[&str] = &[
@@ -106,6 +117,10 @@ const SENSITIVE_WINDOW_TITLES: &[&str] = &[
     "keepass",
     "keychain access",
     "lastpass",
+    "registry editor",
+    "kayıt defteri düzenleyicisi",
+    "user account control",
+    "kullanıcı hesabı denetimi",
     "dashlane",
 ];
 
@@ -154,6 +169,18 @@ fn scan_text_for_risks(text: &str, matches: &mut BTreeSet<String>) {
         }
     }
 
+    if [
+        r"\windows\system32",
+        r"\windows\syswow64",
+        "%systemroot%",
+        "/etc/",
+        "/system/library/",
+    ]
+    .iter()
+    .any(|path| norm.contains(path))
+    {
+        matches.insert("system_file".into());
+    }
     let collapsed = words.join(" ");
     for &phrase in RISKY_PHRASES {
         if norm.contains(phrase) || collapsed.contains(phrase) {
@@ -284,7 +311,10 @@ fn is_safe_search_context(
 ) -> bool {
     if let Some(lbl) = last_click_label {
         let norm = normalize_text(lbl);
-        if SAFE_SEARCH_HINTS.iter().any(|h| norm.contains(h)) {
+        if tokenize_words(&norm)
+            .iter()
+            .any(|w| SAFE_SEARCH_HINTS.contains(&w.as_str()))
+        {
             return true;
         }
     }
@@ -292,7 +322,10 @@ fn is_safe_search_context(
         for el in ui_elements {
             if is_near_ui_element(cx, cy, el) {
                 let norm = normalize_text(&el.name);
-                if SAFE_SEARCH_HINTS.iter().any(|h| norm.contains(h)) {
+                if tokenize_words(&norm)
+                    .iter()
+                    .any(|w| SAFE_SEARCH_HINTS.contains(&w.as_str()))
+                {
                     return true;
                 }
             }
@@ -315,21 +348,36 @@ fn is_sensitive_window(title: &str) -> bool {
 
 /// Evaluates whether the AI turn response contains sensitive, shell, or state-changing
 /// operations that must pause for explicit 1-click user confirmation.
+#[cfg(test)]
 pub fn evaluate_safety(
     response: &AgentTurnResponse,
     ui_elements: &[UiElementSummary],
     active_window_title: &str,
 ) -> SafetyEvaluation {
+    evaluate_turn(response, ui_elements, active_window_title, true, false)
+}
+
+pub fn evaluate_turn(
+    response: &AgentTurnResponse,
+    ui_elements: &[UiElementSummary],
+    active_window_title: &str,
+    review_submissions: bool,
+    review_choice: bool,
+) -> SafetyEvaluation {
     let mut reasons = Vec::new();
     let mut matched = BTreeSet::new();
-
+    // The fast model ranks ambiguous options. It cannot approve its own choice.
+    if review_choice {
+        matched.insert("uncertain_target".into());
+    }
     if response.requires_confirmation {
-        let reason = response
-            .confirmation_reason
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Model requested explicit user confirmation".to_string());
-        reasons.push(reason);
+        if let Some(reason) = &response.confirmation_reason {
+            scan_text_for_risks(reason, &mut matched);
+            scan_for_shell_commands(reason, &mut reasons, &mut matched);
+        }
+        if response.actions.is_empty() {
+            matched.insert("ask_confirm".into());
+        }
     }
 
     let has_os_input = response.actions.iter().any(|a| a.is_os_input());
@@ -341,6 +389,15 @@ pub fn evaluate_safety(
     }
 
     let mut focus_changed_in_batch = false;
+    let focused_search = ui_elements.iter().any(|el| {
+        el.focused
+            && el.enabled
+            && matches!(
+                el.role.to_ascii_lowercase().as_str(),
+                "edit" | "textbox" | "axtextfield" | "axsearchfield" | "searchbox"
+            )
+            && is_safe_search_context(Some(&el.name), None, &[])
+    });
     let mut last_click_label: Option<&str> = None;
     let mut last_click_coords: Option<(u16, u16)> = None;
 
@@ -400,9 +457,16 @@ pub fn evaluate_safety(
             AgentAction::TypeText { text, submit } => {
                 scan_text_for_risks(text, &mut matched);
                 scan_for_shell_commands(text, &mut reasons, &mut matched);
+                let search = if focus_changed_in_batch {
+                    is_safe_search_context(last_click_label, last_click_coords, ui_elements)
+                } else {
+                    focused_search
+                };
                 if *submit
-                    && focus_changed_in_batch
-                    && !is_safe_search_context(last_click_label, last_click_coords, ui_elements)
+                    && !search
+                    && (focus_changed_in_batch
+                        || review_submissions
+                        || response.requires_confirmation)
                 {
                     matched.insert("unverified_submit".to_string());
                     reasons.push(
@@ -427,6 +491,8 @@ pub fn evaluate_safety(
                     );
                 }
                 focus_changed_in_batch = true;
+                last_click_label = None;
+                last_click_coords = None;
             }
             AgentAction::OpenUrl { url } => {
                 if let Err(err) = crate::platform_win::validate_safe_open_url(url) {
@@ -467,12 +533,9 @@ pub fn evaluate_safety(
                     scan_text_for_risks(&el.name, &mut matched);
                 }
             }
-            AgentAction::DrawClock { .. } => reasons.push(
-                "Paint · 1–12 · Confirm blank canvas and pencil / Boş tuval ve kalemi doğrulayın"
-                    .into(),
-            ),
-            AgentAction::RunShell { command, .. } => {
-                let _ = command;
+            // The executor requires a verified Paint process and a fresh blank region.
+            AgentAction::DrawClock { .. } => {}
+            AgentAction::RunShell { .. } => {
                 matched.insert("run_shell".to_string());
                 reasons.push("Direct shell command execution requires confirmation".to_string());
             }
@@ -483,10 +546,23 @@ pub fn evaluate_safety(
                     reasons.push(format!("Closing window \"{label}\" requires confirmation"));
                 }
             }
+            AgentAction::SystemControl { command, .. }
+                if matches!(
+                    command.as_str(),
+                    "volume_up"
+                        | "volume_down"
+                        | "volume_mute"
+                        | "volume_set"
+                        | "media_play_pause"
+                        | "media_next"
+                        | "media_prev"
+                        | "brightness_set"
+                ) => {}
             AgentAction::SystemQuery { .. }
             | AgentAction::SystemControl { .. }
             | AgentAction::ClipboardRead
             | AgentAction::ClipboardWrite { .. } => {
+                matched.insert(action.action_type_name().into());
                 reasons.push(format!(
                     "Permission required: {}",
                     action.action_type_name()
@@ -511,6 +587,33 @@ pub fn evaluate_safety(
         }
     }
 
+    if response.requires_confirmation
+        && response.actions.iter().any(|a| {
+            !matches!(
+                a,
+                AgentAction::LaunchApp { .. }
+                    | AgentAction::OpenUrl { .. }
+                    | AgentAction::FocusWindow { .. }
+                    | AgentAction::Wait { .. }
+                    | AgentAction::Move { .. }
+                    | AgentAction::Scroll { .. }
+                    | AgentAction::DrawClock { .. }
+                    | AgentAction::Click { .. }
+                    | AgentAction::ClickElement { .. }
+                    | AgentAction::DoubleClick { .. }
+                    | AgentAction::RightClick { .. }
+                    | AgentAction::TypeText { .. }
+                    | AgentAction::DragPath { .. }
+                    | AgentAction::DragDrop { .. }
+                    | AgentAction::SetOverlayStyle { .. }
+                    | AgentAction::SwitchMonitor { .. }
+                    | AgentAction::SystemControl { .. }
+                    | AgentAction::ManageWindow { .. }
+            )
+        })
+    {
+        matched.insert("confirm".into());
+    }
     let matched_keywords: Vec<String> = matched.into_iter().collect();
     if !matched_keywords.is_empty() && reasons.is_empty() {
         reasons.push(format!(
@@ -524,6 +627,83 @@ pub fn evaluate_safety(
         reasons,
         matched_keywords,
     }
+}
+
+/// Only local, human-readable descriptions cross into the approval window.
+/// Never pass arbitrary model prose, submitted text or a shell payload.
+pub fn approval_summary(e: &SafetyEvaluation, tr: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    for tag in &e.matched_keywords {
+        let (turkish, english) = match tag.as_str() {
+            "run_shell" => (
+                "Bir sistem komutu çalıştırılacak. Dosyalar veya ayarlar değişebilir.",
+                "A system command could change files or settings.",
+            ),
+            "system_query" => (
+                "Dosya veya cihaz bilgileri okunup modele gönderilebilir.",
+                "File or device information may be shared with the model.",
+            ),
+            "clipboard_read" => (
+                "Pano içeriği modele gönderilebilir.",
+                "Clipboard contents may be shared with the model.",
+            ),
+            "clipboard_write" => (
+                "Panodaki içerik değiştirilecek.",
+                "Replace the clipboard contents?",
+            ),
+            "system_control" | "system_file" => (
+                "Sistem dosyaları veya ayarları etkilenebilir.",
+                "System files or settings may be affected.",
+            ),
+            "password" | "parola" | "şifre" | "unlock" => (
+                "Bu işlem parola veya hesap erişimini etkileyebilir.",
+                "This could affect a password or account access.",
+            ),
+            "sensitive_window" => (
+                "Bu pencere hassas bilgiler veya sistem komutları içerebilir.",
+                "This window may contain private data or system commands.",
+            ),
+            "uncertain_target" => (
+                "Seçilen düğme tam eşleşmiyor. Tıklansın mı?",
+                "The selected control is a partial match. Click it?",
+            ),
+            "close_window" | "alt+f4" | "cmd+q" => (
+                "Pencere kapatılacak. Kaydedilmemiş değişiklikler kaybolabilir.",
+                "Closing this window may lose unsaved changes.",
+            ),
+            "delete" | "remove" | "erase" | "wipe" | "sil" | "kaldır" | "shift+delete"
+            | "uninstall" | "overwrite" | "format" => (
+                "Bu işlem veri kaybına yol açabilir.",
+                "This could remove or overwrite data.",
+            ),
+            "pay" | "öde" | "ödeme" | "purchase" | "buy" | "checkout" | "satın al" | "transfer"
+            | "havale" => (
+                "Bu işlem ödeme veya para transferi başlatabilir.",
+                "This could initiate a payment or transfer.",
+            ),
+            "unverified_submit" | "send" | "gönder" | "submit" | "ctrl/cmd+enter" | "publish"
+            | "yayınla" | "share" | "paylaş" => (
+                "Metin gönderilebilir veya paylaşılabilir.",
+                "This could send or publish information.",
+            ),
+            _ => continue,
+        };
+        let line = if tr { turkish } else { english }.to_owned();
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    if lines.is_empty() {
+        lines.push(
+            if tr {
+                "Bu işlem hassas olabilir. Devam edilsin mi?"
+            } else {
+                "This action may be sensitive. Continue?"
+            }
+            .into(),
+        );
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -541,6 +721,67 @@ mod tests {
             requires_confirmation: false,
             confirmation_reason: None,
             done: false,
+        }
+    }
+
+    #[test]
+    fn routine_search_with_default_settings_and_sensitive_exceptions() {
+        let mut r = base_response();
+        r.requires_confirmation = true;
+        r.actions.push(AgentAction::TypeText {
+            text: "paint".into(),
+            submit: true,
+        });
+        let mut el = UiElementSummary {
+            id: 1,
+            role: "Edit".into(),
+            name: "Arama".into(),
+            x: 300,
+            y: 200,
+            w: 100,
+            h: 24,
+            enabled: true,
+            focused: true,
+        };
+        let check = |el: &UiElementSummary, title| {
+            evaluate_turn(&r, std::slice::from_ref(el), title, true, false).blocked
+        };
+        assert!(!check(&el, "Start"));
+        assert!(check(&el, "PowerShell"));
+        assert!(evaluate_turn(&r, std::slice::from_ref(&el), "Start", true, true).blocked);
+        el.name = "para transferi".into();
+        assert!(check(&el, "Mail"));
+        el.name = "Search".into();
+        el.focused = false;
+        assert!(check(&el, "Browser"));
+    }
+
+    #[test]
+    fn media_controls_are_routine_but_shell_and_system_paths_are_reviewed() {
+        let mut r = base_response();
+        r.requires_confirmation = true;
+        r.actions = vec![AgentAction::SystemControl {
+            command: "volume_up".into(),
+            value: None,
+        }];
+        assert!(!evaluate_turn(&r, &[], "Desktop", true, false).blocked);
+        for action in [
+            AgentAction::RunShell {
+                command: "powershell secret".into(),
+                timeout_ms: None,
+            },
+            AgentAction::TypeText {
+                text: r"C:\Windows\System32\secret".into(),
+                submit: false,
+            },
+        ] {
+            r.actions = vec![action];
+            let e = evaluate_turn(&r, &[], "Desktop", false, false);
+            assert!(e.blocked);
+            for tr in [true, false] {
+                let msg = approval_summary(&e, tr).join(" ");
+                assert!(!msg.is_empty() && !msg.contains("secret") && !msg.contains("powershell"));
+            }
         }
     }
 

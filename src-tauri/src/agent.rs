@@ -16,7 +16,7 @@ use crate::coords::MonitorBounds;
 use crate::input::{execute_batch, BatchEvent, BatchOutcome, EnigoInputDriver};
 use crate::platform_win::{self, format_windows_for_llm};
 use crate::providers::{build_system_prompt, choose_thinking_budget, ConversationTurn, LlmClient};
-use crate::safety::evaluate_safety;
+use crate::safety::{approval_summary, evaluate_turn};
 use crate::schema::{parse_agent_response, AgentAction, Annotation};
 use crate::settings::{save_settings, AgentMode, AppSettings, SecretStore};
 use crate::system_tools;
@@ -209,6 +209,113 @@ fn opening_clause(prompt: &str) -> Option<(AgentAction, String)> {
         | "open youtube" => direct_action(first.trim()),
         _ => None,
     }
+}
+
+fn is_paint_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "paint" | "mspaint" | "mspaint.exe"
+    )
+}
+
+// Prepare only actions that can actually be executed against this observation.
+// A native tool invalidates later coordinates. Never ask about a discarded tail.
+fn prepare_turn(plan: &mut crate::schema::AgentTurnResponse, goal: &str, paint_active: bool) {
+    use AgentAction::*;
+    let normalized = goal.replace('İ', "i").to_lowercase().replace('’', "'");
+    let paint_task = [
+        "paint aç",
+        "paint'i aç",
+        "painti aç",
+        "open paint",
+        "paint'te ",
+        "paintte ",
+    ]
+    .iter()
+    .any(|p| normalized.trim_start().starts_with(p));
+    if paint_task
+        && !declines_launch(goal)
+        && !goal.contains('?')
+        && matches!(plan.actions.as_slice(),
+        [Click {..}, TypeText{text,submit:true}] | [TypeText{text,submit:true}] if is_paint_name(text))
+    {
+        // The model tried to type Paint into Start. Do not send Enter to an
+        // arbitrary focused field. The normal launch path reuses existing windows.
+        plan.actions = vec![LaunchApp {
+            app: "paint".into(),
+        }];
+        plan.done = false;
+    }
+    if paint_active && plan.actions.iter().any(|a| matches!(a, DrawClock { .. })) {
+        plan.actions.retain(|a| {
+            !matches!(a,LaunchApp{app} if is_paint_name(app))
+                && !matches!(a,FocusWindow{title} if is_paint_name(title))
+        });
+    }
+    if let Some(i) = plan.actions.iter().position(|a| {
+        matches!(
+            a,
+            OpenUrl { .. }
+                | LaunchApp { .. }
+                | FocusWindow { .. }
+                | SwitchMonitor { .. }
+                | ManageWindow { .. }
+                | SystemQuery { .. }
+                | SystemControl { .. }
+                | RunShell { .. }
+                | ClipboardRead
+                | ClipboardWrite { .. }
+        )
+    }) {
+        if i + 1 < plan.actions.len() {
+            plan.actions.truncate(i + 1);
+            plan.done = false;
+        }
+    }
+    if let Some(i) = plan
+        .actions
+        .iter()
+        .position(|a| matches!(a, DrawClock { .. }))
+    {
+        // A toolbar click or other preparation must happen in its own frame.
+        if plan.actions[..i]
+            .iter()
+            .any(|a| a.is_os_input() && !matches!(a, Wait { .. } | Move { .. }))
+        {
+            plan.actions.truncate(i);
+        } else {
+            plan.actions.truncate(i + 1);
+            plan.actions
+                .retain(|a| !matches!(a, Wait { .. } | Move { .. }));
+        }
+        plan.done = false;
+    }
+}
+
+fn installed_count_request(goal: &str) -> bool {
+    let text = goal
+        .trim()
+        .trim_end_matches(['?', '.', '!'])
+        .replace('İ', "i")
+        .to_lowercase();
+    matches!(
+        text.as_str(),
+        "kaç program yüklü"
+            | "bilgisayarımda kaç program yüklü"
+            | "bilgisayarda kaç program yüklü"
+            | "bilgisayarımda kaç tane program var"
+            | "bilgisayarımda kaç tane program yüklü"
+            | "bilgisayarımda kaç program var"
+            | "bilgisayarımda kaç tane uygulama yüklü"
+            | "kaç tane program yüklü"
+            | "kaç uygulama yüklü"
+            | "bilgisayarımda kaç uygulama var"
+            | "kaç program kurulu"
+            | "yüklü program sayısı"
+            | "how many programs are installed"
+            | "how many apps are installed"
+            | "count installed programs"
+    )
 }
 
 fn direct_action(prompt: &str) -> Option<(AgentAction, String)> {
@@ -893,6 +1000,7 @@ impl AgentRuntime {
                 repeated_sig_count = 0;
                 last_action_sig.clear();
                 pending_tool_outputs.clear();
+                clock_drawn = false;
                 last_step_had_gui = false;
                 let mut hist = self.history.lock().await;
                 hist.push(ConversationTurn {
@@ -908,9 +1016,66 @@ impl AgentRuntime {
             let current_settings = self.settings.read().await.clone();
             let is_tr = current_settings.language.eq_ignore_ascii_case("tr");
 
+            if step == 1
+                && current_settings.mode == AgentMode::Autonomous
+                && installed_count_request(&active_goal)
+                && current_settings.custom_instructions.trim().is_empty()
+            {
+                // Only the count is shown locally. Never pass the application list to the model.
+                let result =
+                    system_tools::run_system_query("installed_apps", None, &step_token).await;
+                if step_token.is_cancelled() {
+                    continue;
+                }
+                if let Some(count) = result.ok().and_then(|s| {
+                    s.lines()
+                        .next()?
+                        .split_once(':')?
+                        .1
+                        .trim()
+                        .parse::<u32>()
+                        .ok()
+                }) {
+                    let text = if is_tr {
+                        format!("Kurulu program sayısı: {count}")
+                    } else {
+                        format!("Installed programs: {count}")
+                    };
+                    let _ = app.emit_to(
+                        "command-bar",
+                        "agent:reply",
+                        AgentReplyEvent {
+                            text,
+                            speak: true,
+                            timestamp_ms: now_ms(),
+                        },
+                    );
+                    complete = true;
+                } else {
+                    self.emit_error(
+                        &app,
+                        step,
+                        if is_tr {
+                            "Program sayısı okunamadı."
+                        } else {
+                            "Could not count installed applications."
+                        },
+                    );
+                }
+                break;
+            }
+
             // Direct voice and model actions share the same launch reservations.
             if step == 1 && current_settings.mode == AgentMode::Autonomous {
-                let prefix = opening_clause(&active_goal);
+                let prefix = opening_clause(&active_goal).or_else(|| {
+                    if cfg!(target_os = "windows")
+                        && matches!(crate::clock::request(&active_goal), Some((true, _, _)))
+                    {
+                        direct_action("paint aç")
+                    } else {
+                        None
+                    }
+                });
                 let continue_goal = prefix.is_some();
                 if let Some((action, label)) = prefix.or_else(|| direct_action(&active_goal)) {
                     if let Ok(Some(mut target)) = Target::from_action(&action) {
@@ -1192,7 +1357,40 @@ impl AgentRuntime {
             );
 
             let llm_start = Instant::now();
-            let quick = if step == 1 && !has_tool_output && !declines_launch(&active_goal) {
+            let paint = visible_windows.iter().find(|w| {
+                Some(w.hwnd) == original_hwnd && !w.minimized && platform_win::is_paint_window(w)
+            });
+            let clock_request = crate::clock::request(&active_goal).filter(|_| {
+                current_settings.mode == AgentMode::Autonomous
+                    && current_settings.custom_instructions.trim().is_empty()
+                    && cfg!(target_os = "windows")
+                    && !clock_drawn
+            });
+            if matches!(clock_request, Some((true, _, _))) && paint.is_none() {
+                self.emit_error(
+                    &app,
+                    step,
+                    if is_tr {
+                        "Paint etkin değil. Çizim için Paint’i öne alın."
+                    } else {
+                        "Paint is not active. Bring it to the front to draw."
+                    },
+                );
+                break;
+            }
+            let quick = if let Some((_, hour, minute)) = clock_request.filter(|_| paint.is_some()) {
+                let action = AgentAction::DrawClock {
+                    x: 500,
+                    y: 550,
+                    radius: 175,
+                    hour,
+                    minute,
+                };
+                Some((
+                    "clock",
+                    serde_json::json!({"actions":[action],"done":false}).to_string(),
+                ))
+            } else if step == 1 && !has_tool_output && !declines_launch(&active_goal) {
                 tokio::select! {
                     _=step_token.cancelled()=>continue,
                     result=crate::decide::decide(&current_settings,&active_goal,&ui_tree,&frame,&self.llm,self.secrets.as_ref())=>result
@@ -1267,11 +1465,15 @@ impl AgentRuntime {
                     match retry_res {
                         Ok(retry_text) => match parse_agent_response(&retry_text) {
                             Ok(p) => p,
-                            Err(err) => {
+                            Err(_) => {
                                 self.emit_error(
                                     &app,
                                     step,
-                                    format!("Yanıt ayrıştırma hatası: {err}"),
+                                    if is_tr {
+                                        "Modelin yanıtı okunamadı. Lütfen tekrar deneyin."
+                                    } else {
+                                        "Could not read the model response. Please try again."
+                                    },
                                 );
                                 break;
                             }
@@ -1300,6 +1502,7 @@ impl AgentRuntime {
             if step_token.is_cancelled() {
                 continue;
             }
+            prepare_turn(&mut parsed, &active_goal, paint.is_some());
             let action_sig = serde_json::to_string(&parsed.actions).unwrap_or_default();
             if !parsed.actions.is_empty() && action_sig == last_action_sig {
                 repeated_sig_count += 1;
@@ -1371,19 +1574,13 @@ impl AgentRuntime {
                 });
             }
 
-            // Critical actions always require confirmation regardless of the optional keyword filter.
-            let mut safety = evaluate_safety(&parsed, &ui_tree.elements, &ui_tree.window_title);
-            if current_settings.confirm_sensitive_actions
-                && parsed
-                    .actions
-                    .iter()
-                    .any(|a| matches!(a, AgentAction::TypeText { submit: true, .. }))
-            {
-                safety.blocked = true;
-                safety.reasons.push(
-                    "Review text before submitting / Göndermeden önce metni kontrol edin".into(),
-                );
-            }
+            let safety = evaluate_turn(
+                &parsed,
+                &ui_tree.elements,
+                &ui_tree.window_title,
+                current_settings.confirm_sensitive_actions,
+                route == "decider" && mode_now == AgentMode::Autonomous,
+            );
             if safety.blocked {
                 self.set_status(
                     &app,
@@ -1411,10 +1608,10 @@ impl AgentRuntime {
                         id: conf_id,
                         run_id,
                         window_title: ui_tree.window_title.clone(),
-                        reasons: safety.reasons.clone(),
-                        matched_keywords: safety.matched_keywords.clone(),
-                        actions: parsed.actions.clone(),
-                        overlay_text: parsed.overlay_text.clone(),
+                        reasons: approval_summary(&safety, is_tr),
+                        matched_keywords: vec![],
+                        actions: vec![],
+                        overlay_text: String::new(),
                     },
                 );
 
@@ -1516,63 +1713,66 @@ impl AgentRuntime {
                 self.set_status(&app, AgentStatus::Executing, step, step_label);
 
                 let exec_start = Instant::now();
+                let mut drawn_clock = None;
                 let mut resolved_actions = Vec::with_capacity(os_actions.len());
                 for act in os_actions {
                     match act {
-                        AgentAction::DrawClock {
-                            x,
-                            y,
-                            radius,
-                            hour,
-                            minute,
-                        } => {
-                            let title = ui_tree.window_title.to_lowercase();
-                            if clock_drawn
-                                || parsed.actions.len() != 1
-                                || !cfg!(target_os = "windows")
-                                || !(title == "paint" || title.ends_with(" - paint"))
-                                || !frame
-                                    .monitor
-                                    .width
-                                    .checked_mul(frame.monitor.height)
-                                    .is_some_and(|v| v > 0)
-                            {
-                                self.emit_error(&app,step,"Clock requires a verified Paint window and one drawing request");
+                        requested @ AgentAction::DrawClock { .. } => {
+                            if clock_drawn {
+                                complete = true;
                                 break 'steps;
                             }
-                            match crate::clock::paths(
-                                x,
-                                y,
-                                radius,
-                                hour,
-                                minute,
-                                f64::from(frame.monitor.width) / f64::from(frame.monitor.height),
-                            ) {
-                                Ok(strokes) => {
-                                    if !visible_windows.iter().any(|w| {
-                                        Some(w.hwnd) == original_hwnd
-                                            && crate::clock::fits_window(
-                                                &strokes,
-                                                &frame.monitor,
-                                                w,
-                                            )
-                                    }) {
-                                        self.emit_error(
-                                            &app,
-                                            step,
-                                            "Drawing exceeds Paint window bounds",
-                                        );
-                                        break 'steps;
-                                    }
-                                    resolved_actions.extend(strokes);
-                                    clock_drawn = true;
-                                    parsed.done = false;
+                            let Some(win) = paint else {
+                                self.emit_error(&app,step,if is_tr{"Paint penceresini öne alın ve boş tuvalde kalemi seçin."}else{"Bring Paint to the front and select the pencil on a blank canvas."});
+                                break 'steps;
+                            };
+                            let (hwnd, pid, bounds) = (win.hwnd, win.process_id, frame.monitor);
+                            platform_win::capture_external_foreground();
+                            if platform_win::last_external_hwnd() != Some(hwnd)
+                                || !platform_win::restore_external_foreground()
+                            {
+                                self.emit_error(
+                                    &app,
+                                    step,
+                                    if is_tr {
+                                        "Etkin pencere değişti. Çizim durduruldu."
+                                    } else {
+                                        "The active window changed. Drawing stopped."
+                                    },
+                                );
+                                break 'steps;
+                            }
+                            let mut prepared = None;
+                            // Store apps may publish their HWND before the first canvas frame.
+                            for attempt in 0..4 {
+                                if attempt > 0 {
+                                    tokio::time::sleep(Duration::from_millis(160)).await;
                                 }
-                                Err(e) => {
-                                    self.emit_error(&app, step, e);
-                                    break 'steps;
+                                if step_token.is_cancelled() {
+                                    continue 'steps;
+                                }
+                                let action = requested.clone();
+                                prepared = tokio::task::spawn_blocking(move || {
+                                    crate::clock::prepare(hwnd, pid, chosen_idx, bounds, action)
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                                if prepared.is_some() {
+                                    break;
                                 }
                             }
+                            if step_token.is_cancelled() {
+                                continue 'steps;
+                            }
+                            let Some(strokes) = prepared else {
+                                self.emit_error(&app,step,if is_tr{"Paint’te yeterli boş beyaz alan bulunamadı. Pencereyi büyütün ve kalemi seçin."}else{"No usable blank white area in Paint. Enlarge the canvas and select the pencil."});
+                                break 'steps;
+                            };
+                            drawn_clock = Some((hwnd, pid, bounds, strokes.clone()));
+                            resolved_actions.extend(strokes);
+                            clock_drawn = true;
+                            parsed.done = false;
                         }
                         AgentAction::ClickElement { id, button, double } => {
                             match resolve_click_element(id, button, double, &ui_tree.elements) {
@@ -1587,25 +1787,6 @@ impl AgentRuntime {
                     }
                 }
 
-                // Launch changes the UI. Discard any later coordinates until a fresh observation.
-                if let Some(i) = resolved_actions.iter().position(|a| {
-                    matches!(
-                        a,
-                        AgentAction::OpenUrl { .. }
-                            | AgentAction::LaunchApp { .. }
-                            | AgentAction::FocusWindow { .. }
-                            | AgentAction::SwitchMonitor { .. }
-                            | AgentAction::ManageWindow { .. }
-                            | AgentAction::SystemQuery { .. }
-                            | AgentAction::SystemControl { .. }
-                            | AgentAction::RunShell { .. }
-                            | AgentAction::ClipboardRead
-                            | AgentAction::ClipboardWrite { .. }
-                    )
-                }) {
-                    resolved_actions.truncate(i + 1);
-                    parsed.done = false;
-                }
                 let mut current_bounds: MonitorBounds = frame.monitor;
                 let mut batch_buf: Vec<AgentAction> = Vec::new();
                 let mut aborted_or_steered = false;
@@ -1948,6 +2129,23 @@ impl AgentRuntime {
                     }
                 }
 
+                if !aborted_or_steered && !step_token.is_cancelled() {
+                    if let Some((hwnd, pid, bounds, strokes)) = drawn_clock {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        let visible = tokio::task::spawn_blocking(move || {
+                            crate::clock::verify(hwnd, pid, chosen_idx, bounds, &strokes)
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if step_token.is_cancelled() {
+                            continue 'steps;
+                        }
+                        if !visible {
+                            self.emit_error(&app,step,if is_tr{"Çizimi doğrulayamadım. Paint’te beyaz tuval ve koyu renkli kalem veya fırça seçin."}else{"Could not verify the drawing. Select a dark pencil or brush on a white Paint canvas."});
+                            break 'steps;
+                        }
+                    }
+                }
                 exec_ms = exec_start.elapsed().as_millis() as u64;
 
                 if aborted_or_steered {
@@ -2094,6 +2292,58 @@ pub fn align_overlay_to_bounds(app: &AppHandle, bounds: &MonitorBounds) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paint_search_is_replaced_only_for_paint_tasks() {
+        let mut plan=crate::schema::parse_agent_response(r#"{"requires_confirmation":true,"actions":[{"type":"click","x":385,"y":985,"button":null,"label":null},{"type":"type_text","text":"paint","submit":true}]}"#).unwrap();
+        prepare_turn(&mut plan, "Send paint in Mail", false);
+        assert_eq!(plan.actions.len(), 2);
+        assert!(evaluate_turn(&plan, &[], "Mail", true, false).blocked);
+        prepare_turn(&mut plan, "Paint aç ve saat çiz", false);
+        assert!(matches!(plan.actions.as_slice(),[AgentAction::LaunchApp{app}] if app=="paint"));
+        assert!(!evaluate_turn(&plan, &[], "Start", true, false).blocked);
+    }
+
+    #[test]
+    fn draw_after_launch_wait_or_toolbar_click() {
+        let mut plan=crate::schema::parse_agent_response(r#"{"actions":[{"type":"launch_app","app":"paint"},{"type":"wait","ms":500},{"type":"draw_clock","x":500,"y":500,"radius":150,"hour":10,"minute":10}]}"#).unwrap();
+        let mut cold = plan.clone();
+        prepare_turn(&mut cold, "paint aç", false);
+        assert!(matches!(
+            cold.actions.as_slice(),
+            [AgentAction::LaunchApp { .. }]
+        ));
+        prepare_turn(&mut plan, "paint aç", true);
+        assert!(matches!(
+            plan.actions.as_slice(),
+            [AgentAction::DrawClock { .. }]
+        ));
+        assert!(!evaluate_turn(&plan, &[], "Adsız — Paint", true, false).blocked);
+        plan.actions.insert(
+            0,
+            AgentAction::Click {
+                x: 50,
+                y: 80,
+                button: None,
+                label: None,
+            },
+        );
+        prepare_turn(&mut plan, "paint aç", true);
+        assert!(matches!(
+            plan.actions.as_slice(),
+            [AgentAction::Click { .. }]
+        ));
+    }
+
+    #[test]
+    fn local_count_only_for_explicit_requests() {
+        assert!(installed_count_request(
+            "Bilgisayarımda kaç tane program var?"
+        ));
+        assert!(!installed_count_request(
+            "kaç program yüklü ve hepsini kaldır"
+        ));
+    }
 
     #[test]
     fn opening_clause_keeps_the_user_goal_for_the_first_observation() {

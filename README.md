@@ -1,10 +1,10 @@
 ![OpenDive](docs/opendive.jpg)
 
 <p align="center">
-  <a href="https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/OpenDive_0.6.0_x64-setup.exe"><b>↓ Windows x64</b></a>
-  &nbsp; · &nbsp; <a href="https://github.com/hasanyahsitr/opendive/releases/download/v0.6.0/OpenDive_0.6.0_universal.dmg"><b>↓ macOS Universal</b></a>
+  <a href="https://github.com/hasanyahsitr/opendive/releases/download/v0.6.1/OpenDive_0.6.1_x64-setup.exe"><b>↓ Windows x64</b></a>
+  &nbsp; · &nbsp; <a href="https://github.com/hasanyahsitr/opendive/releases/download/v0.6.1/OpenDive_0.6.1_universal.dmg"><b>↓ macOS Universal</b></a>
   &nbsp; · &nbsp; <a href="docs/desktop-integrations.md">Setup</a>
-  &nbsp; · &nbsp; <a href="docs/release.md">v0.6.0</a>
+  &nbsp; · &nbsp; <a href="docs/release.md">v0.6.1</a>
   &nbsp; · &nbsp; <a href="README.tr.md">Türkçe</a>
 </p>
 
@@ -19,7 +19,13 @@
 
 <sub>“How do I mute the voice?” &nbsp;·&nbsp; Guide Mode in OpenDive Settings, shown with a scripted response.</sub>
 
-## New in 0.6.0
+## 0.6.1 · Paint and Autonomous Mode
+
+**“Open Paint and draw a numbered clock.”** On Windows, OpenDive reuses the Paint window, fits the clock into a blank white area and checks for visible strokes. Select a dark pencil or brush. In Autonomous Mode with no custom instructions, this short request runs locally.
+
+Routine searches and volume adjustments need fewer approvals. For sensitive actions, the approval card explains the potential impact in plain language. [Release notes](docs/release.md)
+
+## Getting started
 
 | What would you like to do? | Where to start |
 | --- | --- |

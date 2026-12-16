@@ -19,6 +19,12 @@ import type {
   StatusEvent,
 } from "../types";
 
+// Provider responses can contain a whole action plan even in a text field.
+// Keep it out of the voice bubble, speech synthesis and error cards.
+function hasActionPayload(value: string): boolean {
+  return /["'](?:type|actions|run_shell|command)["']\s*:|\b(?:powershell|pwsh|cmd(?:\.exe)?)\s+[-/]|\x60{3}|\b(?:run_shell|type_text|draw_clock|launch_app|click_element)\b/i.test(value);
+}
+
 const DEFAULT_SETTINGS: PublicSettings = {
   active_provider: "gemini",
   models: {
@@ -333,7 +339,7 @@ export function CommandBar() {
   const onStatus = useCallback((ev: StatusEvent) => {
     setStatus(ev.status);
     setActive(ev.active);
-    setPhaseDetail(ev.detail ?? "");
+    setPhaseDetail(ev.detail && !hasActionPayload(ev.detail) ? ev.detail : "");
     if (!ev.active && ev.status === "idle") {
       setConfirmation(null);
     }
@@ -341,7 +347,7 @@ export function CommandBar() {
 
   const onAgentReply = useCallback(
     (ev: AgentReplyEvent) => {
-      if (ev.text?.trim()) {
+      if (ev.text?.trim() && !hasActionPayload(ev.text)) {
         setReplyText(ev.text.trim());
         if (
           ev.speak &&
@@ -374,7 +380,9 @@ export function CommandBar() {
   }, [stopSpeaking, cancelVoice]);
 
   const onAgentError = useCallback((ev: AgentErrorEvent) => {
-    setErrorText(ev.message);
+    setErrorText(hasActionPayload(ev.message)
+      ? getCopy(settingsRef.current.language).actionError
+      : ev.message);
   }, []);
 
   useTauriEvent<PublicSettings>("settings:updated", onSettingsUpdated);
@@ -471,13 +479,6 @@ export function CommandBar() {
       : active
         ? phaseDetail || t.statusLabels[status]
         : replyText;
-
-  const confirmSummary = confirmation
-    ? confirmation.reasons[0] ||
-      confirmation.overlay_text ||
-      confirmation.matched_keywords.join(", ") ||
-      t.confirmTitle
-    : "";
 
   const accentBorder = listening
     ? "border-sky-400/80 shadow-[0_0_28px_rgba(56,189,248,0.48),0_12px_32px_rgba(0,0,0,0.62)]"
@@ -716,14 +717,14 @@ export function CommandBar() {
         <div className="w-[336px] mt-1 rounded-2xl bg-[#16161a]/95 border border-amber-400/35 backdrop-blur-2xl px-3 py-2 shadow-[0_12px_28px_rgba(0,0,0,0.6)] flex items-center justify-between gap-2 opendive-fade-in">
           <div className="min-w-0 flex-1 max-h-[186px] overflow-y-auto opendive-scroll break-words">
             <p className="text-[11px] font-medium text-amber-200">
-              {confirmation.reasons.join(" • ") || confirmSummary}
+              {confirmation.reasons.join(" ") || t.confirmTitle}
             </p>
-            <pre className="text-[10px] whitespace-pre-wrap break-all select-text">
-              {confirmation.run_id === 0
-                ? confirmation.overlay_text
-                : confirmation.actions.map((a) => JSON.stringify(a)).join("\n")}
-            </pre>
-            {confirmation.window_title && (
+            {confirmation.run_id === 0 && confirmation.overlay_text && (
+              <p className="text-xs text-white/90 whitespace-pre-wrap break-words">
+                {confirmation.overlay_text}
+              </p>
+            )}
+            {confirmation.window_title && !hasActionPayload(confirmation.window_title) && (
               <p className="text-[10px] text-white/70">
                 {t.targetWindow}: {confirmation.window_title}
               </p>
