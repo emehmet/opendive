@@ -993,6 +993,8 @@ pub fn run() {
             let excluded = position_windows_on_startup(app.handle());
             runtime.capture_excluded.store(excluded, Ordering::SeqCst);
             platform_win::start_foreground_tracker();
+            #[cfg(target_os = "macos")]
+            ui_tree::macos::request_permissions();
 
             // Global shortcut shows the orb and immediately toggles voice listening
             let mut registered_toggle = false;

@@ -59,6 +59,9 @@ impl Effect {
 #[derive(Clone)]
 pub struct Probe {
     bounds: MonitorBounds,
+    /// Size of the captured image. On Retina displays this is larger than the
+    /// monitor bounds, which macOS reports in points.
+    size: (u32, u32),
     pixels: Vec<[u8; 3]>,
 }
 fn sample(img: &RgbaImage) -> impl Iterator<Item = [u8; 3]> + '_ {
@@ -70,11 +73,12 @@ impl Probe {
     pub fn new(img: &RgbaImage, bounds: MonitorBounds) -> Self {
         Self {
             bounds,
+            size: img.dimensions(),
             pixels: sample(img).collect(),
         }
     }
     fn changed(&self, img: &RgbaImage, bounds: MonitorBounds) -> Option<bool> {
-        if bounds != self.bounds || img.dimensions() != (bounds.width, bounds.height) {
+        if bounds != self.bounds || img.dimensions() != self.size {
             return None;
         }
         Some(
@@ -90,12 +94,15 @@ impl Probe {
     /// Recheck a small unannotated patch before executing a delayed pixel
     /// click. Ignore animation elsewhere on the page.
     fn target_matches(&self, img: &RgbaImage, b: MonitorBounds, x: u16, y: u16) -> bool {
-        if b != self.bounds || (b.width, b.height) != img.dimensions() {
+        let (width, height) = self.size;
+        if b != self.bounds || img.dimensions() != self.size || b.width == 0 || b.height == 0 {
             return false;
         }
         let (sx, sy) = crate::coords::normalized_to_screen(x, y, &b);
-        let (cx, cy) = ((sx - b.origin_x) as u32 / 6, (sy - b.origin_y) as u32 / 6);
-        let (cols, rows) = (b.width.div_ceil(6), b.height.div_ceil(6));
+        let px = (sx - b.origin_x) as u32 * width / b.width;
+        let py = (sy - b.origin_y) as u32 * height / b.height;
+        let (cx, cy) = (px / 6, py / 6);
+        let (cols, rows) = (width.div_ceil(6), height.div_ceil(6));
         let mut changed = 0;
         let mut total = 0;
         for r in cy.saturating_sub(6)..(cy + 7).min(rows) {
@@ -256,10 +263,34 @@ mod tests {
         assert_eq!(p.observe(0, 200, &cancel), Effect::Unknown);
     }
     #[test]
+    fn retina_captures_are_compared_in_image_pixels() {
+        let b = MonitorBounds {
+            width: 320,
+            height: 240,
+            scale_factor: 2.0,
+            ..Default::default()
+        };
+        let mut img = RgbaImage::from_pixel(640, 480, image::Rgba([252; 4]));
+        let p = Probe::new(&img, b);
+        assert_eq!(p.changed(&img, b), Some(false));
+        // A change around point (240, 180), which is pixel (480, 360).
+        for x in 440..520 {
+            for y in 320..400 {
+                img.put_pixel(x, y, image::Rgba([5; 4]));
+            }
+        }
+        assert_eq!(p.changed(&img, b), Some(true));
+        assert!(!p.target_matches(&img, b, 750, 750));
+        assert!(p.target_matches(&img, b, 250, 250));
+        let other = RgbaImage::from_pixel(320, 240, image::Rgba([252; 4]));
+        assert_eq!(p.changed(&other, b), None);
+    }
+    #[test]
     fn cycles_redirect_once_then_stop_but_changing_pages_can_continue() {
         let mut progress = Progress::default();
         let frame = |color| Probe {
             bounds: Default::default(),
+            size: (0, 0),
             pixels: vec![[color; 3]; 90],
         };
         let action = |x, label: &str| AgentAction::Click {

@@ -39,6 +39,10 @@ struct CGSize {
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> u8;
+    fn AXIsProcessTrustedWithOptions(options: CFTypeRef) -> u8;
+    static kAXTrustedCheckOptionPrompt: CFStringRef;
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
     fn AXUIElementCreateSystemWide() -> AXUIElementRef;
     fn AXUIElementCopyAttributeValue(
         element: AXUIElementRef,
@@ -80,6 +84,16 @@ extern "C" {
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
     static kCFBooleanTrue: CFTypeRef;
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
+    fn CFDictionaryCreate(
+        alloc: CFTypeRef,
+        keys: *const CFTypeRef,
+        values: *const CFTypeRef,
+        count: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> CFTypeRef;
 }
 
 struct CfOwned(CFTypeRef);
@@ -243,6 +257,25 @@ fn element_pid(el: &CfOwned) -> Option<i32> {
 
 fn is_own_process(pid: i32) -> bool {
     u32::try_from(pid) == Ok(std::process::id())
+}
+
+/// Asks for both permissions a task needs. macOS lists an application under
+/// Accessibility and Screen Recording only after it has asked, and shows the
+/// dialog only while the permission is missing.
+pub fn request_permissions() {
+    unsafe {
+        let options = CfOwned(CFDictionaryCreate(
+            ptr::null(),
+            &kAXTrustedCheckOptionPrompt,
+            &kCFBooleanTrue,
+            1,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks,
+        ));
+        let accessibility = AXIsProcessTrustedWithOptions(options.as_ptr()) != 0;
+        let screen = CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess();
+        tracing::info!("macOS permissions: accessibility={accessibility} screen={screen}");
+    }
 }
 
 pub fn is_trusted() -> bool {

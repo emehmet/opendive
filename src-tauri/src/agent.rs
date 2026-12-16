@@ -836,6 +836,7 @@ impl AgentRuntime {
 
     fn emit_error(&self, app: &AppHandle, step: usize, message: impl Into<String>) {
         let msg = message.into();
+        tracing::warn!("Step {step} stopped: {msg}");
         let _ = app.emit_to(
             "command-bar",
             "agent:error",
