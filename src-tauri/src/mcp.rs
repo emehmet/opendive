@@ -292,6 +292,7 @@ impl Server {
             reasons: vec![reason.into()],
             matched_keywords: vec![],
             actions: vec![],
+            target_control: None,
             overlay_text: prompt.unwrap_or_default().into(),
         };
         if app

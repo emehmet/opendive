@@ -1,10 +1,10 @@
 ![OpenDive](docs/opendive.jpg)
 
 <p align="center">
-  <a href="https://github.com/hasanyahsitr/opendive/releases/download/v0.6.1/OpenDive_0.6.1_x64-setup.exe"><b>↓ Windows x64</b></a>
-  &nbsp; · &nbsp; <a href="https://github.com/hasanyahsitr/opendive/releases/download/v0.6.1/OpenDive_0.6.1_universal.dmg"><b>↓ macOS Universal</b></a>
+  <a href="https://github.com/hasanyahsitr/opendive/releases/download/v0.6.2/OpenDive_0.6.2_x64-setup.exe"><b>↓ Windows x64</b></a>
+  &nbsp; · &nbsp; <a href="https://github.com/hasanyahsitr/opendive/releases/download/v0.6.2/OpenDive_0.6.2_universal.dmg"><b>↓ macOS Universal</b></a>
   &nbsp; · &nbsp; <a href="docs/desktop-integrations.md">Setup</a>
-  &nbsp; · &nbsp; <a href="docs/release.md">v0.6.1</a>
+  &nbsp; · &nbsp; <a href="docs/release.md">v0.6.2</a>
   &nbsp; · &nbsp; <a href="README.tr.md">Türkçe</a>
 </p>
 
@@ -19,18 +19,24 @@
 
 <sub>“How do I mute the voice?” &nbsp;·&nbsp; Guide Mode in OpenDive Settings, shown with a scripted response.</sub>
 
-## 0.6.1 · Paint and Autonomous Mode
+## 0.6.2 · What changed on screen?
 
-**“Open Paint and draw a numbered clock.”** On Windows, OpenDive reuses the Paint window, fits the clock into a blank white area and checks for visible strokes. Select a dark pencil or brush. In Autonomous Mode with no custom instructions, this short request runs locally.
+After a click, typing, scroll, drag or key press, OpenDive checks for a visible response. In multi-step tasks the planner gets that feedback alongside the next screenshot. A repeat guard helps prevent duplicate input when nothing appears to happen.
 
-Routine searches and volume adjustments need fewer approvals. For sensitive actions, the approval card explains the potential impact in plain language. [Release notes](docs/release.md)
+| Before | After |
+|:---:|:---:|
+| <img width="246" src="docs/clock-before.png" alt="Missing face and digits reduced to lines"> | <img width="246" src="docs/clock-after.png" alt="Clock with twelve numbers and both hands"> |
+
+<sub>Test canvas that records only the start and end of each drag. To try it in Windows Paint, select a dark pencil or brush on a white canvas and say “Draw a numbered clock in Paint.”</sub>
+
+[Release notes](docs/release.md) · [Decision routing and learning](docs/desktop-integrations.md)
 
 ## Getting started
 
 | What would you like to do? | Where to start |
 | --- | --- |
 | **Use my ChatGPT account** | [Sign in with the official Codex CLI](docs/desktop-integrations.md) and choose Settings → ChatGPT. Your plan’s Codex eligibility and limits apply. |
-| **Click a button faster** | In **Fastest (Instant)** mode, try “Click Next.” When one enabled button matches exactly, OpenDive can select it without waiting for a model. |
+| **Click a button faster** | In Autonomous Mode with no custom instructions, try “Click Next.” When one enabled button matches exactly, OpenDive can select it without waiting for a model. |
 | **Connect a local MCP client** | Choose Settings → MCP → **Enable for session**. You approve each new task and each screenshot separately. |
 
 [Try your first command](docs/desktop-integrations.md) · [Optional Swift and Windows clients](native/README.md) · [Release notes](docs/release.md)
@@ -98,7 +104,7 @@ OpenDive sends screenshots, interface text, prompts and recent conversation to t
 
 For local inference, run a downloaded vision model in Ollama at `http://127.0.0.1:11434/v1` and select **Text only**. Automatic voice can use saved OpenAI or Gemini keys. Web Speech may use a remote service. Websites and approved tools can access the network independently.
 
-API keys are stored in the OS keyring. With launch learning enabled, OpenDive saves timing estimates and counts for known apps and sites in `learning-v1.json`. Turn learning off in Settings or choose **Reset Memory** to delete the estimates.
+API keys are stored in the OS keyring. With learning enabled, OpenDive saves timings and counts for known app launches, sites and interaction types in `learning-v1.json`. Turn learning off in Settings or choose **Reset Memory** to delete the estimates.
 
 </details>
 

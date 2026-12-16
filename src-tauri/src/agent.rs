@@ -1,3 +1,4 @@
+use crate::feedback::{Effect, Interaction, Probe};
 use crate::launch::{Launches, Outcome, Target};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -81,6 +82,7 @@ pub struct ConfirmationRequestEvent {
     pub run_id: u64,
     pub window_title: String,
     pub reasons: Vec<String>,
+    pub target_control: Option<String>,
     pub matched_keywords: Vec<String>,
     pub actions: Vec<AgentAction>,
     pub overlay_text: String,
@@ -710,6 +712,7 @@ pub struct AgentRuntime {
     pub capture_excluded: AtomicBool,
     history: Mutex<Vec<ConversationTurn>>,
     pub(crate) launches: Mutex<Launches>,
+    choices: StdMutex<crate::decide::Choices>,
     diagnostics: StdMutex<VecDeque<String>>,
     submissions: Mutex<()>,
     dedup: Arc<StdMutex<FrameDeduplicator>>,
@@ -739,6 +742,7 @@ impl AgentRuntime {
             capture_excluded: AtomicBool::new(false),
             history: Mutex::new(Vec::new()),
             submissions: Mutex::new(()),
+            choices: StdMutex::default(),
             diagnostics: StdMutex::new(VecDeque::new()),
             dedup: Arc::new(StdMutex::new(FrameDeduplicator::new())),
             llm: LlmClient::new(),
@@ -769,7 +773,11 @@ impl AgentRuntime {
         }
         rows.push_back(line);
     }
+    pub(crate) fn forget_choices(&self) {
+        *self.choices.lock().unwrap() = Default::default();
+    }
     pub async fn clear_history(&self) {
+        self.forget_choices();
         self.diagnostics.lock().unwrap().clear();
         self.history.lock().await.clear();
         self.dedup.lock().unwrap().invalidate();
@@ -986,6 +994,8 @@ impl AgentRuntime {
         let mut complete = false;
         let mut clock_drawn = false;
         let mut last_step_had_gui = false;
+        let mut last_effect: Option<Effect> = None;
+        let mut unverified_actions = Vec::new();
         let mut last_action_sig = String::new();
         let mut repeated_sig_count: usize = 0;
 
@@ -1002,6 +1012,8 @@ impl AgentRuntime {
                 pending_tool_outputs.clear();
                 clock_drawn = false;
                 last_step_had_gui = false;
+                last_effect = None;
+                unverified_actions.clear();
                 let mut hist = self.history.lock().await;
                 hist.push(ConversationTurn {
                     role: "user".to_string(),
@@ -1222,6 +1234,7 @@ impl AgentRuntime {
                         (t, wins)
                     }),
                 };
+                let probe = Probe::new(&rgba, bounds);
                 let mut dedup = dedup_arc.lock().unwrap();
                 let frame = dedup.process_rgba_with_som(
                     rgba,
@@ -1237,6 +1250,7 @@ impl AgentRuntime {
                     chosen_idx,
                     monitors,
                     visible_windows,
+                    probe,
                 ))
             })
             .await;
@@ -1248,7 +1262,7 @@ impl AgentRuntime {
                 }
             }
 
-            let (frame, ui_tree, chosen_idx, monitors, visible_windows) = match perception {
+            let (frame, ui_tree, chosen_idx, monitors, visible_windows, probe) = match perception {
                 Ok(Ok(tuple)) => tuple,
                 Ok(Err(err)) => {
                     self.emit_error(&app, step, format!("Ekran yakalama hatası: {err}"));
@@ -1313,6 +1327,15 @@ impl AgentRuntime {
                 observation.push_str(&format!("\n\n<tool_output>\n{tool_blob}\n</tool_output>"));
             }
 
+            if let Some(effect) = last_effect.take() {
+                observation.push_str(&format!(
+                    "\n\n<agent_feedback>{}</agent_feedback>",
+                    effect.prompt()
+                ));
+            }
+            if frame.changed {
+                unverified_actions.clear();
+            }
             let stuck_score = consecutive_unchanged.max(repeated_sig_count);
             if stuck_score >= 2 {
                 observation.push_str(
@@ -1391,9 +1414,21 @@ impl AgentRuntime {
                     serde_json::json!({"actions":[action],"done":false}).to_string(),
                 ))
             } else if step == 1 && !has_tool_output && !declines_launch(&active_goal) {
-                tokio::select! {
-                    _=step_token.cancelled()=>continue,
-                    result=crate::decide::decide(&current_settings,&active_goal,&ui_tree,&frame,&self.llm,self.secrets.as_ref())=>result
+                let learned = if current_settings.learning_enabled
+                    && current_settings.mode == AgentMode::Autonomous
+                    && current_settings.custom_instructions.trim().is_empty()
+                {
+                    self.choices.lock().unwrap().recall(&active_goal, &ui_tree)
+                } else {
+                    None
+                };
+                if learned.is_some() {
+                    learned
+                } else {
+                    tokio::select! {
+                        _=step_token.cancelled()=>continue,
+                        result=crate::decide::decide(&current_settings,&active_goal,&ui_tree,&frame,&self.llm,self.secrets.as_ref())=>result
+                    }
                 }
             } else {
                 None
@@ -1503,6 +1538,18 @@ impl AgentRuntime {
                 continue;
             }
             prepare_turn(&mut parsed, &active_goal, paint.is_some());
+            if crate::feedback::repeated_input(&unverified_actions, &parsed.actions) {
+                self.emit_error(
+                    &app,
+                    step,
+                    if is_tr {
+                        "Ekranda sonuç doğrulanamadı. Aynı girdiyi tekrar göndermedim."
+                    } else {
+                        "No visible result. I stopped before repeating input."
+                    },
+                );
+                break;
+            }
             let action_sig = serde_json::to_string(&parsed.actions).unwrap_or_default();
             if !parsed.actions.is_empty() && action_sig == last_action_sig {
                 repeated_sig_count += 1;
@@ -1579,7 +1626,7 @@ impl AgentRuntime {
                 &ui_tree.elements,
                 &ui_tree.window_title,
                 current_settings.confirm_sensitive_actions,
-                route == "decider" && mode_now == AgentMode::Autonomous,
+                matches!(route, "decider" | "learned") && mode_now == AgentMode::Autonomous,
             );
             if safety.blocked {
                 self.set_status(
@@ -1612,6 +1659,14 @@ impl AgentRuntime {
                         matched_keywords: vec![],
                         actions: vec![],
                         overlay_text: String::new(),
+                        target_control: match parsed.actions.as_slice() {
+                            [AgentAction::ClickElement { id, .. }] => ui_tree
+                                .elements
+                                .iter()
+                                .find(|e| e.id == *id)
+                                .map(|e| crate::ui_tree::redact_sensitive_text(&e.name)),
+                            _ => None,
+                        },
                     },
                 );
 
@@ -1634,6 +1689,9 @@ impl AgentRuntime {
                     continue;
                 }
                 if !approved {
+                    if route == "learned" {
+                        self.choices.lock().unwrap().forget(&active_goal, &ui_tree);
+                    }
                     complete = true;
                     break;
                 }
@@ -1661,18 +1719,28 @@ impl AgentRuntime {
             }
 
             // Input must still refer to the exact same control after any wait for approval.
-            if route != "planner" {
-                if let [AgentAction::ClickElement { id, .. }] = parsed.actions.as_slice() {
-                    let bounds = frame.monitor;
-                    let latest =
-                        tokio::task::spawn_blocking(move || read_active_ui_tree(&bounds)).await;
-                    if step_token.is_cancelled() {
+            if let [AgentAction::ClickElement { id, .. }] = parsed.actions.as_slice() {
+                let bounds = frame.monitor;
+                let latest =
+                    tokio::task::spawn_blocking(move || read_active_ui_tree(&bounds)).await;
+                if step_token.is_cancelled() {
+                    continue;
+                }
+                if !latest.is_ok_and(|live| crate::decide::unchanged(&ui_tree, &live, *id)) {
+                    if route == "planner" && !safety.blocked {
+                        pending_tool_outputs.push("The target changed before the click. No input was sent. Locate it again in the latest screenshot.".into());
                         continue;
                     }
-                    if !latest.is_ok_and(|live| crate::decide::unchanged(&ui_tree, &live, *id)) {
-                        self.emit_error(&app, step, "Control changed · Hedef değişti");
-                        break;
-                    }
+                    self.emit_error(
+                        &app,
+                        step,
+                        if is_tr {
+                            "Hedef değişti. Tıklama iptal edildi."
+                        } else {
+                            "The control changed. Click cancelled."
+                        },
+                    );
+                    break;
                 }
             }
             // 4. Execute ordered OS actions (chunking GUI segments & inline Computer-Use tools)
@@ -1848,15 +1916,9 @@ impl AgentRuntime {
                                     break 'steps;
                                 }
                             }
-                            let speed = if parsed
-                                .actions
-                                .iter()
-                                .any(|a| matches!(a, AgentAction::DrawClock { .. }))
-                            {
-                                crate::coords::MouseSpeed::Ultra
-                            } else {
-                                self.settings.read().await.mouse_speed
-                            };
+                            let speed = self.settings.read().await.mouse_speed;
+                            let clock_target =
+                                drawn_clock.as_ref().map(|(hwnd, pid, _, _)| (*hwnd, *pid));
                             let cancel_flag = Arc::clone(&step_ctrl.batch_cancel);
                             let auto_flag = Arc::clone(&self.coordinator.is_autonomous);
                             let b_copy = current_bounds;
@@ -1866,6 +1928,19 @@ impl AgentRuntime {
 
                             let batch_res = tokio::task::spawn_blocking(move || {
                                 let mut driver = EnigoInputDriver::new(original_hwnd)?;
+                                if let Some((hwnd, pid)) = clock_target {
+                                    return crate::clock::draw(
+                                        &seg,
+                                        &b_copy,
+                                        &cancel_flag,
+                                        &auto_flag,
+                                        &mut driver,
+                                        |arc| {
+                                            crate::clock::verify(hwnd, pid, chosen_idx, b_copy, arc)
+                                        },
+                                        is_tr,
+                                    );
+                                }
                                 let outcome = execute_batch(
                                     &seg,
                                     &b_copy,
@@ -2179,6 +2254,62 @@ impl AgentRuntime {
                 }
             }
 
+            let mut reaction = None;
+            let feedback_start = Instant::now();
+            if step_had_gui && !step_token.is_cancelled() {
+                if let Some(kind) = Interaction::from_batch(&parsed.actions) {
+                    let budget = if current_settings.learning_enabled {
+                        self.launches.lock().await.response_budget(kind)
+                    } else {
+                        240
+                    };
+                    let token = step_token.clone();
+                    // Capture locally without exposing the floating status card as evidence.
+                    let hidden = temporarily_hidden
+                        .then(|| app.get_webview_window("command-bar"))
+                        .flatten();
+                    if let Some(pill) = &hidden {
+                        let _ = pill.hide();
+                    }
+                    let effect = tokio::task::spawn_blocking(move || {
+                        probe.observe(chosen_idx, budget, &token)
+                    })
+                    .await
+                    .unwrap_or(Effect::Unknown);
+                    if let Some(pill) = hidden {
+                        platform_win::set_window_no_activate(&pill, true);
+                        let _ = pill.show();
+                    }
+                    if step_token.is_cancelled() {
+                        continue;
+                    }
+                    reaction = Some(effect);
+                    last_effect = Some(effect);
+                    if !matches!(effect, Effect::Changed(_)) {
+                        unverified_actions = parsed.actions.clone();
+                    }
+                    if current_settings.learning_enabled
+                        && self.settings.read().await.learning_enabled
+                    {
+                        self.launches.lock().await.observe_response(kind, effect);
+                        if matches!(route, "decider" | "learned")
+                            && safety.matched_keywords == ["uncertain_target"]
+                        {
+                            let mut hints = self.choices.lock().unwrap();
+                            if let ([AgentAction::ClickElement { id, .. }], Effect::Changed(_)) =
+                                (parsed.actions.as_slice(), effect)
+                            {
+                                hints.remember(&active_goal, &ui_tree, *id);
+                            } else {
+                                hints.forget(&active_goal, &ui_tree);
+                            }
+                        }
+                    }
+                }
+            }
+            if reaction.is_some() {
+                exec_ms += feedback_start.elapsed().as_millis() as u64;
+            }
             last_step_had_gui = step_had_gui;
 
             let payload_kb = frame.payload_bytes / 1024;
@@ -2223,6 +2354,18 @@ impl AgentRuntime {
             produced_tool_output |= !pending_tool_outputs.is_empty();
             let latest_mode = self.settings.read().await.mode;
             if route != "planner" && step_had_gui && !self.coordinator.has_pending_steering() {
+                if matches!(reaction, Some(Effect::Quiet | Effect::Unknown)) {
+                    self.emit_error(
+                        &app,
+                        step,
+                        if is_tr {
+                            "Ekrandaki değişikliği doğrulayamadım. İşlemi tekrarlamadım."
+                        } else {
+                            "Could not verify a visible response. I did not repeat the action."
+                        },
+                    );
+                    break;
+                }
                 complete = true;
                 break;
             }
@@ -2250,7 +2393,7 @@ impl AgentRuntime {
                 }
             }
 
-            if step_had_gui {
+            if step_had_gui && reaction.is_none() {
                 tokio::select! {
                     _ = step_token.cancelled() => {
                         if self.coordinator.is_aborted() || self.coordinator.current_run_id() != run_id {

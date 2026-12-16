@@ -8,7 +8,11 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::time::Duration;
+use std::{
+    collections::{hash_map::RandomState, VecDeque},
+    hash::BuildHasher,
+    time::Duration,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -119,6 +123,64 @@ fn ranked(raw: &str, options: &[&UiElementSummary], mode: AgentMode) -> Option<S
         .find(|el| el.id == choice.id && eligible(el))?;
     Some(click(el, mode, true))
 }
+/// Per-session hints for previously approved ambiguous button choices.
+/// Store only keyed digests. A hit still requires review and live revalidation.
+#[derive(Default)]
+pub struct Choices {
+    hash: RandomState,
+    rows: VecDeque<(u64, u64)>,
+}
+impl Choices {
+    fn key(&self, goal: &str, ui: &UiTreeSnapshot) -> Option<u64> {
+        let normalized = normalize(goal.trim_end_matches(['.', '!']));
+        let requested = target(&normalized)?;
+        if ui.window_title.trim().is_empty()
+            || ui.permission_warning.is_some()
+            || ui
+                .elements
+                .iter()
+                .any(|el| normalize(&el.name) == requested)
+        {
+            return None;
+        }
+        Some(
+            self.hash
+                .hash_one((&ui.platform, &ui.window_title, requested)),
+        )
+    }
+    fn label(&self, e: &UiElementSummary) -> u64 {
+        self.hash.hash_one((&e.name, &e.role))
+    }
+    pub fn forget(&mut self, goal: &str, ui: &UiTreeSnapshot) {
+        if let Some(k) = self.key(goal, ui) {
+            self.rows.retain(|(key, _)| *key != k);
+        }
+    }
+    pub fn remember(&mut self, goal: &str, ui: &UiTreeSnapshot, id: usize) {
+        let Some(key) = self.key(goal, ui) else {
+            return;
+        };
+        let Some(e) = ui.elements.iter().find(|e| e.id == id && eligible(e)) else {
+            return;
+        };
+        self.forget(goal, ui);
+        if self.rows.len() >= 64 {
+            self.rows.pop_front();
+        }
+        self.rows.push_back((key, self.label(e)));
+    }
+    pub fn recall(&self, goal: &str, ui: &UiTreeSnapshot) -> Option<(&'static str, String)> {
+        let key = self.key(goal, ui)?;
+        let (_, label) = self.rows.iter().find(|(k, _)| *k == key)?;
+        let mut matches = ui.elements.iter().filter(|e| self.label(e) == *label);
+        let e = matches.next()?;
+        if matches.next().is_some() || !eligible(e) {
+            return None;
+        }
+        Some(("learned", click(e, AgentMode::Autonomous, true)))
+    }
+}
+
 pub async fn decide(
     settings: &AppSettings,
     goal: &str,
@@ -127,14 +189,17 @@ pub async fn decide(
     client: &LlmClient,
     secrets: &dyn SecretStore,
 ) -> Option<(&'static str, String)> {
-    if settings.model_speed != ModelSpeed::Fastest
-        || !settings.custom_instructions.trim().is_empty()
+    if !settings.custom_instructions.trim().is_empty()
+        || (settings.mode == AgentMode::Guide && settings.model_speed != ModelSpeed::Fastest)
     {
         return None;
     }
     let goal = normalize(goal.trim_end_matches(['.', '!']));
     if let Some(plan) = local(&goal, settings.mode, &ui.elements) {
         return Some(("local", plan));
+    }
+    if settings.model_speed != ModelSpeed::Fastest {
+        return None;
     }
     let name = target(&goal)?;
     let provider = settings.active_provider.key();
@@ -177,7 +242,12 @@ pub fn unchanged(old: &UiTreeSnapshot, new: &UiTreeSnapshot, id: usize) -> bool 
             .find(|e| e.id == id)
             .is_some_and(|before| {
                 new.elements.iter().any(|after| {
-                    eligible(after)
+                    before.enabled
+                        && after.enabled
+                        && after.w > 0
+                        && after.h > 0
+                        && before.w == after.w
+                        && before.h == after.h
                         && before.id == after.id
                         && before.name == after.name
                         && before.role == after.role
@@ -222,6 +292,38 @@ mod tests {
             parse_agent_response(&local("delete tıkla", AgentMode::Guide, els).unwrap()).unwrap();
         assert!(guide.actions.is_empty() && guide.annotations.len() == 1);
         assert!(local("click delete", AgentMode::Autonomous, &[e.clone(), e]).is_none());
+    }
+    #[test]
+    fn recalled_control_is_unique_relocated_and_always_reviewed() {
+        let mut ui = UiTreeSnapshot {
+            window_title: "Example".into(),
+            platform: "Test".into(),
+            elements: vec![element()],
+            capture_ms: 0,
+            permission_warning: None,
+        };
+        let mut hints = Choices::default();
+        hints.remember("Click remove", &ui, 7);
+        ui.elements[0].id = 42;
+        ui.elements[0].x += 15;
+        let (_, text) = hints.recall("click remove", &ui).unwrap();
+        let parsed = parse_agent_response(&text).unwrap();
+        assert!(parsed.requires_confirmation);
+        assert!(matches!(
+            parsed.actions.as_slice(),
+            [AgentAction::ClickElement { id: 42, .. }]
+        ));
+        ui.window_title = "Another".into();
+        assert!(hints.recall("click remove", &ui).is_none());
+        ui.window_title = "Example".into();
+        ui.elements.push(element());
+        assert!(hints.recall("click remove", &ui).is_none());
+        ui.elements.pop();
+        ui.elements[0].enabled = false;
+        assert!(hints.recall("click remove", &ui).is_none());
+        ui.elements[0].enabled = true;
+        hints.forget("click remove", &ui);
+        assert!(hints.recall("click remove", &ui).is_none());
     }
     #[test]
     fn restricted_choice_cannot_return_actions() {
@@ -330,6 +432,15 @@ mod integration {
         let choose = async |cfg: &AppSettings, goal: &str| {
             decide(cfg, goal, &ui, &frame, &client, &store).await
         };
+        let mut balanced = settings.clone();
+        balanced.model_speed = ModelSpeed::Balanced;
+        assert_eq!(
+            choose(&balanced, "Click Next page").await.unwrap().0,
+            "local"
+        );
+        assert!(choose(&balanced, "Click Next").await.is_none());
+        balanced.custom_instructions = "Check context first".into();
+        assert!(choose(&balanced, "Click Next page").await.is_none());
         assert!(choose(&settings, "click next").await.is_none());
         assert_eq!(
             choose(&settings, "click next page").await.unwrap().0,

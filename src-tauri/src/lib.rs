@@ -6,6 +6,7 @@ pub mod coords;
 mod decide;
 #[cfg(all(test, target_os = "windows"))]
 mod desktop_timing;
+mod feedback;
 pub mod input;
 pub mod keys;
 mod launch;
@@ -152,6 +153,9 @@ async fn save_settings_cmd(
         )
     };
 
+    if !pub_dto.learning_enabled {
+        state.runtime.forget_choices();
+    }
     if prev_mode != AgentMode::Guide && new_mode == AgentMode::Guide {
         state.runtime.switch_to_guide(&app).await;
     } else {

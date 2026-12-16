@@ -873,13 +873,13 @@ export function SettingsWindow() {
               }
             />
             {draft.language === "tr"
-              ? "Açılış sürelerini bu cihazda öğren"
-              : "Learn launch times on this device"}
+              ? "Açılış ve ekran tepki sürelerini cihazda öğren"
+              : "Learn launch and screen response times on this device"}
           </label>
           <p className="text-white/65">
             {draft.language === "tr"
-              ? "Uygulama · hazır olma sayısı · ortalama süre · bekleme sınırı. Belleği Sıfırla ile silinir."
-              : "App · ready count · average · timeout. Reset memory clears these samples."}
+              ? "Süreler ve sayaçlar cihazda saklanır. Onayladığınız düğme önerileri yalnızca bu oturumda hatırlanır ve tekrar onay gerektirir. Belleği Sıfırla ile ikisini de silebilirsiniz."
+              : "Only timings and counts are saved locally. Approved button suggestions last for this session and need approval each time. Reset Memory clears both."}
           </p>
           <details>
             <summary className="cursor-pointer">

@@ -173,6 +173,7 @@ export interface ConfirmationRequestEvent {
   run_id: number;
   window_title: string;
   reasons: string[];
+  target_control?: string | null;
   matched_keywords: string[];
   actions: AgentAction[];
   overlay_text: string;

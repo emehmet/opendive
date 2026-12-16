@@ -724,6 +724,11 @@ export function CommandBar() {
                 {confirmation.overlay_text}
               </p>
             )}
+            {confirmation.target_control && !hasActionPayload(confirmation.target_control) && (
+              <p className="text-xs text-white/90">
+                {t.targetControl}: <bdi>{confirmation.target_control}</bdi>
+              </p>
+            )}
             {confirmation.window_title && !hasActionPayload(confirmation.window_title) && (
               <p className="text-[10px] text-white/70">
                 {t.targetWindow}: {confirmation.window_title}

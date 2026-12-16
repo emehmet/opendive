@@ -79,14 +79,15 @@ with sync_playwright() as p:
     page.wait_for_function("window.resolved !== undefined")
     assert page.evaluate('resolved.id===11 && resolved.approved===true')
     page.evaluate(
-        """fire("agent:confirmation-required",{id:4,run_id:1,reasons:["General reason","Second reason"],actions:[{type:"type_text",text:"Test output"}],window_title:"Test title",overlay_text:"Plan"})"""
+        """fire("agent:confirmation-required",{id:4,run_id:1,reasons:["General reason","Second reason"],actions:[{type:"type_text",text:"Test output"}],window_title:"Test title",target_control:"Next page",overlay_text:"Plan"})"""
     )
     page.wait_for_timeout(200)
     print("confirm", page.locator("body").inner_text())
     assert "Second reason" in page.locator("body").inner_text()
+    assert "Next page" in page.locator("body").inner_text()
     assert "Test output" not in page.locator("body").inner_text()
     assert "type_text" not in page.locator("body").inner_text()
-    page.evaluate("""fire("agent:confirmation-required",{id:5,run_id:2,reasons:["A system command could change files or settings."],actions:[{type:"run_shell",command:"powershell sensitive"}],window_title:"Paint",overlay_text:"raw model output"})""")
+    page.evaluate("""fire("agent:confirmation-required",{id:5,run_id:2,reasons:["A system command could change files or settings."],actions:[{type:"run_shell",command:"powershell sensitive"}],window_title:"Paint",target_control:"powershell -Command private",overlay_text:"raw model output"})""")
     page.get_by_text("A system command could change files or settings.",exact=True).wait_for()
     body=page.locator("body").inner_text()
     assert all(s not in body for s in ["powershell", "run_shell", "raw model output", "{"])

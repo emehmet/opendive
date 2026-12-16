@@ -1,6 +1,6 @@
-# OpenDive 0.6.1 kurulum kılavuzu
+# OpenDive 0.6.2 kurulum kılavuzu
 
-[Windows EXE](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.1/OpenDive_0.6.1_x64-setup.exe) · [Windows MSI](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.1/OpenDive_0.6.1_x64_en-US.msi) · [macOS Universal](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.1/OpenDive_0.6.1_universal.dmg) · [SHA-256](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.1/SHA256SUMS.txt) · [English](desktop-integrations.md)
+[Windows EXE](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.2/OpenDive_0.6.2_x64-setup.exe) · [Windows MSI](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.2/OpenDive_0.6.2_x64_en-US.msi) · [macOS Universal](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.2/OpenDive_0.6.2_universal.dmg) · [SHA-256](https://github.com/hasanyahsitr/opendive/releases/download/v0.6.2/SHA256SUMS.txt) · [English](desktop-integrations.md)
 
 Windows için EXE veya MSI dosyalarından birini seçin. Mac’te DMG dosyasını açın. Güncellerken önce çalışan OpenDive’ı kapatın. Paketlerde yayıncı imzası ve Apple noter onayı yok. İndirdiğiniz dosyanın SHA-256 değerini kontrol edin. İlk denemede özel pencereleri kapatın ve Rehber Modu’nu seçin.
 
@@ -34,15 +34,24 @@ CLI bulunamazsa güncel bir yerel kurulum kullanın. Gerekirse `OPENDIVE_CODEX_B
 
 ## Hızlı kararları nasıl kontrol ederim?
 
-**En Hızlı (Anlık)** seçeneğini açın. Kişisel talimatlar boşken ilk adımda aşağıdaki karar yolları denenir. Tanılama kaydında görev numarasının yanında hangi yolun kullanıldığını görebilirsiniz.
+Kişisel talimatlar boşken otonom moddaki tam düğme eşleşmeleri ve basit kaydırmalar her iki hız ayarında da cihazda işlenebilir. İsteğe bağlı ikinci model **En Hızlı (Anlık)** ayarındadır. Tanılama kaydında görev numarasının yanında hangi yolun kullanıldığını görebilirsiniz.
 
 | Kayıt | Ne zaman seçilir? | Ne yapar? |
 |---|---|---|
 | `local` | Otonom modda “aşağı kaydır” veya arayüz ağacında tek bir etkin “İleri” düğmesi varken “İleri tıkla” | Bu karar için model çağrısını atlar. Rehber modunda tıklama hedefini işaretler. |
 | `decider` | Kısa bir tıklama talebinde tam eşleşme yoksa ve ikinci bir model seçilmişse | Aynı sağlayıcının hızlı modeli en fazla 48 görünür seçenekten bir kimlik seçebilir. Otonom tıklama öncesi onay gerekir. |
+| `learned` | Aynı oturum ve pencerede onayladığınız seçenek benzersiz bir düğmeyle eşleşirse | Hedef yeniden bulunur ve tekrar onay istenir. |
 | `planner` | Çok adımlı iş, uygun hedef bulunamaması, geçersiz seçim veya zaman aşımı | Ana model görevi mevcut kurallarla planlar. |
 
 **Hızlı karar modeli** alanını boş bırakmak yerel kuralları korur. Ayrı bir model seçerseniz ekran bilgileri bu modele de gönderilebilir. İkinci modelin bekleme sınırı 1,6 saniyedir. Bu süre aşılırsa ana modele dönülür ve toplam süre uzayabilir. Tıklama öncesi kontrolün yeri, adı, rolü veya pencere başlığı değişmişse işlem durur. Yerel kararın atladığı kısım model çağrısıdır. Ekran okuma ve giriş süreleri devam eder.
+
+## OpenDive neyi öğreniyor?
+
+- **Cihazda** uygulama açılışları ve beş işlem türü için süreler ve sayaçlar tutulur. Üç görsel tepkiden sonra o işlem türünün bekleme sınırı süreye göre ayarlanır. İki ardışık sonuçsuz denemede ölçüm sıfırlanır.
+- **Oturumda** hızlı modelin önerdiği ve onayladığınız belirsiz düğme seçimlerinden sonra ekran değişirse en fazla 64 eşleşme hatırlanır. Geçici anahtarlar pencere başlığı, istek ve denetim bilgilerinden türetilir. Aynı komut tekrarlandığında eski koordinatlar kullanılmaz. Yeni onay gerekir.
+- **Ayarlar** üzerinden öğrenmeyi kapatabilir veya **Belleği Sıfırla** ile iki tür kaydı da silebilirsiniz. Öğrenme dosyasına ekran görüntüsü, yazdığınız metin veya komut geçmişi kaydedilmez. Seçtiğiniz modele gönderilen görevler ve ekran görüntüleri için sağlayıcının kuralları geçerlidir.
+
+Ekrandaki değişiklik bir ipucudur. Hareketli sayfalar bu kontrolü yanıltabilir. Çok adımlı görevlerde ana model yeni görüntüyü inceleyerek devam eder. Model ağırlıkları değişmez.
 
 ## Yerel MCP bağlantısı
 

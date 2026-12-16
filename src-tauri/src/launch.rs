@@ -1,5 +1,5 @@
 //! One launch per target and task, including requests arriving through voice shortcuts.
-//! Only timing samples for built-in application categories are persisted.
+//! Persist only timings for built-in application and interaction categories.
 use crate::{
     platform_win::{self, WindowInfo},
     schema::AgentAction,
@@ -188,6 +188,13 @@ impl Sample {
             }
         }
     }
+    fn response_budget(&self) -> u64 {
+        if self.successes >= 3 && self.misses == 0 {
+            self.latency_ms.saturating_mul(3).clamp(105, 420)
+        } else {
+            240
+        }
+    }
     fn budget(&self) -> u64 {
         if self.successes >= 3 && self.misses == 0 {
             self.latency_ms.saturating_mul(2).clamp(600, 5000)
@@ -237,7 +244,11 @@ impl Launches {
                     "{k} · {} ✓ · {} ms · {} ms",
                     s.successes,
                     s.latency_ms,
-                    s.budget()
+                    if k.starts_with("ui:") {
+                        s.response_budget()
+                    } else {
+                        s.budget()
+                    }
                 )
             })
             .collect::<Vec<_>>();
@@ -264,10 +275,30 @@ impl Launches {
         if target.labels.is_empty() {
             return;
         }
+        self.save_sample(target.key.clone(), ms);
+    }
+    pub fn response_budget(&self, action: crate::feedback::Interaction) -> u64 {
         self.samples
-            .entry(target.key.clone())
-            .or_default()
-            .observe(ms);
+            .get(action.key())
+            .map(Sample::response_budget)
+            .unwrap_or(240)
+    }
+    pub fn observe_response(
+        &mut self,
+        action: crate::feedback::Interaction,
+        effect: crate::feedback::Effect,
+    ) {
+        use crate::feedback::Effect;
+        match effect {
+            Effect::Changed(ms) => self.save_sample(action.key().into(), Some(ms)),
+            Effect::Quiet if self.samples.contains_key(action.key()) => {
+                self.save_sample(action.key().into(), None)
+            }
+            _ => {}
+        }
+    }
+    fn save_sample(&mut self, key: String, ms: Option<u64>) {
+        self.samples.entry(key).or_default().observe(ms);
         if let Ok(bytes) = serde_json::to_vec(&self.samples) {
             if let Err(err) = crate::settings::write_private(&self.path, &bytes) {
                 tracing::warn!("Learning save failed: {err}");
@@ -471,6 +502,25 @@ mod tests {
             .unwrap()
             .unwrap()
     }
+    #[test]
+    fn response_timings_are_bounded_persistent_and_resettable() {
+        use crate::feedback::{Effect, Interaction::*};
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("times.json");
+        let mut l = Launches::new(file.clone());
+        for _ in 0..3 {
+            l.observe_response(Click, Effect::Changed(31));
+        }
+        let mut l = Launches::new(file.clone());
+        assert_eq!(l.response_budget(Click), 105);
+        assert_eq!(l.response_budget(Type), 240);
+        l.observe_response(Click, Effect::Quiet);
+        assert_eq!(l.response_budget(Click), 240);
+        l.reset().unwrap();
+        assert!(!file.exists());
+        assert!(l.summary().is_empty());
+    }
+
     #[test]
     fn seven_youtube_and_three_paint_requests_only_reserve_once_each() {
         let mut l = Launches::new(PathBuf::new());

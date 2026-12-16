@@ -51,9 +51,9 @@ pub fn paths(
         })
     };
     stroke(
-        (0..=96)
+        (0..=64)
             .map(|i| {
-                let (a, b) = radial(i as f64 / 96., 1.);
+                let (a, b) = radial(i as f64 / 64., 1.);
                 point(a, b)
             })
             .collect(),
@@ -285,29 +285,152 @@ pub fn prepare(
     fit_blank(&img, &b, &win, &requested)
 }
 
-/// Check that the outline actually left ink, without retrying on a changed canvas.
+/// Some Paint input paths only preserve the press and release coordinates.
+/// A closed drag then vanishes and every digit turns into its chord. Keep each
+/// edge independent, while retaining the original geometry for verification.
+fn edges(strokes: &[AgentAction]) -> Vec<AgentAction> {
+    let mut result = Vec::new();
+    for stroke in strokes {
+        if let AgentAction::DragPath { points, .. } = stroke {
+            for pair in points.windows(2).filter(|p| p[0] != p[1]) {
+                result.push(AgentAction::DragPath {
+                    points: pair.to_vec(),
+                    label: None,
+                });
+            }
+        }
+    }
+    result
+}
+
+/// Check the first 45 degrees before sending the rest. Do not retry or undo
+/// on an unknown canvas. Use the usual cancellation, focus and takeover guards.
+pub fn draw(
+    strokes: &[AgentAction],
+    bounds: &crate::coords::MonitorBounds,
+    cancel: &std::sync::atomic::AtomicBool,
+    autonomous: &std::sync::atomic::AtomicBool,
+    driver: &mut dyn crate::input::InputDriver,
+    check: impl FnOnce(&[AgentAction]) -> bool,
+    tr: bool,
+) -> Result<crate::input::BatchOutcome, String> {
+    use crate::input::{execute_batch, BatchOutcome};
+    use std::sync::atomic::Ordering;
+    let lines = edges(strokes);
+    if lines.len() < 8 {
+        return Err("Invalid clock geometry".into());
+    }
+    let (arc, rest) = lines.split_at(8);
+    let run = |batch: &[AgentAction], d: &mut dyn crate::input::InputDriver| {
+        execute_batch(
+            batch,
+            bounds,
+            crate::coords::MouseSpeed::Ultra,
+            cancel,
+            autonomous,
+            Some(1),
+            d,
+            &mut |_| {},
+        )
+    };
+    let first = run(arc, driver)?;
+    if !matches!(first, BatchOutcome::Completed { .. }) {
+        return Ok(first);
+    }
+    let pos = driver.cursor_location().ok();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let stopped = || cancel.load(Ordering::SeqCst) || !autonomous.load(Ordering::SeqCst);
+    let visible = !stopped() && check(arc);
+    if stopped() {
+        return Ok(BatchOutcome::Cancelled {
+            executed: arc.len(),
+        });
+    }
+    if !visible {
+        return Err(if tr {
+            "İlk yay görünmedi. Paint’te koyu renkli kalem veya fırça seçin."
+        } else {
+            "First arc missing. Select a dark pencil or brush in Paint."
+        }
+        .into());
+    }
+    if let (Some((x, y)), Ok((u, v))) = (pos, driver.cursor_location()) {
+        if x.abs_diff(u) > 35 || y.abs_diff(v) > 35 {
+            return Ok(BatchOutcome::UserTakeover {
+                executed: arc.len(),
+            });
+        }
+    }
+    Ok(match run(rest, driver)? {
+        BatchOutcome::Completed { .. } => BatchOutcome::Completed {
+            executed: lines.len(),
+        },
+        BatchOutcome::Cancelled { executed } => BatchOutcome::Cancelled {
+            executed: executed + arc.len(),
+        },
+        BatchOutcome::UserTakeover { executed } => BatchOutcome::UserTakeover {
+            executed: executed + arc.len(),
+        },
+    })
+}
+
+/// Sample the interiors too. Checking only vertices would accept isolated dots.
 fn ink_visible(
     img: &image::RgbaImage,
     b: &crate::coords::MonitorBounds,
-    outline: &[AnnotationPoint],
+    points: &[AnnotationPoint],
 ) -> bool {
-    if outline.is_empty() || img.dimensions() != (b.width, b.height) {
+    if points.len() < 2 || img.dimensions() != (b.width, b.height) {
         return false;
     }
-    let hits = outline
-        .iter()
-        .filter(|p| {
-            let (x, y) = crate::coords::normalized_to_screen(p.x, p.y, b);
-            let (x, y) = (x - b.origin_x, y - b.origin_y);
-            (y - 4..=y + 4).any(|py| {
-                (x - 4..=x + 4).any(|px| {
-                    img.get_pixel_checked(px as u32, py as u32)
-                        .is_some_and(|pixel| pixel.0[..3].iter().any(|v| *v < 210))
-                })
+    let screen = |p: &AnnotationPoint| {
+        let (x, y) = crate::coords::normalized_to_screen(p.x, p.y, b);
+        (x - b.origin_x, y - b.origin_y)
+    };
+    let ink = |x: i32, y: i32| {
+        (y - 2..=y + 2).any(|py| {
+            (x - 2..=x + 2).any(|px| {
+                img.get_pixel_checked(px as u32, py as u32)
+                    .is_some_and(|pixel| pixel.0[..3].iter().any(|v| *v < 210))
             })
         })
-        .count();
-    hits * 3 >= outline.len() * 2
+    };
+    let mut hits = 0;
+    let mut samples = 0;
+    for edge in points.windows(2) {
+        let (x, y) = screen(&edge[0]);
+        let (u, v) = screen(&edge[1]);
+        let n = ((u - x).abs().max((v - y).abs()) / 4).max(2);
+        for i in 0..=n {
+            hits += i32::from(ink(x + (u - x) * i / n, y + (v - y) * i / n));
+            samples += 1;
+        }
+    }
+    hits * 5 >= samples * 4
+}
+
+fn visible(
+    img: &image::RgbaImage,
+    b: &crate::coords::MonitorBounds,
+    strokes: &[AgentAction],
+) -> bool {
+    // A solid fill would also match every ink sample. Check a point just
+    // inside the top of the face, away from the numbers and the hands.
+    let Some(AgentAction::DragPath { points, .. }) = strokes.first() else {
+        return false;
+    };
+    let Some(top) = points.first() else {
+        return false;
+    };
+    let (x, y) = crate::coords::normalized_to_screen(top.x, top.y, b);
+    let gap = (x - b.origin_x + 9, y - b.origin_y + 10);
+    let clean = img
+        .get_pixel_checked(gap.0 as u32, gap.1 as u32)
+        .is_some_and(|p| p.0[..3].iter().all(|v| *v >= 240));
+    clean
+        && strokes
+            .iter()
+            .all(|a| matches!(a,AgentAction::DragPath{points,..} if ink_visible(img,b,points)))
 }
 
 pub fn verify(
@@ -331,10 +454,7 @@ pub fn verify(
                     && w.is_foreground
                     && crate::platform_win::is_paint_window(w)
             })
-        && !strokes.is_empty()
-        && strokes
-            .iter()
-            .all(|a| matches!(a,AgentAction::DragPath{points,..} if ink_visible(&img,&b,points)))
+        && visible(&img, &b, strokes)
 }
 
 #[cfg(test)]
@@ -416,7 +536,8 @@ mod tests {
             let (x, y) = crate::coords::normalized_to_screen(p.x, p.y, &b);
             img.put_pixel((x - b.origin_x) as u32, y as u32, dark);
         }
-        assert!(ink_visible(&img, &b, points));
+        // Sparse dots around a circle are not a continuous outline.
+        assert!(!ink_visible(&img, &b, points));
         w.minimized = true;
         assert!(fit_blank(&img, &b, &w, &request).is_none());
         w.minimized = false;
@@ -428,7 +549,7 @@ mod tests {
     #[test]
     #[ignore = "Requires a private Xvfb server. Run sh tests/test_clock.sh"]
     fn clock_canvas() {
-        use crate::input::{execute_batch, BatchOutcome, EnigoInputDriver};
+        use crate::input::{BatchOutcome, EnigoInputDriver};
         use std::{
             io::{BufRead, BufReader},
             process::{Command, Stdio},
@@ -471,30 +592,43 @@ mod tests {
             },
         )
         .unwrap();
+        let probe = crate::feedback::Probe::new(&before, b);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        assert_eq!(
+            probe.observe(0, 105, &cancel),
+            crate::feedback::Effect::Quiet
+        );
         let mut driver = EnigoInputDriver::new(None).unwrap();
         let start = Instant::now();
-        let outcome = execute_batch(
+        let outcome = draw(
             &strokes,
             &b,
-            crate::coords::MouseSpeed::Ultra,
             &AtomicBool::new(false),
             &AtomicBool::new(true),
-            None,
             &mut driver,
-            &mut |_| {},
-        )
-        .unwrap();
-        println!("{} strokes in {:?}", strokes.len(), start.elapsed());
+            |arc| {
+                let (partial, ..) = crate::capture::capture_monitor_raw(Some(0), None).unwrap();
+                visible(&partial, &b, arc)
+            },
+            false,
+        );
+        println!("{} edges in {:?}", edges(&strokes).len(), start.elapsed());
         std::thread::sleep(Duration::from_millis(150));
+        let reaction = probe.observe(0, 240, &cancel);
         let (after, ..) = crate::capture::capture_monitor_raw(Some(0), None).unwrap();
+        if let Some(path) = std::env::var_os("OD_CLOCK_SNAPSHOT") {
+            after.save(path).unwrap();
+        }
         child.kill().unwrap();
         child.wait().unwrap();
+        assert!(matches!(reaction, crate::feedback::Effect::Changed(_)));
         assert_eq!(
-            outcome,
+            outcome.unwrap(),
             BatchOutcome::Completed {
-                executed: strokes.len()
+                executed: edges(&strokes).len()
             }
         );
+        assert!(visible(&after, &b, &strokes));
         for a in strokes {
             let AgentAction::DragPath { points, label } = a else {
                 panic!()
@@ -502,6 +636,43 @@ mod tests {
             assert!(!ink_visible(&before, &b, &points));
             assert!(ink_visible(&after, &b, &points), "missing {label:?}");
         }
+    }
+
+    #[test]
+    fn closed_face_and_digits_keep_all_edges_when_only_endpoints_arrive() {
+        let plan = paths(500, 500, 175, 10, 10, 1.).unwrap();
+        let lines = edges(&plan);
+        assert!(lines.iter().all(|a| matches!(a,AgentAction::DragPath{points,..} if points.len()==2 && points[0]!=points[1])));
+        let b = crate::coords::MonitorBounds {
+            width: 1000,
+            height: 1000,
+            ..Default::default()
+        };
+        let mut img = image::RgbaImage::from_pixel(1000, 1000, image::Rgba([255; 4]));
+        let render = |img: &mut image::RgbaImage, actions: &[AgentAction]| {
+            for action in actions {
+                let AgentAction::DragPath { points, .. } = action else {
+                    panic!()
+                };
+                let coord = |p: &AnnotationPoint| crate::coords::normalized_to_screen(p.x, p.y, &b);
+                let (x, y) = coord(&points[0]);
+                let (u, v) = coord(points.last().unwrap());
+                for i in 0..=256 {
+                    img.put_pixel(
+                        (x + (u - x) * i / 256) as u32,
+                        (y + (v - y) * i / 256) as u32,
+                        image::Rgba([0; 4]),
+                    );
+                }
+            }
+        };
+        render(&mut img, &plan);
+        assert!(!visible(&img, &b, &plan));
+        img.fill(255);
+        render(&mut img, &lines);
+        assert!(visible(&img, &b, &plan));
+        img.fill(0);
+        assert!(!visible(&img, &b, &plan));
     }
 
     #[test]

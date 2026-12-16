@@ -1,4 +1,5 @@
 """Minimal white canvas for the isolated Xvfb input test."""
+import os
 import tkinter as tk
 
 root = tk.Tk()
@@ -22,7 +23,9 @@ def draw(event):
 
 
 canvas.bind("<ButtonPress-1>", begin)
-canvas.bind("<B1-Motion>", draw)
+# Reproduce a canvas that only observes button-down and button-up.
+if not os.getenv("OD_CLOCK_ENDPOINTS_ONLY"):
+    canvas.bind("<B1-Motion>", draw)
 canvas.bind("<ButtonRelease-1>", draw)
 root.update()
 print("ready", flush=True)

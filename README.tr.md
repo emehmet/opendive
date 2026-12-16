@@ -1,10 +1,10 @@
 ![OpenDive](docs/opendive.jpg)
 
 <p align="center">
-  <a href="https://github.com/hasanyahsitr/opendive/releases/download/v0.6.1/OpenDive_0.6.1_x64-setup.exe"><b>↓ Windows x64</b></a>
-  &nbsp; · &nbsp; <a href="https://github.com/hasanyahsitr/opendive/releases/download/v0.6.1/OpenDive_0.6.1_universal.dmg"><b>↓ macOS Universal</b></a>
+  <a href="https://github.com/hasanyahsitr/opendive/releases/download/v0.6.2/OpenDive_0.6.2_x64-setup.exe"><b>↓ Windows x64</b></a>
+  &nbsp; · &nbsp; <a href="https://github.com/hasanyahsitr/opendive/releases/download/v0.6.2/OpenDive_0.6.2_universal.dmg"><b>↓ macOS Universal</b></a>
   &nbsp; · &nbsp; <a href="docs/desktop-integrations.tr.md">Kurulum</a>
-  &nbsp; · &nbsp; <a href="docs/release.md">v0.6.1</a>
+  &nbsp; · &nbsp; <a href="docs/release.md">v0.6.2</a>
   &nbsp; · &nbsp; <a href="README.md">English</a>
 </p>
 
@@ -19,18 +19,24 @@
 
 <sub>“Sesli yanıtı nasıl kapatırım?” &nbsp;·&nbsp; Bu örnekte OpenDive’ın ayarlar ekranı ve önceden hazırlanmış bir yanıt kullanıldı.</sub>
 
-## 0.6.1 · Paint ve otonom mod
+## 0.6.2 · Ekranda ne değişti?
 
-**“Paint aç ve rakamlı saat çiz.”** OpenDive Windows’ta açık Paint penceresini bulur, saati boş beyaz alana sığdırır ve çizginin görünüp görünmediğini kontrol eder. Koyu renkli kalem veya fırça seçin. Bu kısa komut, özel talimat yoksa otonom modda yerel olarak işlenir.
+OpenDive bir tıklama, yazma, kaydırma, sürükleme veya klavye işleminden sonra ekranı yeniden kontrol eder. Çok adımlı görevlerde model, yeni görüntüyle birlikte önceki işlemin ekranda bir değişiklik oluşturup oluşturmadığını da görür. Görünür tepki yoksa aynı girdinin yanlışlıkla tekrarlanmasını önleyen bir kontrol devreye girer.
 
-Arama ve ses ayarı gibi günlük işlemlerde daha az onay görürsünüz. Önemli işlemlerde kart, olası etkiyi Türkçe açıklar. [Sürüm notları](docs/release.md)
+| Önce | Şimdi |
+|:---:|:---:|
+| <img width="246" src="docs/clock-before.png" alt="Çember görünmüyor ve rakamların yerinde çizgiler var"> | <img width="246" src="docs/clock-after.png" alt="Rakamları ve ibreleri görünen saat"> |
+
+<sub>Fare hareketinin yalnızca başlangıç ve bitiş noktalarını kaydeden bir test tuvali. Windows Paint’te denemek için beyaz tuvalde koyu renkli kalem veya fırça seçin ve “Paint’te rakamlı saat çiz” deyin.</sub>
+
+[Sürüm notları](docs/release.md) · [Karar yolları ve öğrenme](docs/desktop-integrations.tr.md)
 
 ## İlk adımlar
 
 | Ne yapmak istiyorsunuz? | Nereden başlamalı? |
 | --- | --- |
 | **ChatGPT hesabımı kullanmak** | [Codex CLI ile giriş yapın](docs/desktop-integrations.tr.md), ardından Ayarlar → ChatGPT’yi seçin. Planınızın Codex erişimi ve kullanım sınırları geçerlidir. |
-| **Bir düğmeye daha hızlı tıklamak** | **En Hızlı (Anlık)** modunda “İleri tıkla” deyin. Tek bir etkin düğme tam eşleşirse OpenDive model yanıtını beklemeden hedefi seçer. |
+| **Bir düğmeye daha hızlı tıklamak** | Otonom modda özel talimatlar boşken “İleri tıkla” deyin. Tek bir etkin düğme tam eşleşirse OpenDive model yanıtını beklemeden hedefi seçer. |
 | **Yerel bir MCP istemcisi bağlamak** | Ayarlar → MCP → **Bu oturumda aç** yolunu izleyin. Her yeni görev ve her ekran paylaşımı için ayrı onay verirsiniz. |
 
 [İlk komutu deneyin](docs/desktop-integrations.tr.md) · [Swift ve Windows istemcileri](native/README.md) · [Freefall incelemesi](docs/freefall-inceleme.tr.md)
@@ -68,7 +74,7 @@ Her işlemi iki ayarda da 20 kez çalıştırdık. Ölçüm, sanal Linux masaüs
 
 GitHub’ın Windows test makinesinde her işlemi 20 kez ölçtük. Beş sistem sorgusu, ısınma turlarıyla birlikte toplam **105 çağrıda 72,6 saniye** sürdü. Pencere testinde her seferinde aynı pencerenin öne geldiğini doğruladık. Bu süreler OpenDive’ın ilgili aracı çalıştırdığı aşamayı kapsıyor.
 
-[Ölçüm yöntemi ve ham veriler](docs/benchmarks/README.md) · [0.6.1 sürüm notları](docs/release.md) · [Test raporu](docs/test-raporu.tr.md)
+[Ölçüm yöntemi ve ham veriler](docs/benchmarks/README.md) · [0.6.2 sürüm notları](docs/release.md) · [Test raporu](docs/test-raporu.tr.md)
 
 ## İlk kullanım
 
@@ -98,7 +104,7 @@ OpenDive ekran görüntüsünü, arayüz metinlerini, komutunuzu ve yakın konu�
 
 Yerel kullanım için indirdiğiniz bir görüntü modelini Ollama’da çalıştırın. Sunucu adresini `http://127.0.0.1:11434/v1`, ses motorunu **Yalnızca metin** olarak seçin. Otomatik ses seçeneği kayıtlı Gemini veya OpenAI anahtarlarını kullanabilir. Web Speech uzak bir hizmete bağlanabilir. Açtığınız siteler ve onayladığınız araçlar ayrıca internete erişebilir.
 
-API anahtarları işletim sisteminin anahtarlığında saklanır. Açılış sürelerini öğrenme özelliği, tanınan uygulama ve sitelerin sürelerini ve sayaçlarını `learning-v1.json` dosyasına kaydeder. Ayarlar’dan öğrenmeyi kapatabilir veya **Belleği Sıfırla** ile kayıtları silebilirsiniz.
+API anahtarları işletim sisteminin anahtarlığında saklanır. Öğrenme açıksa OpenDive, bilinen uygulama ve sitelerin açılış süreleriyle işlem türlerine ait tepki sürelerini ve sayaçları `learning-v1.json` dosyasına kaydeder. Ayarlar’dan öğrenmeyi kapatabilir veya **Belleği Sıfırla** ile kayıtları silebilirsiniz.
 
 </details>
 
