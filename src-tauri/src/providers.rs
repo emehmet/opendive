@@ -1,4 +1,6 @@
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -256,6 +258,35 @@ STRICT JSON ONLY:
     )
 }
 
+/// Gemini models from most to least expensive. A busy model is only ever
+/// replaced by a later entry, so a fallback never raises the price per token.
+const GEMINI_FALLBACKS: &[&str] = &[
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+];
+/// How long an overloaded model is skipped, so later steps do not wait on it again.
+const BUSY_MODEL_PAUSE: Duration = Duration::from_secs(60);
+
+/// Overload, quota or a retired model. The same key may still reach another one.
+fn model_unavailable(status: u16) -> bool {
+    matches!(status, 404 | 429 | 502..=504)
+}
+
+/// The selected model first, then at most two cheaper ones. Models known to be
+/// busy move to the end instead of disappearing, so there is always a request.
+fn gemini_candidates(selected: &str, busy: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut models = vec![selected.to_string()];
+    if let Some(at) = GEMINI_FALLBACKS.iter().position(|m| *m == selected) {
+        models.extend(GEMINI_FALLBACKS[at + 1..].iter().map(|m| m.to_string()));
+    }
+    models.sort_by_key(|m| busy(m));
+    models.truncate(3);
+    models
+}
+
 /// Newer models reject an unsupported thinking setting with a generic
 /// INVALID_ARGUMENT that does not name the field. Key errors use that status
 /// too, and repeating those is pointless.
@@ -388,6 +419,7 @@ async fn inference_request(
 #[derive(Clone)]
 pub struct LlmClient {
     http: reqwest::Client,
+    busy_models: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl Default for LlmClient {
@@ -406,7 +438,10 @@ impl LlmClient {
             .tcp_keepalive(Duration::from_secs(30))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { http }
+        Self {
+            http,
+            busy_models: Arc::default(),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -515,13 +550,60 @@ impl LlmClient {
             return Err(ProviderError::MissingApiKey("Gemini".to_string()));
         }
 
-        let model = settings.active_model();
+        let selected = settings.active_model();
+        let candidates = {
+            let mut busy = self.busy_models.lock().unwrap();
+            busy.retain(|_, until| *until > Instant::now());
+            gemini_candidates(&selected, |m| busy.contains_key(m))
+        };
+        let mut failure = None;
+        for model in candidates {
+            match self
+                .request_gemini(
+                    &model,
+                    api_key,
+                    system_prompt,
+                    history,
+                    screenshot_b64,
+                    mime_type,
+                    user_observation,
+                    thinking_budget,
+                )
+                .await
+            {
+                Err(ProviderError::ApiError { status, body }) if model_unavailable(status) => {
+                    tracing::warn!("{model} unavailable (HTTP {status})");
+                    self.busy_models
+                        .lock()
+                        .unwrap()
+                        .insert(model, Instant::now() + BUSY_MODEL_PAUSE);
+                    // Report the model the user chose, not the last substitute.
+                    failure.get_or_insert(ProviderError::ApiError { status, body });
+                }
+                result => return result,
+            }
+        }
+        Err(failure.unwrap_or(ProviderError::Deadline))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn request_gemini(
+        &self,
+        model: &str,
+        api_key: &str,
+        system_prompt: &str,
+        history: &[ConversationTurn],
+        screenshot_b64: &str,
+        mime_type: &str,
+        user_observation: &str,
+        thinking_budget: u32,
+    ) -> Result<String, ProviderError> {
         let url = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         );
 
         let payload = build_gemini_payload(
-            &model,
+            model,
             system_prompt,
             history,
             screenshot_b64,
@@ -545,7 +627,7 @@ impl LlmClient {
         // Fallback if a model variant rejects `thinkingConfig`
         if status == 400 && rejects_thinking(&text) {
             let retry_payload = build_gemini_payload(
-                &model,
+                model,
                 system_prompt,
                 history,
                 screenshot_b64,
@@ -1451,6 +1533,35 @@ mod tests {
             p["generationConfig"]["responseMimeType"],
             "application/json"
         );
+    }
+
+    #[test]
+    fn busy_gemini_models_fall_back_to_cheaper_ones_only() {
+        let free = |_: &str| false;
+        assert_eq!(
+            gemini_candidates("gemini-3.5-flash-lite", free),
+            ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+        );
+        assert_eq!(
+            gemini_candidates("gemini-4-hydrogen", free),
+            ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"]
+        );
+        // A busy choice is skipped for now. If everything is busy it is still tried.
+        assert_eq!(
+            gemini_candidates("gemini-3.5-flash-lite", |m| m == "gemini-3.5-flash-lite"),
+            ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]
+        );
+        assert_eq!(
+            gemini_candidates("gemini-3.1-flash-lite", |_| true).len(),
+            1
+        );
+        assert_eq!(
+            gemini_candidates("my-tuned-model", free),
+            ["my-tuned-model"]
+        );
+        for status in [400, 401, 403, 500] {
+            assert!(!model_unavailable(status));
+        }
     }
 
     #[test]
