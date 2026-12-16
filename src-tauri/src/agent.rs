@@ -1671,6 +1671,12 @@ impl AgentRuntime {
                 }
             }
             prepare_turn(&mut parsed, &active_goal, paint.is_some());
+            if let Err(name) = crate::decide::match_named_clicks(&mut parsed.actions, &ui_tree) {
+                pending_tool_outputs.push(format!(
+                    "Several controls are named \"{name}\" and the given id is none of them. No input was sent. Use the id that belongs to the intended control."
+                ));
+                continue;
+            }
             if crate::feedback::repeated_input(&unverified_actions, &parsed.actions) {
                 self.emit_error(
                     &app,
@@ -2059,15 +2065,15 @@ impl AgentRuntime {
                             clock_drawn = true;
                             parsed.done = false;
                         }
-                        AgentAction::ClickElement { id, button, double } => {
-                            match resolve_click_element(id, button, double, &ui_tree.elements) {
-                                Ok(resolved) => resolved_actions.push(resolved),
-                                Err(err_msg) => {
-                                    pending_tool_outputs.push(err_msg);
-                                    continue 'steps;
-                                }
+                        AgentAction::ClickElement {
+                            id, button, double, ..
+                        } => match resolve_click_element(id, button, double, &ui_tree.elements) {
+                            Ok(resolved) => resolved_actions.push(resolved),
+                            Err(err_msg) => {
+                                pending_tool_outputs.push(err_msg);
+                                continue 'steps;
                             }
-                        }
+                        },
                         other => resolved_actions.push(other),
                     }
                 }

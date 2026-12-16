@@ -6,6 +6,7 @@ pub fn read_ui_tree(_bounds: &MonitorBounds) -> UiTreeSnapshot {
         app_id: None,
         window_title: String::new(),
         platform: "linux".to_string(),
+        texts: Vec::new(),
         elements: Vec::new(),
         capture_ms: 0,
         permission_warning: None,

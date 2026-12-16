@@ -329,6 +329,7 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
             app_id: None,
             window_title: String::new(),
             platform: "macos-ax".to_string(),
+            texts: Vec::new(),
             elements: Vec::new(),
             capture_ms: started.elapsed().as_millis() as u64,
             permission_warning: Some(
@@ -345,6 +346,7 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
                 app_id: None,
                 window_title: String::new(),
                 platform: "macos-ax".to_string(),
+                texts: Vec::new(),
                 elements: Vec::new(),
                 capture_ms: started.elapsed().as_millis() as u64,
                 permission_warning: None,
@@ -359,6 +361,7 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
         redact_sensitive_text(&get_ax_string(focused_win.as_ptr(), "AXTitle").unwrap_or_default());
 
     let mut elements = Vec::new();
+    let mut texts = Vec::new();
     let mut queue = VecDeque::new();
     queue.push_back((focused_win, 0usize));
     let mut visited = 0usize;
@@ -376,6 +379,23 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
             if let Some(role_raw) = get_ax_string(node.as_ptr(), "AXRole") {
                 if role_raw == "AXSecureTextField" {
                     continue;
+                }
+                if role_raw == "AXStaticText" && texts.len() < super::MAX_TEXTS {
+                    let visible = get_ax_rect(node.as_ptr()).is_some_and(|(l, t, r, b)| {
+                        point_in_bounds(l + (r - l) / 2, t + (b - t) / 2, bounds)
+                    });
+                    let text = get_ax_string(node.as_ptr(), "AXValue")
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| get_ax_string(node.as_ptr(), "AXTitle"))
+                        .unwrap_or_default();
+                    // Calculator wraps its display in invisible direction marks.
+                    let text: String = text
+                        .chars()
+                        .filter(|c| !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'))
+                        .collect();
+                    if visible && !text.trim().is_empty() {
+                        texts.push(redact_sensitive_text(text.trim()));
+                    }
                 }
                 if let Some(role) = is_interactive_role(&role_raw) {
                     if let Some((l, t, r, b)) = get_ax_rect(node.as_ptr()) {
@@ -445,6 +465,7 @@ pub fn read_ui_tree(bounds: &MonitorBounds) -> UiTreeSnapshot {
         app_id,
         window_title,
         platform: "macos-ax".to_string(),
+        texts,
         elements,
         capture_ms: started.elapsed().as_millis() as u64,
         permission_warning: None,

@@ -22,6 +22,8 @@ pub struct UiElementSummary {
     pub focused: bool,
 }
 
+pub const MAX_TEXTS: usize = 20;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UiTreeSnapshot {
     /// Local-only application scope. Do not include process paths in prompts.
@@ -29,6 +31,9 @@ pub struct UiTreeSnapshot {
     pub app_id: Option<String>,
     pub window_title: String,
     pub platform: String,
+    /// Read-only text on screen, such as a result or a status line.
+    #[serde(default)]
+    pub texts: Vec<String>,
     pub elements: Vec<UiElementSummary>,
     pub capture_ms: u64,
     pub permission_warning: Option<String>,
@@ -114,6 +119,16 @@ impl UiTreeSnapshot {
 
         if let Some(warn) = &self.permission_warning {
             out.push_str(&format!("\nAccessibility warning: {warn}"));
+        }
+
+        if !self.texts.is_empty() {
+            out.push_str("\nDisplayed text (read-only, exact):");
+            for text in self.texts.iter().take(MAX_TEXTS) {
+                out.push_str(&format!(
+                    "\n- \"{}\"",
+                    redact_sensitive_text(&text.replace('\n', " "))
+                ));
+            }
         }
 
         if self.elements.is_empty() {
@@ -202,6 +217,7 @@ mod tests {
             app_id: None,
             window_title: "Browser".to_string(),
             platform: "windows-uia".to_string(),
+            texts: Vec::new(),
             elements,
             capture_ms: 8,
             permission_warning: None,
@@ -221,6 +237,7 @@ mod tests {
             app_id: None,
             window_title: "".to_string(),
             platform: "macos-ax".to_string(),
+            texts: Vec::new(),
             elements: vec![],
             capture_ms: 2,
             permission_warning: Some("Enable Accessibility permission".to_string()),

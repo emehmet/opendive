@@ -226,6 +226,7 @@ mod tests {
             app_id: None,
             window_title: "Instagram - Google Chrome".into(),
             platform: "test".into(),
+            texts: Vec::new(),
             elements: vec![photo(1, 600, 201), photo(2, 300, 205), photo(3, 300, 480)],
             permission_warning: None,
             capture_ms: 0,

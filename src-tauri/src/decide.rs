@@ -3,6 +3,7 @@
 use crate::{
     capture::CaptureFrame,
     providers::LlmClient,
+    schema::AgentAction,
     settings::{AgentMode, AppSettings, ModelSpeed, SecretStore},
     ui_tree::{UiElementSummary, UiTreeSnapshot},
 };
@@ -409,6 +410,39 @@ pub async fn decide(
         .ok()?;
     Some(("decider", ranked(&raw, &options, settings.mode)?))
 }
+/// Models sometimes name the right control but give a neighbour's number. The
+/// name decides: if it clearly belongs to one other control, use that one. If
+/// several controls share it, return the name so the planner can look again.
+/// A name that matches nothing may be a translation, so the number stands.
+pub fn match_named_clicks(actions: &mut [AgentAction], ui: &UiTreeSnapshot) -> Result<(), String> {
+    for action in actions {
+        let AgentAction::ClickElement {
+            id,
+            name: Some(name),
+            ..
+        } = action
+        else {
+            continue;
+        };
+        let wanted = name.trim().to_lowercase();
+        let matches: Vec<usize> = ui
+            .elements
+            .iter()
+            .filter(|e| e.name.trim().to_lowercase() == wanted)
+            .map(|e| e.id)
+            .collect();
+        if matches.is_empty() || matches.contains(id) {
+            continue;
+        }
+        let [only] = matches.as_slice() else {
+            return Err(name.clone());
+        };
+        tracing::info!("Click corrected by control name: #{id} -> #{only}");
+        *id = *only;
+    }
+    Ok(())
+}
+
 pub fn unchanged(old: &UiTreeSnapshot, new: &UiTreeSnapshot, id: usize) -> bool {
     old.app_id == new.app_id
         && old.window_title == new.window_title
@@ -436,10 +470,40 @@ pub fn unchanged(old: &UiTreeSnapshot, new: &UiTreeSnapshot, id: usize) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        safety::evaluate_safety,
-        schema::{parse_agent_response, AgentAction},
-    };
+    use crate::{safety::evaluate_safety, schema::parse_agent_response};
+    #[test]
+    fn a_control_name_overrides_a_wrong_number() {
+        let el = |id: usize, name: &str| UiElementSummary {
+            id,
+            name: name.into(),
+            ..element()
+        };
+        let mut ui = UiTreeSnapshot {
+            app_id: None,
+            window_title: "Calculator".into(),
+            platform: "macos-ax".into(),
+            texts: vec!["57".into()],
+            elements: vec![el(3, "All Clear"), el(7, "8"), el(15, "2")],
+            capture_ms: 0,
+            permission_warning: None,
+        };
+        let run = |ui: &UiTreeSnapshot, id: usize, name: &str| {
+            let raw = json!({"actions":[{"type":"click_element","id":id,"name":name}]});
+            let mut actions = parse_agent_response(&raw.to_string()).unwrap().actions;
+            match_named_clicks(&mut actions, ui).map(|_| match actions[0] {
+                AgentAction::ClickElement { id, .. } => id,
+                _ => unreachable!(),
+            })
+        };
+        // What Gemini Flash-Lite really sent: "8" with the number of "2".
+        assert_eq!(run(&ui, 15, "8"), Ok(7));
+        assert_eq!(run(&ui, 7, "8"), Ok(7));
+        // "AC" is how the user calls it. Nothing has that name, so keep the number.
+        assert_eq!(run(&ui, 3, "AC"), Ok(3));
+        assert!(ui.format_for_llm().contains("- \"57\""));
+        ui.elements.push(el(16, "8"));
+        assert_eq!(run(&ui, 15, "8"), Err("8".into()));
+    }
     fn element() -> UiElementSummary {
         UiElementSummary {
             id: 7,
@@ -475,6 +539,7 @@ mod tests {
             app_id: None,
             window_title: "Example".into(),
             platform: "Test".into(),
+            texts: Vec::new(),
             elements: vec![element()],
             capture_ms: 0,
             permission_warning: None,
@@ -508,6 +573,7 @@ mod tests {
             app_id: Some("c:/private/example.exe".into()),
             window_title: "Secret document".into(),
             platform: "demo".into(),
+            texts: Vec::new(),
             capture_ms: 0,
             permission_warning: None,
             elements: vec![element()],
@@ -620,6 +686,7 @@ mod integration {
             app_id: None,
             window_title: "Test".into(),
             platform: "test".into(),
+            texts: Vec::new(),
             capture_ms: 0,
             permission_warning: None,
             elements: vec![UiElementSummary {

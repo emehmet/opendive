@@ -192,6 +192,9 @@ pub enum AgentAction {
     },
     ClickElement {
         id: usize,
+        /// The control name the model says it is clicking, checked against `id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         #[serde(default)]
         button: Option<String>,
         #[serde(default)]
@@ -750,8 +753,13 @@ fn parse_action_value(v: &serde_json::Value, out: &mut Vec<AgentAction>) {
                 let double = get_any(obj, &["double", "double_click"])
                     .and_then(|b| b.as_bool())
                     .unwrap_or(false);
+                let name = get_any(obj, &["name", "label"])
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 out.push(AgentAction::ClickElement {
                     id: id as usize,
+                    name,
                     button,
                     double,
                 });
