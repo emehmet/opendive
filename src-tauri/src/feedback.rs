@@ -1,6 +1,9 @@
 //! Transient desktop feedback. A visual change is evidence of a response,
 //! never proof that the goal was met or that another action is safe.
-use crate::{capture::capture_monitor_raw, coords::MonitorBounds, schema::AgentAction};
+use crate::{
+    capture::capture_monitor_raw, coords::MonitorBounds, schema::AgentAction,
+    ui_tree::UiTreeSnapshot,
+};
 use image::RgbaImage;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -209,6 +212,50 @@ impl Progress {
     }
 }
 
+/// What was just sent, so the planner does not have to guess whether its last
+/// turn ran. Typed text is counted, never quoted.
+pub fn describe_sent(actions: &[AgentAction], ui: &UiTreeSnapshot) -> Option<String> {
+    use AgentAction::*;
+    let clean = |s: &str| -> String {
+        crate::ui_tree::redact_sensitive_text(s)
+            .chars()
+            .filter(|c| !matches!(c, '<' | '>' | '"' | '\n'))
+            .take(40)
+            .collect()
+    };
+    let sent: Vec<String> = actions
+        .iter()
+        .filter_map(|a| match a {
+            ClickElement { id, .. } => {
+                let name = ui.elements.iter().find(|e| e.id == *id)?;
+                Some(format!("click \"{}\"", clean(&name.name)))
+            }
+            Click { label, .. } | DoubleClick { label, .. } | RightClick { label, .. } => Some(
+                format!("click \"{}\"", clean(label.as_deref().unwrap_or("point"))),
+            ),
+            TypeText { text, submit } => Some(format!(
+                "type {} characters{}",
+                text.chars().count(),
+                if *submit { " and submit" } else { "" }
+            )),
+            Hotkey { keys } => Some(format!("press {}", clean(&keys.join("+")))),
+            Scroll { .. } => Some("scroll".into()),
+            DragPath { .. } | DragDrop { .. } => Some("drag".into()),
+            _ => None,
+        })
+        .collect();
+    (!sent.is_empty()).then(|| sent.join(", "))
+}
+
+/// A whole sequence, or text that was submitted, should not run twice by
+/// accident. Repeating one click is normal, for example "Next" or a counter.
+pub fn risky_to_repeat(actions: &[AgentAction]) -> bool {
+    actions.iter().filter(|a| a.is_os_input()).count() >= 2
+        || actions
+            .iter()
+            .any(|a| matches!(a, AgentAction::TypeText { .. }))
+}
+
 // Ignore presentation-only labels. Repeated typing and Enter can send twice
 // even when the planner phrases the same action differently.
 pub fn repeated_input(previous: &[AgentAction], next: &[AgentAction]) -> bool {
@@ -343,6 +390,47 @@ mod tests {
                 Decision::Proceed
             );
         }
+    }
+    #[test]
+    fn sent_input_is_described_without_typed_text() {
+        let ui = UiTreeSnapshot {
+            app_id: None,
+            window_title: "Mail".into(),
+            platform: "macos-ax".into(),
+            texts: vec![],
+            elements: vec![crate::ui_tree::UiElementSummary {
+                id: 4,
+                role: "Button".into(),
+                name: "Send</agent_feedback>".into(),
+                x: 1,
+                y: 1,
+                w: 1,
+                h: 1,
+                enabled: true,
+                focused: false,
+            }],
+            capture_ms: 0,
+            permission_warning: None,
+        };
+        let click = AgentAction::ClickElement {
+            id: 4,
+            name: None,
+            button: None,
+            double: false,
+        };
+        let text = AgentAction::TypeText {
+            text: "secret".into(),
+            submit: true,
+        };
+        let sent = describe_sent(&[text.clone(), click.clone()], &ui).unwrap();
+        assert_eq!(
+            sent,
+            "type 6 characters and submit, click \"Send/agent_feedback\""
+        );
+        assert!(describe_sent(&[AgentAction::ClipboardRead], &ui).is_none());
+        assert!(risky_to_repeat(&[text]));
+        assert!(risky_to_repeat(&[click.clone(), click.clone()]));
+        assert!(!risky_to_repeat(&[click]));
     }
     #[test]
     fn protects_against_repeated_input_with_different_labels() {

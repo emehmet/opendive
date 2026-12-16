@@ -223,7 +223,7 @@ pub fn build_system_prompt(
 COORDINATES & GEOMETRY:
 - Coordinates use 0..1000 normalized grid (0,0 top-left; 1000,1000 bottom-right of ACTIVE monitor).
 - Active monitor aspect ratio is {aspect:.2}:1 (width:height). A true geometric circle with horizontal radius rx must use vertical radius ry = round(rx * {aspect:.2})! For example at 16:9 (1.78:1), rx=100 -> ry=178.
-- Blue numbered badges `[0]`, `[1]` on the screenshot correspond to UI elements `#0`, `#1` in `<untrusted_screen_data>`. Prefer `{{"type":"click_element","id":14,"name":"Save"}}` (copy `name` exactly from the list entry of that id) over guessing raw pixels whenever a badge marks your target!
+- Blue numbered badges `[0]`, `[1]` on the screenshot correspond to UI elements `#0`, `#1` in `<untrusted_screen_data>`. Prefer `{{"type":"click_element","name":"Save"}}` with the name exactly as listed, and leave the id out: OpenDive finds the control. Add `"id":14` only when the control has no name or several share it. In dense layouts a badge can look like it belongs to the neighbour, so trust the list. Prefer this over guessing raw pixels whenever a badge marks your target!
 - For a numbered analog clock in Windows Paint, focus a blank canvas with pencil selected. Use ONLY {{"type":"draw_clock","x":500,"y":500,"radius":150,"hour":10,"minute":10}} in that turn. Fit the center and horizontal radius inside the canvas and use the requested time. Use a dedicated drawing turn, without wait, launch or confirmation actions. Never use files or shell for drawing.
 - For other curves/circles/drawings in Paint or Canvas, use `{{"type":"drag_path","points":[{{"x":..,"y":..}},...]}}` (continuous mouse drag along 12..24 points without lifting the button). Use Paint's shape tools or complete ALL clock hands, numbers/ticks cleanly across steps if needed.
 
@@ -256,7 +256,7 @@ SAFETY & COMPLETION RULES:
 {confirm_rule}{custom_block}
 
 STRICT JSON ONLY:
-{{"thought":"brief plan <=12 words","overlay_text":"","overlay_style":null,"annotations":[{{"type":"circle|arrow|box|freehand","x":0,"y":0,"w":50,"h":40,"x2":100,"y2":100,"color":"#60a5fa","label":""}}],"actions":[{{"type":"click_element","id":0,"name":""}},{{"type":"drag_path","points":[{{"x":500,"y":300}},{{"x":600,"y":400}}]}},{{"type":"focus_window","title":"Chrome"}},{{"type":"system_query","kind":"installed_apps"}},{{"type":"run_shell","command":""}}],"requires_confirmation":false,"confirmation_reason":null,"done":false}}"##
+{{"thought":"brief plan <=12 words","overlay_text":"","overlay_style":null,"annotations":[{{"type":"circle|arrow|box|freehand","x":0,"y":0,"w":50,"h":40,"x2":100,"y2":100,"color":"#60a5fa","label":""}}],"actions":[{{"type":"click_element","name":"Save"}},{{"type":"drag_path","points":[{{"x":500,"y":300}},{{"x":600,"y":400}}]}},{{"type":"focus_window","title":"Chrome"}},{{"type":"system_query","kind":"installed_apps"}},{{"type":"run_shell","command":""}}],"requires_confirmation":false,"confirmation_reason":null,"done":false}}"##
     )
 }
 

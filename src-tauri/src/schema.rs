@@ -131,6 +131,9 @@ pub struct Annotation {
     pub label: Option<String>,
 }
 
+/// A click given by name only, before the name is matched to a control.
+pub const UNRESOLVED_ELEMENT: usize = usize::MAX;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentAction {
@@ -745,20 +748,23 @@ fn parse_action_value(v: &serde_json::Value, out: &mut Vec<AgentAction>) {
             }
         }
         "click_element" | "click_id" | "tap_element" => {
-            if let Some(id) = get_any(obj, &["id", "element_id", "index"]).and_then(as_u64_rounded)
-            {
+            let name = get_any(obj, &["name", "label"])
+                .and_then(|s| s.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let id = get_any(obj, &["id", "element_id", "index"])
+                .and_then(as_u64_rounded)
+                .map(|id| id as usize)
+                .or_else(|| name.is_some().then_some(UNRESOLVED_ELEMENT));
+            if let Some(id) = id {
                 let button = get_any(obj, &["button"])
                     .and_then(|s| s.as_str())
                     .map(|s| s.to_string());
                 let double = get_any(obj, &["double", "double_click"])
                     .and_then(|b| b.as_bool())
                     .unwrap_or(false);
-                let name = get_any(obj, &["name", "label"])
-                    .and_then(|s| s.as_str())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
                 out.push(AgentAction::ClickElement {
-                    id: id as usize,
+                    id,
                     name,
                     button,
                     double,

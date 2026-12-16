@@ -3,7 +3,7 @@
 use crate::{
     capture::CaptureFrame,
     providers::LlmClient,
-    schema::AgentAction,
+    schema::{AgentAction, UNRESOLVED_ELEMENT},
     settings::{AgentMode, AppSettings, ModelSpeed, SecretStore},
     ui_tree::{UiElementSummary, UiTreeSnapshot},
 };
@@ -410,10 +410,10 @@ pub async fn decide(
         .ok()?;
     Some(("decider", ranked(&raw, &options, settings.mode)?))
 }
-/// Models sometimes name the right control but give a neighbour's number. The
-/// name decides: if it clearly belongs to one other control, use that one. If
-/// several controls share it, return the name so the planner can look again.
-/// A name that matches nothing may be a translation, so the number stands.
+/// Finds the control a click names. In dense layouts models often return the
+/// number of a neighbour, so a name that belongs to exactly one control decides.
+/// With a number as well, a name that matches nothing may be a translation and
+/// the number stands. Anything else goes back to the planner as an explanation.
 pub fn match_named_clicks(actions: &mut [AgentAction], ui: &UiTreeSnapshot) -> Result<(), String> {
     for action in actions {
         let AgentAction::ClickElement {
@@ -431,14 +431,26 @@ pub fn match_named_clicks(actions: &mut [AgentAction], ui: &UiTreeSnapshot) -> R
             .filter(|e| e.name.trim().to_lowercase() == wanted)
             .map(|e| e.id)
             .collect();
-        if matches.is_empty() || matches.contains(id) {
-            continue;
+        match matches.as_slice() {
+            found if found.contains(id) => {}
+            [only] => {
+                if *id != UNRESOLVED_ELEMENT {
+                    tracing::info!("Click corrected by control name: #{id} -> #{only}");
+                }
+                *id = *only;
+            }
+            [] if *id != UNRESOLVED_ELEMENT => {}
+            [] => {
+                return Err(format!(
+                    "No control is named \"{name}\". Use a name exactly as listed."
+                ))
+            }
+            _ => {
+                return Err(format!(
+                    "Several controls are named \"{name}\". Add the `id` of the intended one."
+                ))
+            }
         }
-        let [only] = matches.as_slice() else {
-            return Err(name.clone());
-        };
-        tracing::info!("Click corrected by control name: #{id} -> #{only}");
-        *id = *only;
     }
     Ok(())
 }
@@ -502,7 +514,21 @@ mod tests {
         assert_eq!(run(&ui, 3, "AC"), Ok(3));
         assert!(ui.format_for_llm().contains("- \"57\""));
         ui.elements.push(el(16, "8"));
-        assert_eq!(run(&ui, 15, "8"), Err("8".into()));
+        assert!(run(&ui, 15, "8").is_err());
+        let by_name = |name: &str| {
+            let raw = json!({"actions":[{"type":"click_element","name":name}]});
+            let mut actions = parse_agent_response(&raw.to_string()).unwrap().actions;
+            match_named_clicks(&mut actions, &ui).map(|_| match actions[0] {
+                AgentAction::ClickElement { id, .. } => id,
+                _ => unreachable!(),
+            })
+        };
+        assert_eq!(by_name("2"), Ok(15));
+        assert!(by_name("8").is_err(), "two controls share the name");
+        assert!(
+            by_name("Gone").is_err(),
+            "never click an unresolved control"
+        );
     }
     fn element() -> UiElementSummary {
         UiElementSummary {

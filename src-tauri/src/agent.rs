@@ -1046,6 +1046,8 @@ impl AgentRuntime {
         let mut last_step_had_gui = false;
         let mut last_effect: Option<Effect> = None;
         let mut unverified_actions = Vec::new();
+        let mut sent_input: Option<String> = None;
+        let mut repeat_questioned = false;
         let mut last_action_sig = String::new();
         let mut repeated_sig_count: usize = 0;
         let mut progress = crate::feedback::Progress::default();
@@ -1066,6 +1068,7 @@ impl AgentRuntime {
                 pending_tool_outputs.clear();
                 clock_drawn = false;
                 last_step_had_gui = false;
+                sent_input = None;
                 last_effect = None;
                 unverified_actions.clear();
                 let mut hist = self.history.lock().await;
@@ -1415,6 +1418,11 @@ impl AgentRuntime {
                 observation.push_str(&format!("\n\n<tool_output>\n{tool_blob}\n</tool_output>"));
             }
 
+            if let Some(sent) = sent_input.take() {
+                observation.push_str(&format!(
+                    "\n\n<agent_feedback>Already sent last turn, in this order: {sent}. Send it again only if the task still needs it. Compare `Displayed text` with the goal: if the result is there, answer with done:true and no actions.</agent_feedback>"
+                ));
+            }
             if let Some(effect) = last_effect.take() {
                 observation.push_str(&format!(
                     "\n\n<agent_feedback>{}</agent_feedback>",
@@ -1638,6 +1646,11 @@ impl AgentRuntime {
                 }
             };
 
+            // Before every later check, so safety and photo rules see the real control.
+            if let Err(reason) = crate::decide::match_named_clicks(&mut parsed.actions, &ui_tree) {
+                pending_tool_outputs.push(format!("No input was sent. {reason}"));
+                continue;
+            }
             if declines_launch(&active_goal) && parsed.actions.iter().any(AgentAction::is_os_input)
             {
                 self.emit_error(
@@ -1678,11 +1691,16 @@ impl AgentRuntime {
                 }
             }
             prepare_turn(&mut parsed, &active_goal, paint.is_some());
-            if let Err(name) = crate::decide::match_named_clicks(&mut parsed.actions, &ui_tree) {
-                pending_tool_outputs.push(format!(
-                    "Several controls are named \"{name}\" and the given id is none of them. No input was sent. Use the id that belongs to the intended control."
-                ));
-                continue;
+            // Screen text and plans are private, so they are logged only on request.
+            if std::env::var_os("OPENDIVE_TRACE").is_some() {
+                tracing::info!(
+                    "Step {step} plan: texts={:?} thought={:?} reply={:?} done={} actions={:?}",
+                    ui_tree.texts,
+                    parsed.thought,
+                    parsed.overlay_text,
+                    parsed.done,
+                    parsed.actions
+                );
             }
             if crate::feedback::repeated_input(&unverified_actions, &parsed.actions) {
                 self.emit_error(
@@ -1697,6 +1715,18 @@ impl AgentRuntime {
                 break;
             }
             let action_sig = serde_json::to_string(&parsed.actions).unwrap_or_default();
+            // Ask once before the same sequence runs again. If the planner still
+            // wants it after seeing the result, the first attempt really failed.
+            if action_sig == last_action_sig
+                && last_step_had_gui
+                && !repeat_questioned
+                && crate::feedback::risky_to_repeat(&parsed.actions)
+            {
+                repeat_questioned = true;
+                tracing::info!("Step {step}: identical input held back");
+                pending_tool_outputs.push("No input was sent. This is exactly the sequence you sent last turn, and it ran. Check the displayed text. If the goal is met, answer with done:true. Repeat it only if the screen proves that it failed.".into());
+                continue;
+            }
             let scrolling = matches!(parsed.actions.as_slice(), [AgentAction::Scroll { .. }]);
             if !parsed.actions.is_empty()
                 && action_sig == last_action_sig
@@ -2564,6 +2594,10 @@ impl AgentRuntime {
                 exec_ms += feedback_start.elapsed().as_millis() as u64;
             }
             last_step_had_gui = step_had_gui;
+            if step_had_gui {
+                sent_input = crate::feedback::describe_sent(&parsed.actions, &ui_tree);
+                repeat_questioned = false;
+            }
 
             let payload_kb = frame.payload_bytes / 1024;
             tracing::info!(
