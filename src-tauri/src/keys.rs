@@ -119,6 +119,37 @@ pub fn parse_canonical_key(raw: &str) -> Result<CanonicalKey, String> {
     }
 }
 
+/// Key codes of letters, digits and punctuation in the current layout.
+#[cfg(target_os = "macos")]
+static LAYOUT: std::sync::OnceLock<std::collections::HashMap<char, u16>> =
+    std::sync::OnceLock::new();
+
+/// macOS terminates a process that asks for the keyboard layout off the main
+/// thread, and input runs on worker threads. So the layout is read once, on the
+/// main thread, at startup.
+#[cfg(target_os = "macos")]
+pub fn learn_layout() {
+    LAYOUT.get_or_init(|| {
+        "abcdefghijklmnopqrstuvwxyz0123456789-=[];',./`"
+            .chars()
+            .filter_map(|c| Some((c, u16::try_from(Key::Unicode(c)).ok()?)))
+            .collect()
+    });
+}
+
+/// A shortcut key that can be sent from a worker thread.
+pub fn shortcut_key(key: CanonicalKey) -> Result<Key, String> {
+    #[cfg(target_os = "macos")]
+    if let CanonicalKey::Char(c) = key {
+        return LAYOUT
+            .get()
+            .and_then(|map| map.get(&c))
+            .map(|code| Key::Other(u32::from(*code)))
+            .ok_or_else(|| format!("No key for \"{c}\" in this keyboard layout."));
+    }
+    Ok(canonical_to_enigo(key))
+}
+
 pub fn canonical_to_enigo(key: CanonicalKey) -> Key {
     match key {
         CanonicalKey::Control => Key::Control,

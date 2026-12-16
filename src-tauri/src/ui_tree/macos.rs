@@ -50,6 +50,14 @@ extern "C" {
         value: *mut CFTypeRef,
     ) -> AXError;
     fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+    fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXError;
+    fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, seconds: f32) -> AXError;
+    fn AXUIElementCopyElementAtPosition(
+        application: AXUIElementRef,
+        x: f32,
+        y: f32,
+        element: *mut AXUIElementRef,
+    ) -> AXError;
     fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
     fn AXUIElementSetAttributeValue(
         element: AXUIElementRef,
@@ -302,6 +310,142 @@ pub fn request_focus(pid: i32) -> bool {
         AXUIElementSetAttributeValue(app.as_ptr(), key.as_ptr(), kCFBooleanTrue)
             == K_AX_ERROR_SUCCESS
     }
+}
+
+/// One control of an application window. The element stays live, so its
+/// position is read again right before it is used.
+pub struct Control {
+    element: CfOwned,
+    pub role: &'static str,
+    pub name: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Press {
+    Done,
+    /// The control has no press action, so it needs a real click.
+    Unsupported,
+    /// The application did not answer. It may or may not have reacted.
+    Unclear,
+}
+
+impl Control {
+    pub fn press(&self) -> Press {
+        let Some(action) = cf_string("AXPress") else {
+            return Press::Unsupported;
+        };
+        match unsafe { AXUIElementPerformAction(self.element.as_ptr(), action.as_ptr()) } {
+            K_AX_ERROR_SUCCESS => Press::Done,
+            // Unsupported attribute, unsupported action, not implemented.
+            -25205 | -25206 | -25208 => Press::Unsupported,
+            _ => Press::Unclear,
+        }
+    }
+
+    pub fn center(&self) -> Option<(i32, i32)> {
+        let (l, t, r, b) = get_ax_rect(self.element.as_ptr())?;
+        Some((l + (r - l) / 2, t + (b - t) / 2))
+    }
+}
+
+pub struct AppWindow {
+    pub title: String,
+    /// Left, top, right, bottom in screen points.
+    pub rect: (i32, i32, i32, i32),
+    pub controls: Vec<Control>,
+    pub texts: Vec<String>,
+}
+
+/// Reads the front window of one application without bringing it forward.
+/// Web pages nest deeply, so this walks further than the planner's snapshot.
+pub fn read_window(pid: i32, limit: Duration) -> Result<AppWindow, String> {
+    if !is_trusted() {
+        return Err("OpenDive has no Accessibility permission.".into());
+    }
+    if is_own_process(pid) {
+        return Err("OpenDive does not control its own window.".into());
+    }
+    let app = application(pid).ok_or("The application is not running.")?;
+    unsafe { AXUIElementSetMessagingTimeout(app.as_ptr(), 1.5) };
+    let window = copy_ax_attr(app.as_ptr(), "AXFocusedWindow")
+        .or_else(|| copy_ax_attr(app.as_ptr(), "AXMainWindow"))
+        .ok_or("The application has no open window.")?;
+    let rect = get_ax_rect(window.as_ptr()).ok_or("The window has no position.")?;
+    let title =
+        redact_sensitive_text(&get_ax_string(window.as_ptr(), "AXTitle").unwrap_or_default());
+    let started = Instant::now();
+    let (mut controls, mut texts) = (Vec::new(), Vec::new());
+    let mut queue = VecDeque::from([(window, 0usize)]);
+    let mut visited = 0;
+    while let Some((node, depth)) = queue.pop_front() {
+        visited += 1;
+        if visited > 2500 || controls.len() >= 250 || started.elapsed() > limit {
+            break;
+        }
+        let role = get_ax_string(node.as_ptr(), "AXRole").unwrap_or_default();
+        if role == "AXSecureTextField" {
+            continue;
+        }
+        if role == "AXStaticText" && texts.len() < 60 {
+            let text: String = get_ax_string(node.as_ptr(), "AXValue")
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| get_ax_string(node.as_ptr(), "AXTitle"))
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'))
+                .collect();
+            if !text.trim().is_empty() {
+                texts.push(redact_sensitive_text(text.trim()));
+            }
+        }
+        let interactive = is_interactive_role(&role);
+        if depth < 45 {
+            if let Some(children) = copy_ax_attr(node.as_ptr(), "AXChildren") {
+                unsafe {
+                    if CFGetTypeID(children.as_ptr()) == CFArrayGetTypeID() {
+                        for i in 0..CFArrayGetCount(children.as_ptr()).min(400) {
+                            let child = CFArrayGetValueAtIndex(children.as_ptr(), i);
+                            if !child.is_null() && CFGetTypeID(child) == AXUIElementGetTypeID() {
+                                queue.extend(CfOwned::retain(child).map(|c| (c, depth + 1)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(role) = interactive {
+            let name = ["AXTitle", "AXDescription", "AXPlaceholderValue"]
+                .iter()
+                .find_map(|a| get_ax_string(node.as_ptr(), a).filter(|s| !s.trim().is_empty()))
+                .unwrap_or_default();
+            controls.push(Control {
+                role,
+                name: name.trim().to_string(),
+                enabled: get_ax_bool(node.as_ptr(), "AXEnabled").unwrap_or(true),
+                element: node,
+            });
+        }
+    }
+    Ok(AppWindow {
+        title,
+        rect,
+        controls,
+        texts,
+    })
+}
+
+/// Which process owns what is visible at a screen point. Another window, such
+/// as a dialog or OpenDive's own orb, may cover the application there.
+pub fn pid_at(x: i32, y: i32) -> Option<i32> {
+    let sys = CfOwned(unsafe { AXUIElementCreateSystemWide() });
+    let mut out: AXUIElementRef = ptr::null();
+    let err =
+        unsafe { AXUIElementCopyElementAtPosition(sys.as_ptr(), x as f32, y as f32, &mut out) };
+    if err != K_AX_ERROR_SUCCESS || out.is_null() {
+        return None;
+    }
+    element_pid(&CfOwned(out))
 }
 
 /// The application the task is about. While OpenDive is in front, for example

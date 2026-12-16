@@ -6,6 +6,8 @@ pub mod coords;
 mod decide;
 #[cfg(all(test, target_os = "windows"))]
 mod desktop_timing;
+#[cfg(target_os = "macos")]
+mod direct;
 mod feedback;
 pub mod input;
 pub mod keys;
@@ -54,8 +56,15 @@ pub struct TrayControls {
     pub confirm_item: CheckMenuItem<tauri::Wry>,
 }
 
+#[cfg(target_os = "macos")]
+pub fn mcp_stdio() -> i32 {
+    direct::stdio_bridge()
+}
+
 pub struct AppState {
     mcp: mcp::Hub,
+    #[cfg(target_os = "macos")]
+    direct: direct::Direct,
     pub settings: Arc<RwLock<AppSettings>>,
     pub settings_path: std::path::PathBuf,
     pub secrets: Arc<dyn SecretStore>,
@@ -201,6 +210,10 @@ async fn resolve_mcp(
     approved: bool,
 ) -> Result<bool, String> {
     require_window(&window, &["command-bar"])?;
+    #[cfg(target_os = "macos")]
+    if state.direct.resolve(id, approved) {
+        return Ok(true);
+    }
     Ok(state.mcp.resolve(id, approved).await)
 }
 
@@ -703,6 +716,8 @@ pub fn run() {
 
             let secrets: Arc<dyn SecretStore> = Arc::new(OsKeyringStore);
             let initial_settings = load_settings(&settings_path, secrets.as_ref());
+            #[cfg(target_os = "macos")]
+            let direct_tools = initial_settings.direct_tools;
             let initial_mode = initial_settings.mode;
             let initial_autonomous = initial_mode == AgentMode::Autonomous;
             let initial_model_speed = initial_settings.model_speed;
@@ -975,6 +990,8 @@ pub fn run() {
 
             app.manage(AppState {
                 mcp: mcp::Hub::default(),
+                #[cfg(target_os = "macos")]
+                direct: Default::default(),
                 settings: settings_arc,
                 settings_path,
                 secrets,
@@ -994,7 +1011,21 @@ pub fn run() {
             runtime.capture_excluded.store(excluded, Ordering::SeqCst);
             platform_win::start_foreground_tracker();
             #[cfg(target_os = "macos")]
-            ui_tree::macos::request_permissions();
+            {
+                keys::learn_layout();
+                ui_tree::macos::request_permissions();
+            }
+            #[cfg(target_os = "macos")]
+            if direct_tools {
+                if let Ok(dir) = app.path().app_config_dir() {
+                    let handle = app.handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(e) = direct::serve(handle, dir).await {
+                            tracing::warn!("Direct tools stopped: {e}");
+                        }
+                    });
+                }
+            }
 
             // Global shortcut shows the orb and immediately toggles voice listening
             let mut registered_toggle = false;

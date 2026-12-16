@@ -55,6 +55,19 @@ Animations can trigger a visual change. The model weights stay unchanged. If acc
 
 Note the stage, elapsed time and error code in the orb. A page, vision service and transcription service can fail independently. [Report a bug](https://github.com/hasanyahsitr/opendive/issues/new?template=bug_report.md) without keys, private data or sensitive screenshots.
 
+## Direct tools for an MCP client that thinks for itself (macOS)
+
+These tools call no model. The client names controls or gives points, and OpenDive presses, draws and types. Set `"direct_tools": true` in `~/Library/Application Support/io.opendive.desktop/settings.json`, restart OpenDive, then add the server:
+
+```sh
+claude mcp add --scope user opendive-hands -- /Applications/OpenDive.app/Contents/MacOS/opendive --mcp-stdio
+```
+
+- `look` returns the title, control names and displayed text of one application's front window.
+- `do` runs up to 60 steps in one call: `press` by name, `click`, `drag`, `type_ring`, `type`, `key`, `scroll` and waits.
+
+Limits: the setting is off by default. There is no network port, only a socket in your private OpenDive folder. You approve each application once per OpenDive session, and risky steps every time. Terminals, code editors, password managers, System Settings, Claude and OpenDive itself are refused. There are no shell, file or clipboard tools. **Cmd+Shift+X** ends the running call and withdraws every approval.
+
 ## Connect a local MCP client
 
 In **Settings → MCP**, choose **Enable for session**. Use **Copy URL** and **Copy token** to configure Streamable HTTP with Bearer authentication in a trusted local client. Clear the clipboard afterwards. Every session uses a fresh local URL and token. Keep the endpoint on loopback. An MCP connection by itself does not grant access to any consumer model subscription.

@@ -955,6 +955,9 @@ impl AgentRuntime {
     }
 
     pub async fn emergency_stop(&self, app: &AppHandle, reason: &str) {
+        // First, so a running direct call ends without waiting for a lock.
+        #[cfg(target_os = "macos")]
+        crate::direct::stop();
         let _guard = self.submissions.lock().await;
         if let Some(state) = app.try_state::<crate::AppState>() {
             state.mcp.dismiss().await;

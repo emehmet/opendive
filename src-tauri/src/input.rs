@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::coords::{
     interpolate_mouse_path, normalized_to_screen, screen_to_normalized, MonitorBounds, MouseSpeed,
 };
-use crate::keys::{canonical_to_enigo, parse_canonical_key};
+use crate::keys::{parse_canonical_key, shortcut_key};
 use crate::schema::{AgentAction, OverlayStyle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,7 +185,10 @@ impl InputDriver for EnigoInputDriver {
             return Ok(());
         }
 
-        let mapped: Vec<Key> = canonical.into_iter().map(canonical_to_enigo).collect();
+        let mapped = canonical
+            .into_iter()
+            .map(shortcut_key)
+            .collect::<Result<Vec<Key>, _>>()?;
         let (modifiers, final_key) = mapped.split_at(mapped.len() - 1);
         let mut pressed: Vec<Key> = Vec::with_capacity(modifiers.len());
 

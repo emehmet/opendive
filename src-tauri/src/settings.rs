@@ -198,6 +198,10 @@ pub struct AppSettings {
     pub hands_free_steering: bool,
     #[serde(default = "default_auto_voice")]
     pub tts_voice: String,
+    /// Lets a local MCP client use the desktop tools without a model (macOS).
+    /// Off by default and only changed in the settings file.
+    #[serde(default)]
+    pub direct_tools: bool,
     // Legacy plaintext field accepted ONLY for one-time migration into OS keychain, never serialized.
     #[serde(default, skip_serializing, rename = "api_keys")]
     pub legacy_api_keys: HashMap<String, String>,
@@ -231,6 +235,7 @@ impl Default for AppSettings {
             learning_enabled: true,
             voice_reply_enabled: true,
             hands_free_steering: true,
+            direct_tools: false,
             legacy_api_keys: HashMap::new(),
         }
     }

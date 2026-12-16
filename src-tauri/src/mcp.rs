@@ -26,6 +26,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
+pub fn next_id() -> u64 {
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 #[derive(Clone, Serialize)]
 pub struct Connection {
     url: String,
@@ -234,7 +237,7 @@ impl Server {
         if guard.is_some() || self.cancel.is_cancelled() {
             return None;
         }
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let id = next_id();
         let (tx, rx) = oneshot::channel();
         *guard = Some((id, tx));
         Some((Approval(self, id), rx))
